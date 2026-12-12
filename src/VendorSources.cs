@@ -21,6 +21,8 @@ namespace DriveUp
         public List<VendorUpdate> Check(IList<Device> devices, PcInfo pc)
         {
             var result = new List<VendorUpdate>();
+            // NVIDIA's packages here are for x64 Windows only (osID 57/135).
+            if (!OsInfo.X64) return result;
             foreach (var d in devices.Where(x => VendorCheck.VendorId(x) == "10DE" && VendorCheck.IsDisplay(x) && x.HasDriver))
             {
                 string dev = VendorCheck.DeviceId(d);
@@ -118,7 +120,11 @@ namespace DriveUp
                 string ext = VendorCheck.Str(rel, "externalbuildversion"), intern = VendorCheck.Str(rel, "internalbuildversion");
                 bool newer;
                 string current;
-                if (installedInternal != null)
+                // AMD's number is one for the whole PC and goes stale when Windows Update or the PC maker replaces the
+                // driver (or on an APU next to a Radeon): it counts only if the device's driver is not newer than it.
+                var cnBuilt = BuildDate(installedInternal);
+                bool cnFits = installedInternal != null && (!d.Date.HasValue || !cnBuilt.HasValue || d.Date.Value <= cnBuilt.Value.AddDays(2));
+                if (cnFits)
                 {
                     // AMD's own number for the installed package ("26.10.41.01-...") against the release.
                     newer = VendorCheck.Compare(intern, installedInternal) > 0;
@@ -147,6 +153,15 @@ namespace DriveUp
                 });
             }
             return result;
+        }
+
+        /// <summary>The build date in an AMD package number ("26.20.29.02-261116a-…" → 16.11.2026).</summary>
+        static DateTime? BuildDate(string number)
+        {
+            var m = Regex.Match(number ?? "", @"-(\d{6})[a-z]?(-|$)");
+            DateTime built;
+            return m.Success && DateTime.TryParseExact(m.Groups[1].Value, "yyMMdd", System.Globalization.CultureInfo.InvariantCulture,
+                System.Globalization.DateTimeStyles.None, out built) ? (DateTime?)built : null;
         }
 
         static HashSet<string> Skus(object v)
@@ -185,6 +200,8 @@ namespace DriveUp
         {
             var result = new List<VendorUpdate>();
             // Killer network cards are Intel products on Realtek chips (VEN_10EC): the feed lists them too.
+            // Intel's packages in this feed are for x64 Windows.
+            if (!OsInfo.X64) return result;
             var candidates = devices.Where(x => x.HasDriver && (VendorCheck.VendorId(x) == "8086" || VendorCheck.VendorId(x) == "8087" || VendorCheck.VendorId(x) == "10EC")).ToList();
             if (candidates.Count == 0) return result;
             var zip = VendorCheck.GetBytes("https://dsadata.intel.com/data/en", null, 30000);
@@ -410,16 +427,24 @@ namespace DriveUp
             string readme = Text(root.SelectSingleNode("Files/Readme/File/Name"));
             string page = readme != null && Regex.IsMatch(readme, @"^[\w.-]+$") ? folder + readme : null;
             var date = VendorCheck.ParseDate(Text(root.SelectSingleNode("ReleaseDate")), "yyyy-MM-dd");
+            string packageVersion = root.Attributes["version"] != null ? root.Attributes["version"].Value.TrimEnd('^').Trim() : "";
             foreach (XmlNode drv in root.SelectNodes("DetectInstall//_Driver"))
             {
-                string version = (Text(drv.SelectSingleNode("Version")) ?? (root.Attributes["version"] != null ? root.Attributes["version"].Value : "")).TrimEnd('^').Trim();
+                // The driver's own version; some packages give only its date (<Date>) — then the date decides, never
+                // the package number (a package 1.2.0 next to driver 31.0.15 was offered for ever).
+                string own = Text(drv.SelectSingleNode("Version"));
+                string version = own != null ? own.TrimEnd('^').Trim() : packageVersion;
+                DateTime? driverDate = own == null ? VendorCheck.ParseDate((Text(drv.SelectSingleNode("Date")) ?? "").TrimEnd('^').Trim(), "yyyy-MM-dd", "yyyy/MM/dd", "MM/dd/yyyy") : null;
+                if (own == null && !driverDate.HasValue) continue;
                 if (VendorCheck.Parts(version).Length < 2) continue;
                 foreach (XmlNode hw in drv.SelectNodes("HardwareID"))
                 {
                     string id = hw.InnerText.Trim();
                     foreach (var d in devices.Where(x => x.HasDriver && VendorCheck.HasId(x, id)))
                     {
-                        if (VendorCheck.Compare(version, d.VersionText) <= 0 || list.Any(v => v.Device == d)) continue;
+                        if (list.Any(v => v.Device == d)) continue;
+                        if (own != null ? VendorCheck.Compare(version, d.VersionText) <= 0
+                                        : !d.Date.HasValue || driverDate.Value <= d.Date.Value.AddDays(1)) continue;
                         var found = new VendorUpdate
                         {
                             Vendor = "Lenovo", Device = d, Title = title, VersionText = version, CurrentText = d.VersionText, Date = date,
@@ -509,6 +534,9 @@ namespace DriveUp
                         foreach (var d in devices.Where(x => x.HasDriver && VendorCheck.HasId(x, id)))
                         {
                             if (result.Any(v => v.Device == d) || VendorCheck.Compare(version, d.VersionText) <= 0) continue;
+                            // ASUS gives the package version ("AMD Chipset V1.2.0.119"), not the driver's: only a
+                            // version numbered like the driver counts, or the row would never go away.
+                            if (!VendorCheck.SameScheme(version, d.VersionText)) continue;
                             var vu = new VendorUpdate
                             {
                                 Vendor = "ASUS", Device = d, Title = VendorCheck.Str(file, "Title").TrimEnd('.'), VersionText = version,

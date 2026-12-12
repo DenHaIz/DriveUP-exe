@@ -198,8 +198,10 @@ namespace DriveUp
             // Not every NVIDIA chip is for games: MX / GT in office laptops, Quadro / T-series / RTX A / Ada workstation cards.
             if (id.Contains("VEN_10DE"))
                 return !Regex.IsMatch(name, @"\bMX\s?\d|\bGT\s?\d|Quadro|\bNVS\b|\bT\d{3,4}\b|RTX\s+A\d|Ada Generation|RTX\s+PRO", RegexOptions.IgnoreCase);
+            // Radeon PRO W-series are workstation cards (like NVIDIA's RTX A / PRO): not "games".
             if (id.Contains("VEN_1002"))
-                return Regex.IsMatch(name, @"\bRX\s?\d|Radeon\s+Pro|Vega\s+(56|64)|Radeon\s+VII", RegexOptions.IgnoreCase);
+                return Regex.IsMatch(name, @"\bRX\s?\d|Vega\s+(56|64)|Radeon\s+VII", RegexOptions.IgnoreCase) &&
+                       !Regex.IsMatch(name, @"Radeon\s+Pro\b|\bPRO\s+W\d", RegexOptions.IgnoreCase);
             // "Intel(R) Arc(TM) Graphics" is the built-in one of Core Ultra, and so are Panther Lake's "Arc B370 / B390";
             // the cards are A380, A770, A570M, B570, B580...
             if (id.Contains("VEN_8086")) return Regex.IsMatch(name, @"Arc(\(TM\))?\s+(A\d{3}M?|B[5-9]\d{2})\b", RegexOptions.IgnoreCase);
@@ -596,6 +598,28 @@ namespace DriveUp
             return UsersTag + string.Join(";", d.Select(kv => kv.Key + "=" + Convert.ToBase64String(System.Text.Encoding.UTF8.GetBytes(kv.Value))));
         }
 
+        /// <summary>
+        /// A per-user save completed with users it does not have yet (an account made since, or a profile that could
+        /// not be loaded at the first change) as they are now; null when nobody is missing. Without it a second change
+        /// would reach them with nothing saved to return.
+        /// </summary>
+        public string CompleteUsers(string saved)
+        {
+            var d = Split(saved);
+            if (!Multi || d == null) return null;
+            var now = Split(CaptureAll());
+            if (now == null) return null;
+            bool added = false;
+            foreach (var kv in now)
+                if (!d.ContainsKey(kv.Key)) { d[kv.Key] = kv.Value; added = true; }
+            return added ? Join(d) : null;
+        }
+
+        static string Join(Dictionary<string, string> d)
+        {
+            return UsersTag + string.Join(";", d.Select(kv => kv.Key + "=" + Convert.ToBase64String(System.Text.Encoding.UTF8.GetBytes(kv.Value ?? ""))));
+        }
+
         /// <summary>What the person at the desktop has (or the first user's value).</summary>
         public string ValueOfAll(string raw)
         {
@@ -619,13 +643,17 @@ namespace DriveUp
             return d.Values.All(v => Matches(ValueOf(v), target));
         }
 
-        public void SetAll(string value)
+        /// <summary>Sets it for every user; with <paramref name="saved"/> (a per-user save) only for the users whose old
+        /// state it holds — a user whose settings could not be read is left alone rather than changed for good.</summary>
+        public void SetAll(string value, string saved = null)
         {
             if (!Multi) { Set(value); return; }
             using (AllUsers.Mount())
             {
                 var sids = AllUsers.Sids;
-                if (sids.Count == 0) { Set(value); return; }
+                var have = Split(saved);
+                if (have != null) sids = sids.Where(s => have.ContainsKey(s)).ToList();
+                if (sids.Count == 0) { if (have == null) Set(value); return; }
                 Exception first = null;
                 foreach (var sid in sids)
                     try { AllUsers.With(sid, () => Set(value)); }
@@ -634,7 +662,11 @@ namespace DriveUp
             }
         }
 
-        /// <summary>Each user gets their own old state back; an older plain save goes to the person at the desktop.</summary>
+        /// <summary>
+        /// Each user gets their own old state back; an older plain save goes to the person at the desktop. A user whose
+        /// settings cannot be loaded now (profile in use by a backup or antivirus) or failed keeps their saved state:
+        /// <see cref="PartlyReturned"/> carries what is left, so that nothing is forgotten.
+        /// </summary>
         public void RestoreAll(string raw)
         {
             var d = Split(raw);
@@ -642,18 +674,32 @@ namespace DriveUp
             using (AllUsers.Mount())
             {
                 var present = new HashSet<string>(AllUsers.Sids, StringComparer.OrdinalIgnoreCase);
+                var left = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
                 Exception first = null;
                 foreach (var kv in d)
                 {
-                    // An account deleted since (or whose settings cannot be loaded now): nothing to put back there.
-                    if (!present.Contains(kv.Key)) continue;
+                    if (!present.Contains(kv.Key))
+                    {
+                        // The account was deleted since: nothing to put back. Still there but not loadable now: kept.
+                        if (AllUsers.Exists(kv.Key)) left[kv.Key] = kv.Value;
+                        continue;
+                    }
                     string state = kv.Value;
                     try { AllUsers.With(kv.Key, () => Restore(state)); }
-                    catch (Exception ex) { if (first == null) first = ex; }
+                    catch (Exception ex) { if (first == null) first = ex; left[kv.Key] = kv.Value; }
                 }
-                if (first != null) throw first;
+                if (left.Count > 0)
+                    throw new PartlyReturned(Join(left), first != null ? first.Message
+                        : L.T("настройки другого пользователя сейчас недоступны (профиль занят) — попробуйте позже", "another user's settings cannot be loaded now (profile in use) — try again later"));
             }
         }
+    }
+
+    /// <summary>Returned for some users only: <see cref="Left"/> is the saved state of the rest (kept for another try).</summary>
+    class PartlyReturned : Exception
+    {
+        public readonly string Left;
+        public PartlyReturned(string left, string message) : base(message) { Left = left; }
     }
 
     /// <summary>An on/off setting kept in one registry DWORD.</summary>
@@ -764,7 +810,7 @@ namespace DriveUp
         public override void Restore(string raw)
         {
             var parts = raw.Split('|');
-            if (parts.Length != values.Count) return;
+            if (parts.Length != values.Count) throw new System.IO.InvalidDataException(L.T("сохранённое состояние не распознано — верните вручную", "the saved state is not recognised — put it back by hand"));
             for (int i = 0; i < values.Count; i++) Reg.Restore(values[i].Item1, values[i].Item2, values[i].Item3, parts[i]);
         }
 
@@ -959,7 +1005,7 @@ namespace DriveUp
         public override void Restore(string raw)
         {
             var parts = raw.Split('|');
-            if (parts.Length != Names.Length) return;
+            if (parts.Length != Names.Length) throw new System.IO.InvalidDataException(L.T("сохранённое состояние не распознано — верните вручную", "the saved state is not recognised — put it back by hand"));
             for (int i = 0; i < Names.Length; i++) Reg.Restore(true, Path, Names[i], parts[i]);
         }
 
@@ -1172,6 +1218,9 @@ namespace DriveUp
             get
             {
                 if (Fake) return Reg.Dword(false, "Power", "OnBattery") == 1;
+                // A desktop on a UPS during a power cut is not "on battery" for its power mode (it has one per source
+                // only on laptops): otherwise a later Return on mains would ask to unplug a charger it does not have.
+                if (Tuner.Pc != null && !Tuner.Pc.Mobile) return false;
                 return SystemInformation.PowerStatus.PowerLineStatus == PowerLineStatus.Offline;
             }
         }
@@ -1222,7 +1271,7 @@ namespace DriveUp
         {
             var parts = raw.Split('|');
             Guid scheme, mode;
-            if (parts.Length < 2 || !Guid.TryParse(parts[0], out scheme)) return;
+            if (parts.Length < 2 || !Guid.TryParse(parts[0], out scheme)) throw new System.IO.InvalidDataException(L.T("сохранённое состояние не распознано — верните вручную", "the saved state is not recognised — put it back by hand"));
             bool hasMode = parts[1].Length > 0 && Guid.TryParse(parts[1], out mode) && PowerApi.HasOverlay;
             // The power mode can only be set for the source the computer runs on now: never write the mains
             // value into the battery side (or back). Older saves (two parts) did not record the source.

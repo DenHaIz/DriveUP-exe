@@ -654,6 +654,8 @@ namespace DriveUp
         [DllImport("iphlpapi.dll")]
         static extern int GetBestInterface(uint destAddr, out uint bestIfIndex);
 
+        static readonly Regex PppoeName = new Regex(@"PPPoE", RegexOptions.IgnoreCase);
+        static readonly Regex HyperVName = new Regex(@"Hyper-V|vEthernet", RegexOptions.IgnoreCase);
         static readonly Regex VirtualName = new Regex(@"VPN|TAP-|Tunnel|WireGuard|Wintun|Tailscale|ZeroTier|OpenVPN|AnyConnect|Fortinet|GlobalProtect|Hyper-V|vEthernet|VirtualBox|VMware|Virtual|Npcap|Loopback|Pseudo|WAN Miniport|Teredo|isatap|Bluetooth",
             RegexOptions.IgnoreCase);
 
@@ -701,6 +703,13 @@ namespace DriveUp
                 }
                 a.Virtual = a.Kind == LinkKind.Other || VirtualName.IsMatch(a.Description) || VirtualName.IsMatch(a.Name);
                 if (a.Kind == LinkKind.WiFi) a.Virtual = false;
+                // PPPoE (still common with providers): "WAN Miniport (PPPOE)" IS the internet link, not a VPN; the
+                // Ethernet card under it has no gateway. (PPTP / L2TP / SSTP miniports stay VPNs.)
+                if (nic.NetworkInterfaceType == NetworkInterfaceType.Ppp && PppoeName.IsMatch(a.Description + " " + a.Name))
+                {
+                    a.Kind = LinkKind.Ethernet;
+                    a.Virtual = false;
+                }
                 try
                 {
                     var ip = nic.GetIPProperties();
@@ -736,6 +745,13 @@ namespace DriveUp
             // Through a VPN the real link is still the adapter that reaches the router.
             Physical = Main != null && !Main.Virtual ? Main
                 : Adapters.Where(a => !a.Virtual && a.Gateway != null).OrderBy(a => a.Kind == LinkKind.Ethernet ? 0 : 1).FirstOrDefault();
+            // A Hyper-V external switch: the internet goes through "vEthernet (…)" and the card under it has no address.
+            // That adapter is the link (not a VPN), or the whole check would say "no connection" on a working PC.
+            if (Physical == null && Main != null && Main.Kind == LinkKind.Ethernet && HyperVName.IsMatch(Main.Description + " " + Main.Name))
+            {
+                Physical = Main;
+                Vpn = false;
+            }
             if (Physical != null && Physical.Kind == LinkKind.WiFi) Wifi = Wlan.Read(Physical.Guid);
             Metered = NetCost.Metered();
         }
@@ -2085,7 +2101,7 @@ namespace DriveUp
                 () =>
                 {
                     if (lv == NetLevel.Good) return L.T("За 2 минуты связь не проседала", "The connection did not dip over 2 minutes");
-                    if (period > 0 && Physical.Kind == LinkKind.WiFi)
+                    if (period > 0 && Physical != null && Physical.Kind == LinkKind.WiFi)
                         return L.T("Регулярные всплески — это Wi-Fi ищет другие сети в фоне. Кабель убирает их полностью; ещё помогает закрыть программы, которые просят список сетей (определение местоположения, менеджеры Wi-Fi).",
                                    "Regular spikes are Wi-Fi scanning for other networks in the background. A cable removes them; closing apps that ask for the network list (location, Wi-Fi managers) helps too.");
                     return L.T("Связь иногда проседает или теряет пакеты: так бывает при слабом сигнале, загрузке сети другими устройствами или проблемах у провайдера",
@@ -2096,7 +2112,7 @@ namespace DriveUp
                           "Two quiet minutes catch what 12 seconds miss: rare loss and spikes on a schedule. Regular spikes over Wi-Fi are background network scans (every 30–120 s); random ones are interference, other devices or the provider."),
                 () => L.T("Пинг каждые 250 мс в течение 120 с — до роутера по Wi-Fi, иначе до интернета. Всплеск — больше 3 медиан и на 25 мс; период — если промежутки между всплесками отличаются меньше чем на 20 %. Норма: потери меньше 0,5 %, не больше 6 всплесков.",
                           "A ping every 250 ms for 120 s — to the router over Wi-Fi, else to the internet. A spike is over 3 medians and 25 ms more; a period is found when the gaps between spikes differ by under 20 %. Normal: loss under 0.5 %, at most 6 spikes."),
-                period > 0 && Physical.Kind == LinkKind.WiFi
+                period > 0 && Physical != null && Physical.Kind == LinkKind.WiFi
                     ? Tip("Фоновое сканирование Wi-Fi", "Background Wi-Fi scans", "Его запускают службы определения местоположения и программы, которые просят список сетей. Выключите «Определение местоположения» (Параметры → Конфиденциальность) или закройте такие программы; для игр — кабель.",
                         "Location services and apps that ask for the network list start it. Turn off Location (Settings → Privacy) or close such apps; for games — a cable.", null, "ms-settings:privacy-location") : null,
                 Tip("Длинный пинг самому", "A long ping yourself", "Непрерывный пинг; остановить — Ctrl+C, затем смотрите на потери:", "A continuous ping; stop with Ctrl+C and look at the loss:",

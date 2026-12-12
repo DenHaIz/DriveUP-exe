@@ -778,7 +778,9 @@ namespace DriveUp
                         // The one battery-side value DriveUP offers: when Windows' own Energy saver starts (as in Settings).
                         m.Mobile ? Opt(saver, "*,100", () => L.T("Экономия энергии Windows работает всё время от батареи: меньше фоновой активности — дольше без зарядки", "Windows Energy saver is on whenever on battery: less background activity, longer between charges"),
                             () => L.T("от батареи экран чуть темнее, почта и приложения синхронизируются реже", "on battery the screen is a bit dimmer and mail and apps sync less often")) : null,
-                        m.Mobile ? Step(searchBattery, "1", () => L.T("От батареи поиск не индексирует файлы — ждёт зарядки", "On battery search does not index files — it waits for the charger")) : null,
+                        // Battery-side behaviour: only by choice, like every other "on battery" row.
+                        m.Mobile ? Opt(searchBattery, "1", () => L.T("От батареи поиск не индексирует файлы — ждёт зарядки", "On battery search does not index files — it waits for the charger"),
+                            () => L.T("от батареи поиск не найдёт новые файлы, пока не подключите зарядку", "on battery search does not find new files until the charger is plugged in")) : null,
                         Opt(wake, m.Mobile ? "0,*" : "0,0", () => L.T("Компьютер не просыпается сам ночью ради обслуживания и обновлений", "The PC does not wake itself at night for maintenance and updates") +
                                 (m.Mobile ? L.T(" (от сети)", " (on mains)") : ""),
                             () => L.T("обслуживание и обновления пройдут, когда вы включите компьютер", "maintenance and updates run when you turn the PC on")),
@@ -951,11 +953,13 @@ namespace DriveUp
                 });
             }
             // When the mode switches the plan, values read now are those of the old plan: write them all.
-            if (rows.Any(r => r.Tweak is PowerPlan && r.Kind == TuneKind.Change))
+            var planRow = rows.FirstOrDefault(r => r.Tweak is PowerPlan && r.Kind == TuneKind.Change);
+            if (planRow != null)
                 foreach (var r in rows.Where(r => r.Tweak is PowerSetting && r.Kind == TuneKind.Same))
                 {
                     r.Kind = TuneKind.Change;
-                    r.Checked = r.Warn == null;
+                    // Ticked only with the plan itself (a laptop's offered-only plan leaves its values unticked too).
+                    r.Checked = planRow.Checked && r.Warn == null;
                 }
             CountRunning(rows);
             return WithHeaders(rows);
@@ -1012,7 +1016,9 @@ namespace DriveUp
             {
                 var t = Find(kv.Key);
                 if (t == null) continue;
-                var row = new TuneRow { Tweak = t, Category = t.Category, Kind = TuneKind.Changed, Was = t.ValueOfAll(kv.Value), Checked = false };
+                var row = new TuneRow { Tweak = t, Category = t.Category, Kind = TuneKind.Changed, Was = "", Checked = false };
+                // One unreadable saved state must not empty the whole list (or stop /restore before it starts).
+                try { row.Was = t.ValueOfAll(kv.Value); } catch { }
                 string raw = null;
                 try { raw = t.CaptureAll(); row.Now = t.ValueOfAll(raw); }
                 catch { row.Now = ""; }
@@ -1058,7 +1064,7 @@ namespace DriveUp
             string stamp = mode.Id + "|" + DateTime.Now.ToString("s", CultureInfo.InvariantCulture) + "|" + UserSid();
             // Saved before 1.7 for the desktop user only: the other users' old states are read now (they are still
             // as they were), so the change below — made for everyone — can go back for everyone.
-            string extended = fresh ? null : (t.Extend(raw) ?? t.WithAllUsers(raw));
+            string extended = fresh ? null : (t.Extend(raw) ?? t.WithAllUsers(raw) ?? t.CompleteUsers(raw));
             if (fresh || extended != null)
             {
                 if (fresh) raw = t.CaptureAll();
@@ -1075,14 +1081,16 @@ namespace DriveUp
                     throw new System.IO.IOException(L.T("Не удалось сохранить прежнее значение — ничего не изменено", "Could not store the old value — nothing changed"));
                 }
             }
-            try { t.SetAll(value); }
+            try { t.SetAll(value, raw); }
             catch
             {
                 if (fresh)
                 {
                     // Forgotten only once really back as it was; otherwise it stays under Changed.
                     bool back = false;
-                    try { t.RestoreAll(raw); back = true; } catch { }
+                    try { t.RestoreAll(raw); back = true; }
+                    catch (PartlyReturned p) { Keep(t.Id, p.Left); }
+                    catch { }
                     if (back) Forget(t.Id);
                 }
                 throw;
@@ -1100,8 +1108,20 @@ namespace DriveUp
         {
             string raw = Saved(t.Id);
             if (raw == null) return;
-            t.RestoreAll(raw);
+            try { t.RestoreAll(raw); }
+            catch (PartlyReturned p)
+            {
+                // Back for some users: the rest keep their saved state and the row stays under Changed.
+                Keep(t.Id, p.Left);
+                throw;
+            }
             Forget(t.Id);
+        }
+
+        static void Keep(string id, string left)
+        {
+            lock (Settings.Sync) Settings.TuneSaved[id] = left;
+            Settings.Save();
         }
 
         /// <summary>The person at the desktop (recorded with a change).</summary>

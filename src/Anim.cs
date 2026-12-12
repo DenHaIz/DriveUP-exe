@@ -204,6 +204,7 @@ namespace DriveUp
             foreach (var tw in tweens.ToArray())
             {
                 if (tw.Dead) { tweens.Remove(tw); continue; }
+                bool doneRan = false;
                 try
                 {
                     if (tw.Frame != null)
@@ -220,7 +221,7 @@ namespace DriveUp
                     bool finished = t >= 1f;
                     if (finished) Finish(tw);
                     tw.Step(tw.Ease(t));
-                    if (finished && tw.Done != null) tw.Done();
+                    if (finished && tw.Done != null) { doneRan = true; tw.Done(); }
                 }
                 catch (ObjectDisposedException) { Finish(tw); }
                 catch (Exception ex)
@@ -228,6 +229,10 @@ namespace DriveUp
                     // Dropped, reported once, and the other animations go on: left in the list it would throw
                     // again every frame, and the error dialog itself needs the clock to appear and close.
                     Finish(tw);
+                    // Its Done still runs: a transition's Done unfreezes the page under the overlay — skipped, the
+                    // page would stay frozen for the rest of the session.
+                    if (tw.Done != null && !doneRan)
+                        try { tw.Done(); } catch { }
                     var report = ex;
                     if (ui != null) ui.Post(_ => Application.OnThreadException(report), null);
                 }
@@ -314,7 +319,9 @@ namespace DriveUp
                 FramePeriod = period / TicksPerMs;
                 WaitUntil(next);
                 Interlocked.Exchange(ref frameStamp, next);
-                if (Interlocked.CompareExchange(ref posted, 1, 0) == 0) ui.Post(OnFrame, null);
+                if (Interlocked.CompareExchange(ref posted, 1, 0) == 0)
+                    try { ui.Post(OnFrame, null); }
+                    catch (InvalidOperationException) { return; }   // the UI thread is gone (closing; disposed too): no more frames
                 next += period;
             }
         }

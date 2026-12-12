@@ -36,7 +36,7 @@ namespace DriveUp
         }
 
         [DllImport("user32.dll")]
-        static extern IntPtr SendMessage(IntPtr hwnd, int msg, IntPtr wParam, ref COPYDATASTRUCT data);
+        static extern IntPtr SendMessageTimeout(IntPtr hwnd, int msg, IntPtr wParam, ref COPYDATASTRUCT data, int flags, int timeoutMs, out IntPtr result);
 
         /// <summary>Marks the WM_COPYDATA that carries paths to a running DriveUP.</summary>
         public const int PathsTag = 0x44555031;   // "DUP1"
@@ -139,7 +139,9 @@ namespace DriveUp
                 try
                 {
                     var cds = new COPYDATASTRUCT { dwData = (IntPtr)PathsTag, cbData = (text.Length + 1) * 2, lpData = mem };
-                    SendMessage(p.MainWindowHandle, 0x4A /* WM_COPYDATA */, IntPtr.Zero, ref cds);
+                    // Not for ever: a running copy that hangs (or sits in a modal loop) must not hang this start too.
+                    IntPtr res;
+                    SendMessageTimeout(p.MainWindowHandle, 0x4A /* WM_COPYDATA */, IntPtr.Zero, ref cds, 0x0002 /* SMTO_ABORTIFHUNG */, 10000, out res);
                 }
                 finally { Marshal.FreeHGlobal(mem); }
                 return;

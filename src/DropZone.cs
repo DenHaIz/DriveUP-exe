@@ -207,7 +207,7 @@ namespace DriveUp
                 using (var pen = new Pen(Color.FromArgb((int)(255 * bt), Logo.Mark), lw) { StartCap = LineCap.Round, EndCap = LineCap.Round })
                 {
                     float rr = tile * 0.26f;
-                    g.DrawArc(pen, c.X - rr, c.Y - rr, rr * 2, rr * 2, (sec * 320) % 360, 250);
+                    g.DrawArc(pen, c.X - rr, c.Y - rr, rr * 2, rr * 2, (float)((Anim.FrameNow - born) / 1000 * 320 % 360), 250);
                 }
             }
             if (bt < 0.99f)

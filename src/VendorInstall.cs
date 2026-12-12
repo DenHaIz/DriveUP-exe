@@ -219,7 +219,13 @@ namespace DriveUp
             try { finished = Execute(v, file, dir, out code); }
             catch (Exception ex) { error = ex.Message; return false; }
             var ok = v.OkCodes.Length > 0 ? v.OkCodes : new[] { 0, 3010, 1641 };
-            if (!finished) error = L.T("установщик ещё работает — DriveUP перестал его ждать", "the installer is still running — DriveUP stopped waiting");
+            if (!finished && stop) error = L.T("прервано: установщик завис и был остановлен", "stopped: the installer hung and was ended");
+            else if (!finished)
+            {
+                error = L.T("установщик ещё работает — DriveUP перестал его ждать", "the installer is still running — DriveUP stopped waiting");
+                // Its files must stay while it runs: closing DriveUP does not clean this folder (a later start does).
+                lock (StillRunning) StillRunning.Add(dir);
+            }
             else if (ok.Contains(code)) reboot = code == 3010 || code == 1641 || (v.Vendor == "Dell" && code == 2);
             else error = L.T("установщик завершился с кодом ", "the installer ended with code ") + code;
             // Done with it: the folder goes (a still-running installer keeps its files until DriveUP closes;
@@ -249,18 +255,47 @@ namespace DriveUp
             return Start(Path.Combine(Environment.SystemDirectory, "cmd.exe"), "/d /c \"\"" + inner + "\"" + (cmd.Item2.Length > 0 ? " " + cmd.Item2 : "") + "\"", unpacked, 3600000, out code);
         }
 
-        /// <summary>Starts and waits (timeoutMs &lt; 0: until it ends). False when it is still running after the timeout (it is not killed).</summary>
+        /// <summary>Staging folders of installers DriveUP stopped waiting for: not deleted on close.</summary>
+        public static readonly HashSet<string> StillRunning = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        static volatile bool stop;
+
+        /// <summary>The person asked to stop a hung install: the running installer (and what it started) is ended.</summary>
+        public static void Stop() { stop = true; }
+
+        /// <summary>Before an install run: a stop asked for an earlier run does not carry over.</summary>
+        public static void ResetStop() { stop = false; }
+
+        /// <summary>Starts and waits (timeoutMs &lt; 0: until it ends). False when it is still running after the timeout (it is not
+        /// killed) or when the person stopped the install (then it is ended together with what it started).</summary>
         static bool Start(string exe, string args, string workDir, int timeoutMs, out int code)
         {
             code = -1;
+            if (stop) return false;
             var psi = new ProcessStartInfo(exe, args) { UseShellExecute = false, WorkingDirectory = workDir };
             using (var p = Process.Start(psi))
             {
-                if (timeoutMs < 0) p.WaitForExit();
-                else if (!p.WaitForExit(timeoutMs)) return false;
+                var until = timeoutMs < 0 ? DateTime.MaxValue : DateTime.UtcNow.AddMilliseconds(timeoutMs);
+                while (!p.WaitForExit(500))
+                {
+                    if (stop) { KillTree(p.Id); return false; }
+                    if (DateTime.UtcNow >= until) return false;
+                }
                 code = p.ExitCode;
                 return true;
             }
+        }
+
+        /// <summary>Ends a process and its children (an installer often waits on msiexec or helpers of its own).</summary>
+        static void KillTree(int pid)
+        {
+            try
+            {
+                var psi = new ProcessStartInfo(Path.Combine(Environment.SystemDirectory, "taskkill.exe"), "/PID " + pid + " /T /F")
+                { UseShellExecute = false, CreateNoWindow = true, WindowStyle = ProcessWindowStyle.Hidden };
+                using (var k = Process.Start(psi)) k.WaitForExit(15000);
+            }
+            catch { }
         }
     }
 }

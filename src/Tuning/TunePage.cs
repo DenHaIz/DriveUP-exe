@@ -611,7 +611,7 @@ namespace DriveUp
                 return;
             var mode = forNet ? NetFix.Mode : rowsMode;
             SetWorking(true);
-            new Thread(() =>
+            new Thread(() => Guarded(() =>
             {
                 int done = 0, failed = 0;
                 bool reboot = false;
@@ -680,7 +680,7 @@ namespace DriveUp
                 Journal.Add(JournalKind.Tune, done, failed, mode.Name() + ": " + string.Join(", ", names));
                 Thread.Sleep(250);
                 Post(() => Applied(mode, done, failed, reboot));
-            }) { IsBackground = true, Name = "Tune apply" }.Start();
+            })) { IsBackground = true, Name = "Tune apply" }.Start();
         }
 
         void Applied(TuneMode mode, int done, int failed, bool reboot)
@@ -737,7 +737,7 @@ namespace DriveUp
             if (working || rows.Count == 0) return;
             if (!Host.CanStartOperation()) return;
             SetWorking(true);
-            new Thread(() =>
+            new Thread(() => Guarded(() =>
             {
                 int done = 0, failed = 0;
                 bool reboot = false;
@@ -785,7 +785,7 @@ namespace DriveUp
                     if (reboot)
                         Host.ShowToast(L.T("Часть настроек вернётся после перезагрузки", "Some settings go back after a restart"), ToastKind.Info);
                 });
-            }) { IsBackground = true, Name = "Tune return" }.Start();
+            })) { IsBackground = true, Name = "Tune return" }.Start();
         }
     
         // ---------- "Check network" ----------
@@ -1115,6 +1115,25 @@ namespace DriveUp
         }
 
         /// <summary>Adapters whose driver settings changed are restarted once, after all the changes (worker thread).</summary>
+        /// <summary>
+        /// The body of an apply / return thread: an exception escaping a background thread would end DriveUP half-way
+        /// (journal, restore point, network restart run outside the per-row try). Then the page is unlocked and says why.
+        /// </summary>
+        void Guarded(Action body)
+        {
+            try { body(); }
+            catch (Exception ex)
+            {
+                string msg = ErrorText(ex);
+                Post(() =>
+                {
+                    SetWorking(false);
+                    UpdateInfo();
+                    Host.ShowToast(L.T("Не удалось закончить: ", "Could not finish: ") + msg, ToastKind.Error);
+                });
+            }
+        }
+
         void RestartAdapters()
         {
             if (!NicRestart.Pending) return;

@@ -179,10 +179,7 @@ namespace DriveUp
             Size = new Size(Math.Min(S(540), area.Width), S(64));
             Left = area.X + (area.Width - Width) / 2;
             targetTop = bottom - Height;
-            var old = Region;
-            using (var path = Theme.RoundRect(new RectangleF(0, 0, Width, Height), S(12)))
-                Region = new Region(path);
-            if (old != null) old.Dispose();
+            Shape();
             hiding = false;
             if (!Visible) show.Set(0);
             Visible = true;
@@ -196,10 +193,22 @@ namespace DriveUp
         public void Place(Rectangle area, int bottom)
         {
             if (!Visible) return;
-            Width = Math.Min(S(540), area.Width);
+            var size = new Size(Math.Min(S(540), area.Width), S(64));
+            bool resized = size != Size;
+            Size = size;
             Left = area.X + (area.Width - Width) / 2;
             targetTop = bottom - Height;
+            // The rounded shape follows the size: kept from Open, a wider window clipped the "Check" button off.
+            if (resized) Shape();
             Step();
+        }
+
+        void Shape()
+        {
+            var old = Region;
+            using (var path = Theme.RoundRect(new RectangleF(0, 0, Width, Height), S(12)))
+                Region = new Region(path);
+            if (old != null) old.Dispose();
         }
 
         public void Close()

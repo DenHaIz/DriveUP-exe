@@ -290,8 +290,8 @@ namespace DriveUp
                 // Installs and removals run inside DriveUP: closing now would cut them off half-way.
                 e.Cancel = true;
                 ThemedDialog.Info(this, L.T("Подождите немного", "Please wait"),
-                    L.T("DriveUP сейчас устанавливает драйверы или меняет настройки. Если закрыть окно, работа прервётся на середине.\nОкно можно будет закрыть, как только она закончится.",
-                        "DriveUP is installing drivers or changing settings right now. Closing the window would cut that off half-way.\nYou can close it as soon as it is done."), false);
+                    L.T("DriveUP сейчас устанавливает драйверы или меняет настройки. Если закрыть окно, работа прервётся на середине.\nОкно можно будет закрыть, как только она закончится.\n\nЕсли установка драйвера идёт дольше 10 минут без движения, на её вкладке появится кнопка «Прервать установку».",
+                        "DriveUP is installing drivers or changing settings right now. Closing the window would cut that off half-way.\nYou can close it as soon as it is done.\n\nIf a driver install does not move for over 10 minutes, its tab shows a \"Stop the install\" button."), false);
                 return;
             }
             base.OnFormClosing(e);
@@ -320,6 +320,40 @@ namespace DriveUp
             base.OnFormClosed(e);
         }
 
+        void TakePaths(string[] given)
+        {
+            if (IsDisposed) return;
+            if (!Enabled)
+            {
+                // A modal dialog is open: try again once it is closed.
+                var later = new System.Windows.Forms.Timer { Interval = 500 };
+                later.Tick += (s, e) =>
+                {
+                    if (!IsDisposed && !Enabled) return;
+                    later.Dispose();
+                    if (!IsDisposed) TakePaths(given);
+                };
+                later.Start();
+                return;
+            }
+            var th = new System.Threading.Thread(() =>
+            {
+                var paths = given.Where(x => { try { return File.Exists(x) || Directory.Exists(x); } catch { return false; } }).ToArray();
+                if (paths.Length == 0) return;
+                try
+                {
+                    BeginInvoke((MethodInvoker)delegate
+                    {
+                        if (WindowState == FormWindowState.Minimized) WindowState = FormWindowState.Normal;
+                        Activate();
+                        InstallFrom(paths);
+                    });
+                }
+                catch { }
+            }) { IsBackground = true, Name = "paths" };
+            th.Start();
+        }
+
         protected override void WndProc(ref Message m)
         {
             if (m.Msg == 0x4A /* WM_COPYDATA */)
@@ -333,14 +367,11 @@ namespace DriveUp
                     if (tag == (IntPtr)Program.PathsTag && bytes > 2 && bytes < (1 << 20) && data != IntPtr.Zero)
                     {
                         string text = Marshal.PtrToStringUni(data, bytes / 2 - 1);
-                        var paths = text.Split('\n').Where(x => File.Exists(x) || Directory.Exists(x)).ToArray();
-                        if (paths.Length > 0)
-                            BeginInvoke((MethodInvoker)delegate
-                            {
-                                if (WindowState == FormWindowState.Minimized) WindowState = FormWindowState.Normal;
-                                Activate();
-                                InstallFrom(paths);
-                            });
+                        // Answered at once; the paths are checked later (an offline share would freeze this window and
+                        // the sender), and not while a dialog of ours is open (it runs its own message loop).
+                        var given = text.Split('\n').Where(x => x.Length > 0).ToArray();
+                        if (given.Length > 0)
+                            BeginInvoke((MethodInvoker)delegate { TakePaths(given); });
                         m.Result = (IntPtr)1;
                         return;
                     }

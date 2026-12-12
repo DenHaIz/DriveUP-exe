@@ -64,20 +64,29 @@ namespace DriveUp
         public static PcInfo Read()
         {
             var pc = new PcInfo();
+            pc.WindowsBuild = OsInfo.Build > 0 ? OsInfo.Build : Environment.OSVersion.Version.Build;
+            // Each on its own: one failing WMI class must not hide the maker (every PC-maker source needs it).
             try
             {
-                pc.WindowsBuild = Environment.OSVersion.Version.Build;
                 Query("SELECT Manufacturer, Model, SystemSKUNumber FROM Win32_ComputerSystem", o =>
                 {
                     pc.Manufacturer = Str(o["Manufacturer"]);
                     pc.Model = Str(o["Model"]);
                     pc.Sku = Str(o["SystemSKUNumber"]);
                 });
+            }
+            catch { }
+            try
+            {
                 Query("SELECT Name, Version FROM Win32_ComputerSystemProduct", o =>
                 {
                     pc.Product = Str(o["Name"]);
                     pc.ProductVersion = Str(o["Version"]);
                 });
+            }
+            catch { }
+            try
+            {
                 Query("SELECT Manufacturer, Product FROM Win32_BaseBoard", o =>
                 {
                     pc.BoardMaker = Str(o["Manufacturer"]);
@@ -251,7 +260,10 @@ namespace DriveUp
         {
             // csc builds the exe without a target-framework mark, so .NET would offer old TLS only.
             try { ServicePointManager.SecurityProtocol |= SecurityProtocolType.Tls12; } catch { }
-            try { ServicePointManager.SecurityProtocol |= (SecurityProtocolType)12288; } catch { }   // TLS 1.3 where Windows has it
+            // TLS 1.3 only where SChannel has it as a client (Windows 11, Server 2022): offered on Windows 10, .NET 4.8
+            // can fail the handshake itself ("the function requested is not supported") — every download would fail.
+            if (OsInfo.Build >= 20348)
+                try { ServicePointManager.SecurityProtocol |= (SecurityProtocolType)12288; } catch { }
             // The default is 2 per host: the catalog and Lenovo checks ask 4–6 things at once.
             if (ServicePointManager.DefaultConnectionLimit < 16) ServicePointManager.DefaultConnectionLimit = 16;
         }
@@ -464,6 +476,14 @@ namespace DriveUp
         // ---------- versions and hardware IDs ----------
 
         /// <summary>Compares dotted versions ("566.36" &gt; "560.94"); missing parts count as 0.</summary>
+        /// <summary>Two versions numbered the same way (same first part): a package number next to a driver number is not.</summary>
+        public static bool SameScheme(string a, string b)
+        {
+            var pa = Parts(a);
+            var pb = Parts(b);
+            return pa.Length > 0 && pb.Length > 0 && pa[0] == pb[0];
+        }
+
         public static int Compare(string a, string b)
         {
             var pa = Parts(a);

@@ -310,6 +310,18 @@ namespace DriveUp
             get { lock (sync) return sids != null ? new System.Collections.Generic.List<string>(sids) : new System.Collections.Generic.List<string>(); }
         }
 
+        /// <summary>The account still has a profile on this PC (the default profile always has).</summary>
+        public static bool Exists(string sid)
+        {
+            if (sid == DefaultUser) return true;
+            try
+            {
+                using (var k = Microsoft.Win32.Registry.LocalMachine.OpenSubKey(@"SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList\" + sid))
+                    return k != null;
+            }
+            catch { return true; }   // unknown: keep its state rather than lose it
+        }
+
         /// <summary>Runs work with the per-user settings (Reg with machine = false) pointing at this user's.</summary>
         public static void With(string sid, Action work)
         {

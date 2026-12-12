@@ -237,7 +237,10 @@ namespace DriveUp
                     break;
             }
 
-            if (working) { btnMain.Text = L.T("Установка…", "Installing…"); btnMain.Glyph = "\uE896"; }
+            bool hung = Hung;
+            if (hung) { btnMain.Text = L.T("Прервать установку", "Stop the install"); btnMain.Glyph = "\uE711"; }
+            else if (working && stopAsked) { btnMain.Text = L.T("Прерываем…", "Stopping…"); btnMain.Glyph = "\uE711"; }
+            else if (working) { btnMain.Text = L.T("Установка…", "Installing…"); btnMain.Glyph = "\uE896"; }
             else if (scanning) { btnMain.Text = L.T("Проверка…", "Checking…"); btnMain.Glyph = "\uE895"; }
             else if (ring.State == RingState.Ready)
             {
@@ -250,7 +253,7 @@ namespace DriveUp
                 btnMain.Glyph = "\uE895";
             }
             PlaceMainButton(true);
-            btnMain.Enabled = !working && !scanning && (ring.State != RingState.Ready || sel > 0);
+            btnMain.Enabled = hung || (!working && !scanning && (ring.State != RingState.Ready || sel > 0));
             btnRecheck.Enabled = !working && !scanning;
             swRestore.Enabled = !working;
             bool showRecheck = cats.Count > 0 && ring.State != RingState.Idle;
@@ -337,6 +340,76 @@ namespace DriveUp
         // ---------- checking ----------
 
         public bool Busy { get { return scanning || working; } }
+
+        // ----- a hung install -----
+        // No move of the progress for InstallPage.HangMinutes (10 min) → the main button offers "Stop the install".
+        // Stopping asks Windows Update to abort; if the agent does not let go within 90 s, DriveUP stops waiting
+        // (the thread is left behind, its late result is ignored: installRun).
+        int installRun;
+        bool stopAsked, hungShown;
+        DateTime lastMove = DateTime.UtcNow, stopAt;
+        float lastOverall = -1;
+        System.Windows.Forms.Timer hangTimer;
+        List<DriverUpdate> current;
+
+        bool Hung { get { return working && !stopAsked && (DateTime.UtcNow - lastMove).TotalMinutes >= InstallPage.HangMinutes; } }
+
+        void HangTick()
+        {
+            if (IsDisposed || !working) { if (hangTimer != null) hangTimer.Stop(); return; }
+            if (stopAsked)
+            {
+                if ((DateTime.UtcNow - stopAt).TotalSeconds < 90) return;
+                // Windows Update did not let go: give up on it, keep what is known.
+                int run = installRun;
+                installRun++;
+                var updates = current ?? new List<DriverUpdate>();
+                var result = new UpdateResult { Error = L.T("установка прервана — Windows Update не ответил", "install stopped — Windows Update did not respond") };
+                foreach (var u in updates)
+                {
+                    if (u.Installed) { result.Installed.Add(u); continue; }
+                    u.Failed = true;
+                    u.Status = L.T("Прервано: Windows Update завис — перезагрузите компьютер", "Stopped: Windows Update hung — restart the PC");
+                    result.Failed.Add(u);
+                }
+                result.RebootRequired = true;
+                InstallDone(updates, result, false, null, false);
+                return;
+            }
+            bool h = Hung;
+            if (h != hungShown)
+            {
+                hungShown = h;
+                UpdateTexts();
+            }
+            if (h)
+                hint.SetText(string.Format(L.T("Установка не продвигается {0} мин — похоже, зависла. Её можно прервать",
+                                               "The install has not moved for {0} min — it seems stuck. You can stop it"),
+                    (int)(DateTime.UtcNow - lastMove).TotalMinutes));
+        }
+
+        void AskStop()
+        {
+            if (!Hung) return;
+            if (!ThemedDialog.Confirm(Host.Window, L.T("Прервать установку?", "Stop the install?"),
+                    string.Format(L.T("Windows Update не продвигается уже {0} мин — похоже, установка зависла.\n\n" +
+                                      "DriveUP попросит Windows Update остановиться. Драйвер, который ставится сейчас, Windows доустановит или откатит сама; " +
+                                      "уже установленные останутся. Если Windows Update не ответит за полторы минуты, DriveUP перестанет его ждать.\n\n" +
+                                      "После этого лучше перезагрузить компьютер.",
+                                      "Windows Update has not moved for {0} min — the install seems stuck.\n\n" +
+                                      "DriveUP asks Windows Update to stop. The driver being installed now is finished or rolled back by Windows; " +
+                                      "drivers already installed stay. If Windows Update does not respond within a minute and a half, DriveUP stops waiting.\n\n" +
+                                      "Restarting the PC afterwards is best."), (int)(DateTime.UtcNow - lastMove).TotalMinutes),
+                    L.T("Прервать", "Stop"), "\uE711", true))
+                return;
+            if (!working || stopAsked) return;
+            stopAsked = true;
+            stopAt = DateTime.UtcNow;
+            hungShown = false;
+            WinUpdate.RequestAbort();
+            UpdateTexts();
+            hint.SetText(L.T("Останавливаю Windows Update…", "Stopping Windows Update…"));
+        }
         public bool Installing { get { return working; } }
 
         protected override void FirstActivate()
@@ -358,6 +431,7 @@ namespace DriveUp
 
         void MainAction()
         {
+            if (working) { AskStop(); return; }
             if (Busy) return;
             if (ring.State == RingState.Ready) DoInstall();
             else StartCheck();
@@ -854,6 +928,18 @@ namespace DriveUp
             bool wantPoint = Settings.RestorePoint;   // the switch is locked until the end, but read it once
             retryNote = null;
             WinUpdate.ResetAbort();
+            int run = ++installRun;
+            current = updates;
+            stopAsked = false;
+            hungShown = false;
+            lastMove = DateTime.UtcNow;
+            lastOverall = -1;
+            if (hangTimer == null)
+            {
+                hangTimer = new System.Windows.Forms.Timer { Interval = 5000 };
+                hangTimer.Tick += (s, e) => HangTick();
+            }
+            hangTimer.Start();
 
             var th = new Thread(() =>
             {
@@ -872,7 +958,7 @@ namespace DriveUp
                             u.Status = L.T("Не установлено: нет точки восстановления", "Not installed: no restore point");
                             cancelled.Failed.Add(u);
                         }
-                        RunUI(() => InstallDone(updates, cancelled, rpOk, rpNote, wantPoint));
+                        RunUI(() => { if (run == installRun) InstallDone(updates, cancelled, rpOk, rpNote, wantPoint); });
                         return;
                     }
                 }
@@ -882,8 +968,15 @@ namespace DriveUp
                     int lastIdx = -1, lastPhase = -1;
                     result = WinUpdate.Install(updates, (phase, frac, idx) => Post(() =>
                     {
+                        if (run != installRun) return;   // given up on: a late report must not move the new state
                         float baseP = wantPoint ? 0.04f : 0;
                         float overall = baseP + (1 - baseP) * (phase == 0 ? frac * 0.45f : 0.45f + frac * 0.55f);
+                        if (overall != lastOverall || idx != lastIdx || phase != lastPhase)
+                        {
+                            lastOverall = overall;
+                            lastMove = DateTime.UtcNow;
+                            if (hungShown) { hungShown = false; UpdateTexts(); }
+                        }
                         ring.SetProgress(overall);
                         int n = Math.Max(0, Math.Min(total - 1, idx));
                         // Fades only when the step changes (preparing → downloading → installing); the counter just changes.
@@ -911,13 +1004,14 @@ namespace DriveUp
                     result = new UpdateResult { Error = WinUpdate.ErrorText(ex) };
                     foreach (var u in updates)
                     {
-                        if (u.Installed) continue;
+                        // Installed before the stop (or the hang): it stays installed and counts.
+                        if (u.Installed) { result.Installed.Add(u); result.RebootRequired = true; continue; }
                         u.Failed = true;
                         u.Status = L.T("Ошибка: ", "Error: ") + result.Error;
                         result.Failed.Add(u);
                     }
                 }
-                RunUI(() => InstallDone(updates, result, rpOk, rpNote, wantPoint));
+                RunUI(() => { if (run == installRun) InstallDone(updates, result, rpOk, rpNote, wantPoint); });
             }) { IsBackground = true };
             th.SetApartmentState(ApartmentState.MTA);
             th.Start();
@@ -926,6 +1020,9 @@ namespace DriveUp
         void InstallDone(List<DriverUpdate> updates, UpdateResult result, bool rpOk, string rpNote, bool wantPoint)
         {
             working = false;
+            stopAsked = false;
+            hungShown = false;
+            if (hangTimer != null) hangTimer.Stop();
             list.Locked = false;
             lastResult = result;
             installedCount = result.Installed.Count;

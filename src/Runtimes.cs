@@ -32,6 +32,7 @@ namespace DriveUp
     /// </summary>
     static class Runtimes
     {
+        // 64-bit Windows (x64 or ARM64): x64 programs run on both (ARM64 emulates them).
         static readonly bool X64 = Environment.Is64BitOperatingSystem;
 
         static IEnumerable<string> Installed()
@@ -83,7 +84,7 @@ namespace DriveUp
             try
             {
                 using (var hklm = RegistryKey.OpenBaseKey(RegistryHive.LocalMachine, RegistryView.Registry32))
-                using (var k = hklm.OpenSubKey(@"SOFTWARE\dotnet\Setup\InstalledVersions\" + (X64 ? "x64" : "x86") + @"\sharedfx\Microsoft.WindowsDesktop.App"))
+                using (var k = hklm.OpenSubKey(@"SOFTWARE\dotnet\Setup\InstalledVersions\" + (OsInfo.Arm64 ? "arm64" : X64 ? "x64" : "x86") + @"\sharedfx\Microsoft.WindowsDesktop.App"))
                     return k != null && k.GetValueNames().Any(n => n.StartsWith(major + ".", StringComparison.Ordinal));
             }
             catch { return false; }
@@ -109,13 +110,22 @@ namespace DriveUp
         {
             var names = Installed().ToList();
             var all = new List<Runtime>();
+            // ARM64 Windows: native ARM64 programs need the ARM64 Visual C++ v14 (x64 and x86 ones run emulated).
+            if (OsInfo.Arm64)
+                all.Add(new Runtime
+                {
+                    Name = "Visual C++ 2015–2026 (arm64)", Url = "https://aka.ms/vc14/vc_redist.arm64.exe", Args = "/install /quiet /norestart",
+                    Installed = () => Vc14("arm64") != null, Outdated = () => { var v = Vc14("arm64"); return v != null && v < new Version(14, 44); },
+                });
             foreach (var arch in X64 ? new[] { "x64", "x86" } : new[] { "x86" })
             {
                 string a = arch;
+                // The current "v14" redistributable (2015–2026; one package, updated in place). Programs built with a
+                // newer toolset refuse an older one: below 14.44 it is offered as an update.
                 all.Add(new Runtime
                 {
-                    Name = "Visual C++ 2015–2022 (" + a + ")", Url = "https://aka.ms/vs/17/release/vc_redist." + a + ".exe", Args = "/install /quiet /norestart",
-                    Installed = () => Vc14(a) != null, Outdated = () => { var v = Vc14(a); return v != null && v < new Version(14, 40); },
+                    Name = "Visual C++ 2015–2026 (" + a + ")", Url = "https://aka.ms/vc14/vc_redist." + a + ".exe", Args = "/install /quiet /norestart",
+                    Installed = () => Vc14(a) != null, Outdated = () => { var v = Vc14(a); return v != null && v < new Version(14, 44); },
                 });
                 all.Add(new Runtime { Name = "Visual C++ 2013 (" + a + ")", Url = "https://aka.ms/highdpimfc2013" + a + "enu", Args = "/install /quiet /norestart", Installed = () => Vc(names, "2013", a) });
                 all.Add(new Runtime { Name = "Visual C++ 2012 (" + a + ")", Url = Vc11 + a + ".exe", Args = "/install /quiet /norestart", Installed = () => Vc(names, "2012", a) });
@@ -125,8 +135,9 @@ namespace DriveUp
             }
             if (X64)
             {
-                all.Add(new Runtime { Name = ".NET Desktop Runtime 8", Url = "https://aka.ms/dotnet/8.0/windowsdesktop-runtime-win-x64.exe", Args = "/install /quiet /norestart", Installed = () => DotNet("8") });
-                all.Add(new Runtime { Name = ".NET Desktop Runtime 10", Url = "https://aka.ms/dotnet/10.0/windowsdesktop-runtime-win-x64.exe", Args = "/install /quiet /norestart", Installed = () => DotNet("10") });
+                string rid = OsInfo.Arm64 ? "arm64" : "x64";
+                all.Add(new Runtime { Name = ".NET Desktop Runtime 8", Url = "https://aka.ms/dotnet/8.0/windowsdesktop-runtime-win-" + rid + ".exe", Args = "/install /quiet /norestart", Installed = () => DotNet("8") });
+                all.Add(new Runtime { Name = ".NET Desktop Runtime 10", Url = "https://aka.ms/dotnet/10.0/windowsdesktop-runtime-win-" + rid + ".exe", Args = "/install /quiet /norestart", Installed = () => DotNet("10") });
             }
             all.Add(new Runtime
             {

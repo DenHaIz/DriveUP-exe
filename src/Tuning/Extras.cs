@@ -25,7 +25,7 @@ namespace DriveUp
         public override void Restore(string raw)
         {
             var parts = raw.Split('|');
-            if (parts.Length != Names.Length) return;
+            if (parts.Length != Names.Length) throw new System.IO.InvalidDataException(L.T("сохранённое состояние не распознано — верните вручную", "the saved state is not recognised — put it back by hand"));
             for (int i = 0; i < Names.Length; i++) Reg.Restore(true, Path, Names[i], parts[i]);
         }
 
@@ -185,8 +185,17 @@ namespace DriveUp
             {
                 // One question per plan (a second or two), not one per app.
                 if (cache != null && (DateTime.UtcNow - cachedAt).TotalSeconds < 60) return cache;
-                cache = Query() ?? FromRegistry(!DesktopUser.Other);
-                cachedAt = DateTime.UtcNow;
+                var q = Query();
+                if (q != null)
+                {
+                    cache = q;
+                    cachedAt = DateTime.UtcNow;
+                    return cache;
+                }
+                // PowerShell failed: the registry only for this account and only checked with Windows (its families
+                // key keeps long-removed apps); for another user nothing is offered rather than guessed. Kept briefly.
+                cache = DesktopUser.Other ? new Dictionary<string, bool>(StringComparer.OrdinalIgnoreCase) : FromRegistry(true);
+                cachedAt = DateTime.UtcNow.AddSeconds(-45);
                 return cache;
             }
         }

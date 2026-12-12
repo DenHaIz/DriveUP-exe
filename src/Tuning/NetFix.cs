@@ -182,18 +182,24 @@ namespace DriveUp
                     foreach (ManagementObject o in s.Get())
                         using (o)
                         {
+                            bool on = false;
                             try { o.InvokeMethod("Disable", null); }
                             finally
                             {
                                 // Enabled again whatever happened: an adapter left off would cut the computer off.
-                                bool on = false;
                                 for (int i = 0; i < 3 && !on; i++)
                                 {
-                                    try { o.InvokeMethod("Enable", null); on = true; }
-                                    catch { Thread.Sleep(1000); }
+                                    try
+                                    {
+                                        object rv = o.InvokeMethod("Enable", null);
+                                        on = rv == null || Convert.ToUInt32(rv, CultureInfo.InvariantCulture) == 0;
+                                    }
+                                    catch { }
+                                    if (!on) Thread.Sleep(1000);
                                 }
                             }
-                            return true;
+                            // A card that did not come back is a failure the page reports (it said nothing before).
+                            return on;
                         }
             }
             catch { }
@@ -267,8 +273,36 @@ namespace DriveUp
         public override string ValueOf(string raw) { return raw == "default" ? "cubic" : raw; }
         public override void Set(string value)
         {
-            if (Array.IndexOf(Known, value) < 0) return;
-            NetFix.Netsh("int tcp set supplemental template=internet congestionprovider=" + value);
+            if (value == "default") value = "cubic";
+            int number = Array.IndexOf(Known, value) + 1;   // newreno = 1 … bbr2 = 6, as MSFT_NetTCPSetting numbers them
+            if (number <= 0)
+            {
+                int n;
+                if (!(value.StartsWith("#") && int.TryParse(value.Substring(1), out n))) throw new System.IO.InvalidDataException(value);
+                SetCim(n);
+                return;
+            }
+            try { NetFix.Netsh("int tcp set supplemental template=internet congestionprovider=" + value); }
+            catch (Exception)
+            {
+                // netsh of Windows 10 / Server 2022 knows only none|ctcp|dctcp|default: there "default" is CUBIC, and
+                // the others go through the same WMI class Set-NetTCPSetting uses.
+                if (value == "cubic") NetFix.Netsh("int tcp set supplemental template=internet congestionprovider=default");
+                else SetCim(number);
+            }
+        }
+
+        static void SetCim(int number)
+        {
+            using (var s = new ManagementObjectSearcher(@"root\StandardCimv2", "SELECT * FROM MSFT_NetTCPSetting WHERE SettingName='Internet'"))
+                foreach (ManagementObject o in s.Get())
+                    using (o)
+                    {
+                        o["CongestionProvider"] = (byte)number;
+                        o.Put();
+                        return;
+                    }
+            throw new InvalidOperationException(L.T("Windows не сообщила настройку TCP", "Windows did not report the TCP setting"));
         }
         public override string Describe(string value) { return value == "cubic" ? L.T("CUBIC, как в Windows", "CUBIC, Windows default") : value.ToUpperInvariant(); }
         public override bool Available(Machine m)
@@ -393,7 +427,7 @@ namespace DriveUp
             }
             string[] list = value == "auto" ? null : value.Split(',').Where(s => s.Length > 0).ToArray();
             if (list != null && list.Any(s => { System.Net.IPAddress ip; return !System.Net.IPAddress.TryParse(s, out ip); })) throw new ArgumentException(value);
-            uint code = 1;
+            uint code = uint.MaxValue;   // stays so when the adapter is gone: an error, not a silent "done"
             using (var s = new ManagementObjectSearcher("SELECT * FROM Win32_NetworkAdapterConfiguration WHERE SettingID='" + Guid.Replace("'", "") + "'"))
                 foreach (ManagementObject o in s.Get())
                     using (o)
@@ -403,6 +437,7 @@ namespace DriveUp
                         using (var r = o.InvokeMethod("SetDNSServerSearchOrder", inp, null))
                             code = Convert.ToUInt32(r["ReturnValue"], CultureInfo.InvariantCulture);
                     }
+            if (code == uint.MaxValue) throw new InvalidOperationException(L.T("сетевая карта не найдена", "the network adapter was not found"));
             // 0 = done, 1 = done after a restart.
             if (code > 1) throw new InvalidOperationException(L.T("Windows не приняла DNS-серверы (код ", "Windows did not accept the DNS servers (code ") + code + ")");
             try { DnsFlushResolverCache(); } catch { }
@@ -489,8 +524,8 @@ namespace DriveUp
             rss = new RssGlobal();
             ipv6 = new RegValue(@"SYSTEM\CurrentControlSet\Services\Tcpip6\Parameters", "DisabledComponents", v =>
                 v == "-" || v == "0" ? L.T("как в Windows", "Windows default")
-                : v == "32" ? L.T("предпочитать IPv4", "prefer IPv4")
                 : (int.Parse(v, CultureInfo.InvariantCulture) & 0xFF) == 0xFF ? L.T("IPv6 отключён", "IPv6 disabled")
+                : (int.Parse(v, CultureInfo.InvariantCulture) & 0x20) != 0 ? L.T("предпочитать IPv4", "prefer IPv4")
                 : L.T("изменено (", "changed (") + v + ")")
             { Id = "net.ipv6", Category = TuneCat.Network, Glyph = "\uE774", Name = () => L.T("Приоритет IPv6", "IPv6 preference"), NeedsReboot = true };
             doLimit = new RegValue(@"SOFTWARE\Policies\Microsoft\Windows\DeliveryOptimization", "DOPercentageMaxBackgroundBandwidth", v =>
@@ -571,10 +606,12 @@ namespace DriveUp
 
         public static void Netsh(string args)
         {
+            // netsh writes in the OEM code page (866 on Russian Windows): read so, or its errors come out garbled.
+            var oem = System.Text.Encoding.GetEncoding(CultureInfo.CurrentCulture.TextInfo.OEMCodePage);
             var psi = new ProcessStartInfo(System.IO.Path.Combine(Environment.SystemDirectory, "netsh.exe"), args)
             {
                 UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true, RedirectStandardError = true,
-                WorkingDirectory = Environment.SystemDirectory,
+                WorkingDirectory = Environment.SystemDirectory, StandardOutputEncoding = oem, StandardErrorEncoding = oem,
             };
             using (var p = Process.Start(psi))
             {
@@ -722,7 +759,8 @@ namespace DriveUp
             }
 
             if (c.V6Broken && !(c.Ipv6Components.HasValue && (c.Ipv6Components.Value & 0xFF) == 0xFF))
-                s.Add(Step(ipv6, "32", () => L.T("IPv6 не работает: программы перестанут ждать его и сразу пойдут через IPv4 (так советует Microsoft вместо отключения)",
+                // Only the "prefer IPv4" bit is added: other bits someone set (tunnels off) stay as they are.
+                s.Add(Step(ipv6, ((c.Ipv6Components ?? 0) | 0x20).ToString(CultureInfo.InvariantCulture), () => L.T("IPv6 не работает: программы перестанут ждать его и сразу пойдут через IPv4 (так советует Microsoft вместо отключения)",
                                                  "IPv6 does not work: programs stop waiting for it and go over IPv4 at once (Microsoft's advice instead of disabling it)")));
             else if (c.Ipv6Components.HasValue && (c.Ipv6Components.Value & 0xFF) == 0xFF)
                 s.Add(Step(ipv6, "-", () => L.T("Microsoft не рекомендует отключать IPv6 — вернётся как в Windows", "Microsoft advises against disabling IPv6 — back to the Windows default"), true));

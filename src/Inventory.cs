@@ -279,6 +279,16 @@ namespace DriveUp
         /// <summary>Turns System Protection on for the system drive (as Enable-ComputerRestore does). Null when done.</summary>
         static string EnableProtection()
         {
+            // WaitTillEnabled waits for the volume shadow copy service: a stuck VSS would hold the install for ever.
+            string timeout = L.T("Windows не включила защиту системы за 3 мин", "Windows did not turn on System Protection in 3 min");
+            string result = timeout;
+            var th = new System.Threading.Thread(() => { result = EnableProtectionNow(); }) { IsBackground = true };
+            th.Start();
+            return th.Join(180000) ? result : timeout;
+        }
+
+        static string EnableProtectionNow()
+        {
             try
             {
                 var scope = new ManagementScope(@"\\.\root\default");

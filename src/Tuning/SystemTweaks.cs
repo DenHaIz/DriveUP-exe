@@ -138,7 +138,7 @@ namespace DriveUp
         {
             var p = raw.Split('|');
             int start, delayed;
-            if (p.Length != 3 || !int.TryParse(p[0], out start) || !int.TryParse(p[1], out delayed)) return;
+            if (p.Length != 3 || !int.TryParse(p[0], out start) || !int.TryParse(p[1], out delayed)) throw new System.IO.InvalidDataException(L.T("сохранённое состояние не распознано — верните вручную", "the saved state is not recognised — put it back by hand"));
             Configure(start, delayed == 1);
             if (p[2] == "1") Start();
         }
@@ -255,7 +255,8 @@ namespace DriveUp
         public override void Restore(string raw)
         {
             var p = raw.Split('|');
-            if (p.Length == paths.Length) Write(p);
+            if (p.Length != paths.Length) throw new System.IO.InvalidDataException(L.T("сохранённое состояние не распознано — верните вручную", "the saved state is not recognised — put it back by hand"));
+            Write(p);
         }
 
         /// <summary>
@@ -604,7 +605,7 @@ namespace DriveUp
         public override void Restore(string raw)
         {
             var p = raw.Split('|');
-            if (p.Length != 2) return;
+            if (p.Length != 2) throw new System.IO.InvalidDataException(L.T("сохранённое состояние не распознано — верните вручную", "the saved state is not recognised — put it back by hand"));
             Reg.Restore(false, Key + Family, "Disabled", p[0]);
             Reg.Restore(false, Key + Family, "DisabledByUser", p[1]);
         }
@@ -677,7 +678,7 @@ namespace DriveUp
         public override void Restore(string raw)
         {
             var p = raw.Split(new[] { ',' }, 3);
-            if (p.Length != 3) return;
+            if (p.Length != 3) throw new System.IO.InvalidDataException(L.T("сохранённое состояние не распознано — верните вручную", "the saved state is not recognised — put it back by hand"));
             Write(p[0] == "1", p[1] != "0");
             Reg.Restore(false, Adv, "TaskbarAnimations", p[2]);
         }

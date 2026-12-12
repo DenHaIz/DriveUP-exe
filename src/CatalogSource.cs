@@ -169,21 +169,22 @@ namespace DriveUp
         /// <summary>Whether a row's "Products" fit the Windows running here ("Windows 11 Client, version 24H2 and later").</summary>
         public static bool ForThisWindows(string products)
         {
-            string os = WindowsRelease.Is11 ? "Windows 11" : "Windows 10";
-            bool any = false;
-            foreach (var part in products.Split(','))
-            {
-                if (part.IndexOf(os, StringComparison.OrdinalIgnoreCase) < 0) continue;
-                any = true;
-                break;
-            }
+            // Since 2025 many drivers are published once for both as "Windows - Client, version 21H2 and later"; and
+            // Windows Update offers a "Windows 10, version 1809 and later" driver on Windows 11 too.
+            const RegexOptions ic = RegexOptions.IgnoreCase;
+            string os = WindowsRelease.Is11 ? @"(?:Windows 11|Windows - Client)" : @"(?:Windows 10|Windows - Client)";
+            const string later = @"[^,]*?,\s*version\s+([0-9H]{4})\s+and later";
+            bool any = Regex.IsMatch(products, os, ic) || (WindowsRelease.Is11 && Regex.IsMatch(products, "Windows 10" + later, ic));
             if (!any) return false;
             int now = WindowsRelease.Current;
             if (now == 0) return true;
+            string ours = WindowsRelease.Is11 ? @"(?:Windows 11|Windows - Client|Windows 10)" : os;
             // "version 26H1 and later": only from that release on.
-            foreach (Match m in Regex.Matches(products, os + @"[^,]*?,\s*version\s+([0-9H]{4})\s+and later", RegexOptions.IgnoreCase))
+            var ms = Regex.Matches(products, ours + later, ic);
+            if (ms.Count == 0) return true;
+            foreach (Match m in ms)
                 if (WindowsRelease.Key(m.Groups[1].Value) <= now) return true;
-            return !Regex.IsMatch(products, os + @"[^,]*?,\s*version\s+[0-9H]{4}\s+and later", RegexOptions.IgnoreCase);
+            return false;
         }
 
         /// <summary>IDs to search for: the most specific one without the revision, then the plain vendor+device one.</summary>
@@ -255,6 +256,14 @@ namespace DriveUp
             foreach (Match m in Regex.Matches(list, @"<div[^>]*>\s*([^<]+?)\s*</div>"))
                 if (mine.Contains(WebUtility.HtmlDecode(m.Groups[1].Value).Trim().ToLowerInvariant())) { match = true; break; }
             if (!match) return null;
+            // The same hardware IDs are published for AMD64, ARM64 and x86: only this Windows' own architecture.
+            var arch = Regex.Match(html, @"id=""archDiv"">.*?</span>\s*([^<]+?)\s*</div>", RegexOptions.Singleline);
+            if (arch.Success)
+            {
+                string a = arch.Groups[1].Value.Trim().ToUpperInvariant();
+                string want = OsInfo.Arm64 ? "ARM64" : OsInfo.X64 ? "AMD64" : "X86";
+                if (a.Length > 0 && a.IndexOf(want, StringComparison.Ordinal) < 0) return null;
+            }
             return new CatalogHit
             {
                 Id = id, Version = Span(html, "version"), Provider = Span(html, "driverProvider"),
@@ -285,7 +294,9 @@ namespace DriveUp
             string dir = InfFiles.NewDownloadDir();
             string file = Path.Combine(dir, Path.GetFileName(new Uri(url).LocalPath));
             if (!file.EndsWith(".cab", StringComparison.OrdinalIgnoreCase)) throw new IOException(L.T("это не пакет драйвера (.cab)", "not a driver package (.cab)"));
-            VendorCheck.DownloadFile(url, file, 2L << 30, null, progress);
+            // Redirects only to Microsoft's download servers, like the first link.
+            VendorCheck.DownloadFile(url, file, 2L << 30, u => u.Scheme == "https" &&
+                (u.Host.EndsWith(".windowsupdate.com", StringComparison.OrdinalIgnoreCase) || u.Host.EndsWith(".microsoft.com", StringComparison.OrdinalIgnoreCase)), progress);
             return file;
         }
 

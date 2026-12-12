@@ -263,7 +263,15 @@ namespace DriveUp
             lock (tempDirs)
             {
                 foreach (var d in tempDirs)
-                    try { Directory.Delete(d, true); } catch { }
+                {
+                    // An installer DriveUP stopped waiting for still runs from here: its files stay (a later start cleans up).
+                    string root = d.TrimEnd(Path.DirectorySeparatorChar) + Path.DirectorySeparatorChar;
+                    bool inUse;
+                    lock (VendorInstall.StillRunning)
+                        inUse = VendorInstall.StillRunning.Any(r => (r.TrimEnd(Path.DirectorySeparatorChar) + Path.DirectorySeparatorChar)
+                                                                    .StartsWith(root, StringComparison.OrdinalIgnoreCase));
+                    if (!inUse) try { Directory.Delete(d, true); } catch { }
+                }
                 tempDirs.Clear();
             }
         }
@@ -328,9 +336,9 @@ namespace DriveUp
             if (sections.TryGetValue("manufacturer", out mfg) && mfg.Count > 0)
             {
                 d.IsDevice = true;
-                string arch = Environment.Is64BitOperatingSystem ? "ntamd64" : "ntx86";
-                if (string.Equals(Environment.GetEnvironmentVariable("PROCESSOR_ARCHITEW6432") ?? Environment.GetEnvironmentVariable("PROCESSOR_ARCHITECTURE"), "ARM64", StringComparison.OrdinalIgnoreCase))
-                    arch = "ntarm64";
+                // The architecture of Windows itself (the environment variables describe the process: under x64
+                // emulation on ARM64 they say AMD64).
+                string arch = "nt" + OsInfo.Native;
                 bool anyForUs = false;
                 var ids = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
                 foreach (var line in mfg)
@@ -350,8 +358,8 @@ namespace DriveUp
                         foreach (var deco in parts.Skip(1))
                         {
                             string dl = deco.ToLowerInvariant();
-                            bool ours = dl.StartsWith(arch) || (arch == "ntx86" && (dl == "nt" || dl.StartsWith("nt.")));
-                            if (!ours) continue;
+                            bool ours = dl == arch || dl.StartsWith(arch + ".") || (arch == "ntx86" && (dl == "nt" || dl.StartsWith("nt.")));
+                            if (!ours || !ForThisBuild(dl)) continue;
                             anyForUs = true;
                             names.Add(baseName + "." + deco);
                         }
@@ -422,6 +430,24 @@ namespace DriveUp
             return map;
         }
 
+        /// <summary>
+        /// "NTamd64.10.0...22000": a models section only for Windows 10.0 build 22000 and later (Windows 11). Such a
+        /// section does not apply to Windows 10, and a package that has only it does not suit the device there.
+        /// Format: NT[arch][.major[.minor[.productType[.suiteMask[.build]]]]].
+        /// </summary>
+        static bool ForThisBuild(string decoration)
+        {
+            var p = decoration.Split('.');
+            int major, minor, build;
+            if (p.Length > 1 && int.TryParse(p[1], out major))
+            {
+                minor = p.Length > 2 && int.TryParse(p[2], out minor) ? minor : 0;
+                if (major > 10 || (major == 10 && minor > 0)) return false;
+            }
+            if (p.Length > 5 && int.TryParse(p[5], out build) && OsInfo.Build > 0 && build > OsInfo.Build) return false;
+            return true;
+        }
+
         static string StripComment(string s)
         {
             bool quoted = false;
@@ -462,7 +488,11 @@ namespace DriveUp
                 case 0x800B0100:
                 case 0x800B0109:
                 case 0x800B010A: return L.T("Подпись драйвера не прошла проверку", "The driver signature did not verify");
-                case 0xE0000235: return L.T("Драйвер для другой архитектуры", "The driver is for another architecture");
+                case 0xE0000234: return L.T("Драйвер для другой архитектуры", "The driver is for another architecture");
+                case 0xE0000235: return L.T("DriveUP запущен как 32-битная программа — так драйвер не установить", "DriveUP runs as a 32-bit program — it cannot install the driver");
+                case 0xE000024B: return L.T("Файл драйвера изменён — не совпадает с подписью", "A driver file was changed — it does not match the signature");
+                case 0xE0000249: return L.T("Windows заблокировала этот драйвер (список уязвимых драйверов)", "Windows blocks this driver (vulnerable driver list)");
+                case 0xE0000247: return L.T("Windows не смогла добавить драйвер в хранилище", "Windows could not add the driver to the store");
                 case 0xE0000203:
                 case 0xE000020B: return L.T("Подходящее устройство не найдено", "No matching device found");
                 case 0xE0000248: return L.T("Установка этого драйвера запрещена политикой", "Installing this driver is blocked by policy");

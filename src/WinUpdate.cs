@@ -294,13 +294,9 @@ namespace DriveUp
             downloader.Updates = toDownload;
             dynamic dres = null;
             var cb = new WuCallbacks();
-            dynamic job = null;
-            try { job = downloader.BeginDownload(cb, cb, null); }
-            catch (COMException ex)
-            {
-                if ((uint)ex.ErrorCode == 0x80240044u) throw;   // no rights: let the caller say so
-            }
-            if (job != null)
+            // Always the asynchronous call: the synchronous one (once a fallback for old agents) has no timeout and
+            // cannot be stopped. Every supported Windows has BeginDownload; its error is the result.
+            dynamic job = downloader.BeginDownload(cb, cb, null);
             {
                 var watch = new Stall(TimeSpan.FromMinutes(20), TimeSpan.FromHours(3));
                 while (!(bool)job.IsCompleted)
@@ -319,7 +315,6 @@ namespace DriveUp
                 }
                 dres = downloader.EndDownload(job);
             }
-            else if (!abort) dres = downloader.Download();   // asynchronous download refused (old agent): in one go
             progress(0, 1, updates.Count - 1);
 
             if (abort) throw Cancelled();
@@ -352,13 +347,7 @@ namespace DriveUp
             try { installer.AllowSourcePrompts = false; } catch { }
             installer.Updates = toInstall;
             dynamic ires;
-            dynamic ijob = null;
-            try { ijob = installer.BeginInstall(cb, cb, null); }
-            catch (COMException ex)
-            {
-                if ((uint)ex.ErrorCode == 0x80240044u) throw;   // no rights: let the caller say so
-            }
-            if (ijob != null)
+            dynamic ijob = installer.BeginInstall(cb, cb, null);
             {
                 // A big graphics driver can sit on one step for many minutes: only half an hour without any move counts as stuck.
                 var watch = new Stall(TimeSpan.FromMinutes(30), TimeSpan.FromHours(3));
@@ -373,12 +362,17 @@ namespace DriveUp
                         watch.Saw(pct + "|" + idx + "|" + (int)pr.CurrentUpdatePercentComplete);
                     }
                     catch { }
-                    watch.Check(ijob, L.T("установка", "the installation"));
+                    try { watch.Check(ijob, L.T("установка", "the installation")); }
+                    catch
+                    {
+                        // Stopped or stuck: what the agent already installed stays installed (and may need a restart).
+                        Finished(ijob, installing, result);
+                        throw;
+                    }
                     Thread.Sleep(150);
                 }
                 ires = installer.EndInstall(ijob);
             }
-            else ires = installer.Install();   // asynchronous install refused (old agent): in one go
             progress(1, 1, updates.Count - 1);
 
             try { result.RebootRequired = (bool)ires.RebootRequired; } catch { }
@@ -409,6 +403,34 @@ namespace DriveUp
                 }
             }
             return result;
+        }
+
+        /// <summary>After a stop in the middle of an install: marks the updates the agent had already installed.</summary>
+        static void Finished(dynamic ijob, List<DriverUpdate> installing, UpdateResult result)
+        {
+            try
+            {
+                dynamic pr = ijob.GetProgress();
+                for (int i = 0; i < installing.Count; i++)
+                {
+                    int code = 0;
+                    bool reboot = false;
+                    try
+                    {
+                        dynamic r = pr.GetUpdateResult(i);
+                        code = (int)r.ResultCode;
+                        reboot = (bool)r.RebootRequired;
+                    }
+                    catch { }
+                    if (code != 2 && code != 3) continue;
+                    var u = installing[i];
+                    u.Installed = true;
+                    u.Status = L.T("Установлено", "Installed");
+                    if (!result.Installed.Contains(u)) result.Installed.Add(u);
+                    if (reboot) result.RebootRequired = true;
+                }
+            }
+            catch { }
         }
 
         /// <summary>Plain words for the Windows Update errors people actually meet.</summary>

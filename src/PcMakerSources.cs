@@ -25,8 +25,9 @@ namespace DriveUp
             XmlDocument doc = null;
             foreach (string release in Releases(board))
             {
+                // A broken file (an error page with 200, a cut cab) must not end the whole check: try the next release.
                 try { doc = VendorCheck.CabXml(VendorCheck.GetBytes(Root + board + "/" + board + "_64_" + release + ".cab", null, 30000)); break; }
-                catch (System.Net.WebException) { }
+                catch (Exception) { doc = null; }
             }
             return doc == null ? result : Match(doc, devices);
         }
@@ -174,11 +175,16 @@ namespace DriveUp
                 foreach (XmlElement dev in sc.GetElementsByTagName("Device"))
                 {
                     string version = dev.GetAttribute("version");
-                    if (version.Length == 0) version = sc.GetAttribute("vendorVersion");
+                    // Without a driver version of its own the entry only has the package's; Dell packages also list
+                    // unrelated hardware (a USB audio package names NVIDIA GPUs). Then only a version of the same
+                    // scheme counts (same first number) — otherwise the "update" would be offered for ever.
+                    bool packageOnly = version.Length == 0;
+                    if (packageOnly) version = sc.GetAttribute("vendorVersion");
                     foreach (string id in Ids(dev))
                         foreach (var d in devices)
                         {
                             if (!d.HasDriver || !VendorCheck.HasId(d, id) || VendorCheck.Compare(version, d.VersionText) <= 0) continue;
+                            if (packageOnly && !VendorCheck.SameScheme(version, d.VersionText)) continue;
                             Tuple<XmlElement, string> was;
                             if (!best.TryGetValue(d, out was) || VendorCheck.Compare(version, was.Item2) > 0) best[d] = Tuple.Create(sc, version);
                         }
