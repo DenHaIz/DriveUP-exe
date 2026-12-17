@@ -31,8 +31,6 @@ namespace DriveUp
         Change,
         /// <summary>Already as the mode wants it.</summary>
         Same,
-        /// <summary>Changed earlier by another mode; this one puts it back as it was.</summary>
-        Return,
         /// <summary>A row of the "Changed" list: was → now, with its own "Return" button.</summary>
         Changed,
         /// <summary>A group title ("Power and processor"): ticks or unticks the whole group.</summary>
@@ -69,7 +67,7 @@ namespace DriveUp
         /// <summary>Info rows: the network check's finding shown on this row.</summary>
         public NetFinding Finding;
 
-        public bool Actionable { get { return Kind == TuneKind.Change || Kind == TuneKind.Return; } }
+        public bool Actionable { get { return Kind == TuneKind.Change; } }
         /// <summary>Can be run (again): not started yet, or failed last time.</summary>
         public bool Ready { get { return State == TuneState.Idle || State == TuneState.Failed; } }
     }
@@ -602,15 +600,20 @@ namespace DriveUp
                     });
                 return s;
             };
-            // A laptop on its maker's (or its own) power plan: switching to Balanced replaces that plan's battery
-            // settings too, so it is offered, not ticked.
+            // A laptop on any plan but Balanced (its maker's, a custom one, High performance, Power saver): switching
+            // to Balanced replaces that plan's battery settings too, so it is offered with a warning, not ticked.
             Func<Machine, string, Func<string>, TuneStep> powerStep = (m, value, why) =>
             {
-                string now = null;
-                try { now = power.ValueOf(power.Capture()); } catch { }
-                return m.Mobile && now != null && now.StartsWith("plan:")
-                    ? Opt(power, value, why, () => L.T("сейчас включена схема питания производителя или своя — её заменит «Сбалансированная» вместе с настройками работы от батареи",
-                                                       "the maker's or a custom power plan is active — Balanced replaces it, battery settings included"))
+                bool other = false;
+                try
+                {
+                    Guid active;
+                    other = Guid.TryParse(power.Capture().Split('|')[0], out active) && active != PowerApi.Balanced;
+                }
+                catch { }
+                return m.Mobile && other
+                    ? Opt(power, value, why, () => L.T("сейчас включена другая схема питания (производителя, своя, высокая производительность или экономия) — её заменит «Сбалансированная» вместе с настройками работы от батареи",
+                                                       "another power plan is active (the maker's, a custom one, High performance or Power saver) — Balanced replaces it, battery settings included"))
                     : Step(power, value, why);
             };
             // Distributed link tracking: only domain networks use it.
@@ -1019,11 +1022,23 @@ namespace DriveUp
                 var row = new TuneRow { Tweak = t, Category = t.Category, Kind = TuneKind.Changed, Was = "", Checked = false };
                 // One unreadable saved state must not empty the whole list (or stop /restore before it starts).
                 try { row.Was = t.ValueOfAll(kv.Value); } catch { }
-                string raw = null;
-                try { raw = t.CaptureAll(); row.Now = t.ValueOfAll(raw); }
-                catch { row.Now = ""; }
                 string w;
                 when.TryGetValue(kv.Key, out w);
+                string raw = null;
+                try
+                {
+                    // Another user's own setting is read in their settings (not this account's, which could match by
+                    // chance and make it forgotten); one that only their session can read stays as it is.
+                    string owner = OwnerOf(w);
+                    if (t.OwnState(kv.Value) && !Mine(owner))
+                    {
+                        if (!t.SessionOnly && AllUsers.Sids.Contains(owner, StringComparer.OrdinalIgnoreCase))
+                            AllUsers.With(owner, () => raw = t.Capture());
+                    }
+                    else raw = t.CaptureAll();
+                    row.Now = raw != null ? t.ValueOfAll(raw) : "";
+                }
+                catch { raw = null; row.Now = ""; }
                 // Already exactly as before DriveUP for everyone it was changed for (put back by hand, or gone with
                 // its app): nothing to return.
                 if (raw != null && raw == kv.Value)
@@ -1060,6 +1075,9 @@ namespace DriveUp
         {
             string raw = Saved(t.Id);
             bool fresh = raw == null;
+            if (!fresh && t.OwnState(raw) && !Mine(OwnerOf(When(t.Id))))
+                throw new InvalidOperationException(L.T("это уже изменено для другого пользователя — сначала верните его на вкладке «Изменено»",
+                                                        "this was changed for another user already — return it under Changed first"));
             // "mode|time|user": who was at the desktop.
             string stamp = mode.Id + "|" + DateTime.Now.ToString("s", CultureInfo.InvariantCulture) + "|" + UserSid();
             // Saved before 1.7 for the desktop user only: the other users' old states are read now (they are still
@@ -1108,6 +1126,23 @@ namespace DriveUp
         {
             string raw = Saved(t.Id);
             if (raw == null) return;
+            string owner = OwnerOf(When(t.Id));
+            if (t.OwnState(raw) && !Mine(owner))
+            {
+                // Another user's own setting goes back into that user's settings, never into this account's.
+                if (t.SessionOnly)
+                    throw new InvalidOperationException(L.T("вернётся, когда DriveUP откроет пользователь, для которого это меняли", "goes back when the user it was changed for opens DriveUP"));
+                using (AllUsers.Mount())
+                {
+                    if (!AllUsers.Sids.Contains(owner, StringComparer.OrdinalIgnoreCase))
+                        throw new InvalidOperationException(AllUsers.Exists(owner)
+                            ? L.T("настройки того пользователя сейчас недоступны (профиль занят) — попробуйте позже", "that user's settings cannot be loaded now (profile in use) — try again later")
+                            : L.T("этого пользователя больше нет на компьютере", "that user is no longer on this PC"));
+                    AllUsers.With(owner, () => t.Restore(raw));
+                }
+                Forget(t.Id);
+                return;
+            }
             try { t.RestoreAll(raw); }
             catch (PartlyReturned p)
             {
@@ -1122,6 +1157,27 @@ namespace DriveUp
         {
             lock (Settings.Sync) Settings.TuneSaved[id] = left;
             Settings.Save();
+        }
+
+        static string When(string id)
+        {
+            string w;
+            lock (Settings.Sync) Settings.TuneWhen.TryGetValue(id, out w);
+            return w;
+        }
+
+        /// <summary>The user recorded with a change ("mode|time|SID"), or null for older saves.</summary>
+        static string OwnerOf(string when)
+        {
+            if (when == null) return null;
+            var p = when.Split('|');
+            return p.Length > 2 && p[2].Length > 0 ? p[2] : null;
+        }
+
+        /// <summary>The change was made for the person at the desktop now (or it is too old to say).</summary>
+        static bool Mine(string owner)
+        {
+            return owner == null || string.Equals(owner, UserSid(), StringComparison.OrdinalIgnoreCase);
         }
 
         /// <summary>The person at the desktop (recorded with a change).</summary>
@@ -1158,7 +1214,17 @@ namespace DriveUp
                 catch (Exception ex) { failed++; errors.Add(r.Tweak.Name() + ": " + ex.Message); }
             }
             // Network cards whose driver settings went back are restarted once.
-            try { NicRestart.Flush(); } catch { }
+            try
+            {
+                int off;
+                NicRestart.Flush(out off);
+                if (off > 0)
+                {
+                    failed++;
+                    errors.Add(L.T("сетевая карта не включилась после перезапуска — включите её в «Сетевых подключениях»", "the network card did not come back on — switch it on in Network Connections"));
+                }
+            }
+            catch { }
             Journal.Add(JournalKind.TuneReturn, done, failed, "/restore");
             string text = done + failed == 0
                 ? L.T("DriveUP ничего не менял — возвращать нечего.", "DriveUP changed nothing — there is nothing to return.")
@@ -1182,7 +1248,7 @@ namespace DriveUp
         public static List<TuneRow> Order(IEnumerable<TuneRow> rows)
         {
             var list = rows.Where(r => r.Kind != TuneKind.Header).ToList();
-            return list.Where(r => r.Kind == TuneKind.Return || r.Kind == TuneKind.Changed).OrderByDescending(r => OrderKey(r.Tweak))
+            return list.Where(r => r.Kind == TuneKind.Changed).OrderByDescending(r => OrderKey(r.Tweak))
                 .Concat(list.Where(r => r.Kind == TuneKind.Change).OrderBy(r => OrderKey(r.Tweak))).ToList();
         }
     }

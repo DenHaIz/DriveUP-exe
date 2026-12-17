@@ -127,10 +127,5 @@ namespace DriveUp
             b.Text = L.T(ru, en) + tail;
             b.Width = b.PreferredWidth;
         }
-
-        protected static SmoothLabel Heading()
-        {
-            return new SmoothLabel { AutoSize = false, Font = Theme.HeadFont, TextAlign = ContentAlignment.MiddleLeft, UseMnemonic = false };
-        }
     }
 }

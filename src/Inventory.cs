@@ -3,6 +3,8 @@ using System.Collections.Generic;
 using System.Drawing;
 using System.Linq;
 using System.Management;
+using System.Runtime.CompilerServices;
+using System.Threading;
 using System.Windows.Forms;
 
 namespace DriveUp
@@ -26,16 +28,40 @@ namespace DriveUp
 
         public static int Attention { get { return Devices.Count(d => d.NeedsAttention); } }
 
+        // Each read is numbered when it starts: a read that started earlier but ended later (a refresh during
+        // an install's own re-read) must not put the older picture back.
+        static long readSeq, shownSeq;
+        static readonly ConditionalWeakTable<List<Device>, StrongBox<long>> readNo = new ConditionalWeakTable<List<Device>, StrongBox<long>>();
+
         /// <summary>Loads devices on the calling (background) thread; hand the result to SetDevices on the UI thread.</summary>
         public static List<Device> LoadDevices(out Dictionary<string, Bitmap> icons)
         {
+            long no = Interlocked.Increment(ref readSeq);
             icons = new Dictionary<string, Bitmap>(StringComparer.OrdinalIgnoreCase);
-            try { return DriveUp.Devices.Load(icons); }
-            catch { return new List<Device>(); }
+            List<Device> list;
+            try { list = DriveUp.Devices.Load(icons); }
+            catch { list = new List<Device>(); }
+            readNo.Add(list, new StrongBox<long>(no));
+            return list;
         }
 
         public static void SetDevices(List<Device> list, Dictionary<string, Bitmap> icons)
         {
+            StrongBox<long> no;
+            if (readNo.TryGetValue(list, out no))
+            {
+                if (no.Value < shownSeq)
+                {
+                    // Older than what is shown: dropped (with its icons, unless the same bitmaps are in use).
+                    foreach (var kv in icons)
+                    {
+                        Bitmap cur;
+                        if (!Icons.TryGetValue(kv.Key, out cur) || cur != kv.Value) kv.Value.Dispose();
+                    }
+                    return;
+                }
+                shownSeq = no.Value;
+            }
             foreach (var kv in icons)
             {
                 Bitmap old;

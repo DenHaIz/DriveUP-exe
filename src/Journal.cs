@@ -60,7 +60,11 @@ namespace DriveUp
             });
             lock (sync)
             {
-                try { File.AppendAllText(Settings.LogPath, line + Environment.NewLine, new UTF8Encoding(false)); }
+                try
+                {
+                    SafePath.Unlink(Settings.LogPath);
+                    File.AppendAllText(Settings.LogPath, line + Environment.NewLine, new UTF8Encoding(false));
+                }
                 catch { }
             }
         }

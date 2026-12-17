@@ -231,11 +231,6 @@ namespace DriveUp
             Invalidate();
         }
 
-        static float SineInOut(float t)
-        {
-            return (float)(0.5 - 0.5 * Math.Cos(Math.PI * Math.Max(0, Math.Min(1, t))));
-        }
-
         /// <summary>From p0 moving at m0 (distance per whole travel) to p1 at rest, t 0..1.</summary>
         static float Hermite(float p0, float p1, float m0, float t)
         {
@@ -266,8 +261,8 @@ namespace DriveUp
                     const float period = 2.1f, reach = 230f, min = 24f;
                     float cyc = sec / period;
                     float k = (float)Math.Floor(cyc), u = cyc - k;
-                    float head = reach * SineInOut(Math.Min(1, u * 2));
-                    float tail = reach * SineInOut(Math.Max(0, u * 2 - 1));
+                    float head = reach * Anim.SineInOut(Math.Min(1, u * 2));
+                    float tail = reach * Anim.SineInOut(Math.Max(0, u * 2 - 1));
                     start = Logo.SolidStart + sec * 120 + k * reach + tail;
                     sweep = min + head - tail;
                     return;

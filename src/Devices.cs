@@ -11,7 +11,7 @@ namespace DriveUp
     class Device : IRowInfo, ISortable
     {
         public string InstanceId = "", Name = "", ClassName = "", ClassKey = "", ClassGuid = "";
-        public string Manufacturer = "", Provider = "", VersionText = "", InfName = "";
+        public string Provider = "", VersionText = "";
         public DateTime? Date;
         public Version Version;
         public string[] HardwareIds = new string[0], CompatibleIds = new string[0];
@@ -90,7 +90,7 @@ namespace DriveUp
 
         const int DIGCF_PRESENT = 0x2, DIGCF_ALLCLASSES = 0x4;
         const int SPDRP_DEVICEDESC = 0x0, SPDRP_HARDWAREID = 0x1, SPDRP_COMPATIBLEIDS = 0x2, SPDRP_CLASS = 0x7,
-                  SPDRP_MFG = 0xB, SPDRP_FRIENDLYNAME = 0xC;
+                  SPDRP_FRIENDLYNAME = 0xC;
         const int DN_HAS_PROBLEM = 0x400;
         static readonly IntPtr InvalidHandle = new IntPtr(-1);
 
@@ -161,12 +161,10 @@ namespace DriveUp
                     d.ClassGuid = data.ClassGuid.ToString("B");
                     d.ClassName = ClassDescription(data.ClassGuid);
                     if (d.ClassName.Length == 0) d.ClassName = d.ClassKey.Length > 0 ? d.ClassKey : L.T("Другие устройства", "Other devices");
-                    d.Manufacturer = RegString(set, ref data, SPDRP_MFG);
                     d.HardwareIds = RegMulti(set, ref data, SPDRP_HARDWAREID);
                     d.CompatibleIds = RegMulti(set, ref data, SPDRP_COMPATIBLEIDS);
                     d.VersionText = PropString(set, ref data, ref DriverVersion);
                     d.Provider = PropString(set, ref data, ref DriverProvider);
-                    d.InfName = PropString(set, ref data, ref DriverInfPath);
                     d.Date = PropDate(set, ref data, ref DriverDate);
                     d.Version = ParseVersion(d.VersionText);
 

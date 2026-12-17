@@ -141,10 +141,9 @@ namespace DriveUp
         public LinkKind Kind;
         public bool Virtual;
         public long Speed;
-        public int Index, Mtu;
+        public int Index;
         public IPAddress Gateway;
         public List<IPAddress> Dns = new List<IPAddress>();
-        public bool StaticDns;
         public bool GlobalV6;
         public DateTime DriverDate;
         public string DriverVersion = "", Provider = "";
@@ -408,10 +407,9 @@ namespace DriveUp
         public static bool Echoes(IPAddress ip)
         {
             var p = new Prober(ip, false);
-            return !double.IsNaN(p.Once(800)) || !double.IsNaN(p.Once(800));
+            try { return !double.IsNaN(p.Once(800)) || !double.IsNaN(p.Once(800)); }
+            finally { p.Dispose(); }
         }
-
-        public string How { get { return Tcp ? "TCP " + Port : "ICMP"; } }
 
         public void Dispose() { if (ping != null) ping.Dispose(); }
     }
@@ -525,7 +523,7 @@ namespace DriveUp
         /// <summary>TCP segments sent again while uploading (% of those sent then): loss on the way out.</summary>
         public double Retransmit = double.NaN;
         /// <summary>The adapter's own counters: since it came up, and during the speed test.</summary>
-        public NicCounters NicStart, NicLoadFrom, NicLoadTo;
+        public NicCounters NicLoadFrom, NicLoadTo;
         public readonly List<NetFinding> Findings = new List<NetFinding>();
         public int PathMtu;
         /// <summary>Reconnections of the real link over the last 7 days (not counting start-up and sleep), and when.</summary>
@@ -541,8 +539,6 @@ namespace DriveUp
         public bool JumboBroken, UsbAdapter, DiscardsUnderLoad, RxAtMax;
         NetFinding BloatDownRow, BloatUpRow;
         public string Colo = "";
-        /// <summary>A newer driver for the card that DriveUP found (catalog, maker's site, Windows Update), or null.</summary>
-        public string NewerDriver;
         public bool DriverLookedUp;
         /// <summary>TCP while the check only pinged: each program's sends and resends, and Windows' totals.</summary>
         public List<TcpShare> IdleShares = new List<TcpShare>();
@@ -714,18 +710,12 @@ namespace DriveUp
                 {
                     var ip = nic.GetIPProperties();
                     var v4 = ip.GetIPv4Properties();
-                    if (v4 != null) { a.Index = v4.Index; a.Mtu = v4.Mtu; }
+                    if (v4 != null) a.Index = v4.Index;
                     a.Gateway = ip.GatewayAddresses.Select(g => g.Address)
                         .FirstOrDefault(g => g.AddressFamily == AddressFamily.InterNetwork && !g.Equals(IPAddress.Any));
                     a.Dns = ip.DnsAddresses.Where(d => d.AddressFamily == AddressFamily.InterNetwork).Take(3).ToList();
                     a.GlobalV6 = ip.UnicastAddresses.Any(u => u.Address.AddressFamily == AddressFamily.InterNetworkV6 &&
                         !u.Address.IsIPv6LinkLocal && !u.Address.IsIPv6SiteLocal && (u.Address.GetAddressBytes()[0] & 0xE0) == 0x20);
-                }
-                catch { }
-                try
-                {
-                    var ns = Reg.Get(true, @"SYSTEM\CurrentControlSet\Services\Tcpip\Parameters\Interfaces\" + a.Guid, "NameServer") as string;
-                    a.StaticDns = !string.IsNullOrWhiteSpace(ns);
                 }
                 catch { }
                 a.ClassKey = ClassKeyOf(a.Guid);
@@ -778,7 +768,6 @@ namespace DriveUp
             }
             link.Glyph = p.Kind == LinkKind.WiFi ? "\uE701" : p.Kind == LinkKind.Mobile ? "\uEC3B" : "\uE839";
             string kind = p.Kind == LinkKind.WiFi ? "Wi-Fi" : p.Kind == LinkKind.Mobile ? L.T("мобильная сеть", "mobile network") : L.T("кабель (Ethernet)", "cable (Ethernet)");
-            NicStart = NicCounters.Read(p.Nic);
             try
             {
                 using (var s = new ManagementObjectSearcher(@"root\StandardCimv2", "SELECT FullDuplex FROM MSFT_NetAdapter WHERE DeviceID='" + p.Guid.Replace("'", "") + "'"))
@@ -1613,7 +1602,6 @@ namespace DriveUp
         public List<TcpShare> UpShares = new List<TcpShare>();
         /// <summary>The loaded delay's 95th percentile over the quiet median (ms).</summary>
         public double PeakDown = double.NaN, PeakUp = double.NaN;
-        public string GradeDown = "", GradeUp = "";
         /// <summary>The last HTTP status the speed test server gave instead of data (429: too many tests), 0 = none.</summary>
         public volatile int LoadStatus;
 
@@ -1782,7 +1770,6 @@ namespace DriveUp
             // Loaded, and the answers stopped coming: the worst case of all, not "no figure".
             bool drowned = g == "" && !double.IsNaN(mbps) && r.Count >= 5 && r.Received < 5;
             if (drowned) { g = "F"; if (down) BloatDown = 1000; else BloatUp = 1000; }
-            if (down) GradeDown = g; else GradeUp = g;
             string byDelay = Grade(added);
             bool lossLed = !drowned && g != "" && Array.IndexOf(Grades, g) > Array.IndexOf(Grades, byDelay) && loss >= 1;
             NetLevel lv = g == "" ? NetLevel.Info : g == "A+" || g == "A" ? NetLevel.Good : g == "B" ? NetLevel.Info : g == "C" ? NetLevel.Warn : NetLevel.Bad;
@@ -2079,7 +2066,8 @@ namespace DriveUp
             Quiet = new Rtt();
             // To the router over Wi-Fi (that is where scans hurt), otherwise to the internet.
             var p = Physical != null && Physical.Kind == LinkKind.WiFi && gw != null && Gateway.Received > 0 ? new Prober(gw, false) : InternetProbe;
-            Sample(p, Quiet, f, 120, 250);
+            try { Sample(p, Quiet, f, 120, 250); }
+            finally { if (p != InternetProbe) p.Dispose(); }
             if (Cancel) return;
             var spikes = Quiet.Spikes();
             // Spikes at a steady interval (Wi-Fi background scans come every ~60 s, some drivers 20–30 s).
@@ -2556,7 +2544,6 @@ namespace DriveUp
                 DriverLookedUp = dev != null;
             }
             catch { }
-            NewerDriver = newer;
             string page = null;
             try
             {

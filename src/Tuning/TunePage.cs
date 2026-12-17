@@ -322,12 +322,10 @@ namespace DriveUp
                 return;
             }
             int change = rows.Count(r => r.Kind == TuneKind.Change && r.Checked && r.Ready);
-            int back = rows.Count(r => r.Kind == TuneKind.Return && r.Checked && r.Ready);
             int reboot = rows.Count(r => r.Actionable && r.Checked && r.Tweak.NeedsReboot);
             int same = rows.Count(r => r.Kind == TuneKind.Same);
             var parts = new List<string>();
             if (change > 0) parts.Add(L.T("изменится: ", "changes: ") + change);
-            if (back > 0) parts.Add(L.T("вернётся: ", "goes back: ") + back);
             if (reboot > 0) parts.Add(L.T("после перезагрузки: ", "after a restart: ") + reboot);
             var stopping = rows.Where(r => r.Actionable && r.Checked && r.Procs > 0).ToList();
             if (stopping.Count > 0)
@@ -336,7 +334,7 @@ namespace DriveUp
             if (parts.Count == 0 && same > 0) parts.Add(L.T("всё уже настроено так", "everything is already set like this"));
             else if (same > 0) parts.Add(L.T("уже так: ", "already set: ") + same);
             info.SetText(string.Join(" · ", parts));
-            btnApply.Enabled = !working && !planLoading && change + back > 0;
+            btnApply.Enabled = !working && !planLoading && change > 0;
         }
 
         public override string Status
@@ -373,6 +371,9 @@ namespace DriveUp
             int seq = ++loadSeq;
             bool changedView = showChanged;
             var mode = selected;
+            // "Apply" waits for the fresh rows: the ones on screen may be read before the last change.
+            planLoading = true;
+            UpdateInfo();
             Host.BeginBusy();
             new Thread(() =>
             {
@@ -392,6 +393,7 @@ namespace DriveUp
                 {
                     Host.EndBusy();
                     if (seq != loadSeq) return;
+                    planLoading = false;
                     machine = m;
                     recommended = rec;
                     loaded = true;
@@ -661,8 +663,7 @@ namespace DriveUp
                         Thread.Sleep(70);   // long enough to see each one being done
                         try
                         {
-                            if (r.Kind == TuneKind.Return) Tuner.Return(r.Tweak);
-                            else Tuner.Change(r.Tweak, r.Target, mode);
+                            Tuner.Change(r.Tweak, r.Target, mode);
                             done++;
                             names.Add(r.Tweak.Name());
                             if (r.Tweak.NeedsReboot) reboot = true;
@@ -1138,7 +1139,12 @@ namespace DriveUp
         {
             if (!NicRestart.Pending) return;
             Post(() => info.SetText(L.T("Перезапускаю сетевую карту — связь пропадёт на несколько секунд…", "Restarting the network card — the connection drops for a few seconds…")));
-            if (NicRestart.Flush().Count > 0)
+            int off;
+            int failed = NicRestart.Flush(out off);
+            if (off > 0)
+                Post(() => Host.ShowToast(L.T("Сетевая карта не включилась после перезапуска — включите её в «Сетевых подключениях» или перезагрузите компьютер",
+                                              "The network card did not come back on — switch it on in Network Connections or restart the computer"), ToastKind.Error));
+            else if (failed > 0)
                 Post(() => Host.ShowToast(L.T("Сетевую карту не удалось перезапустить — изменения заработают после перезагрузки", "Could not restart the network card — the changes apply after a restart"), ToastKind.Info));
         }
     }

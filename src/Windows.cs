@@ -127,9 +127,8 @@ namespace DriveUp
     class TextRow : IRowInfo
     {
         public RowKind Kind;
-        public string Icon;
         public RowKind RowKind { get { return Kind; } }
-        public string IconPath { get { return Icon; } }
+        public string IconPath { get { return null; } }
         public int Dot { get { return 0; } }
     }
 }

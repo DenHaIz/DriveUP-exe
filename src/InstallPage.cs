@@ -90,6 +90,7 @@ namespace DriveUp
 
             Resize += (s, e) => LayoutPage();
             Downloads.Finished += job => { if (!IsDisposed && job.State == DownloadState.Done) Receive(job); };
+            Downloads.Resend += job => { if (!IsDisposed) Receive(job); };
             Inventory.Changed += () =>
             {
                 // New devices (after an install or a rescan) may change what each driver is for.
@@ -316,6 +317,9 @@ namespace DriveUp
             Host.BeginBusy();
             UpdateButtons();
             var known = new HashSet<string>(drivers.Select(d => d.Path), StringComparer.OrdinalIgnoreCase);
+            // The same package by another way (a .cab unpacked again, every dated backup of one driver, a catalog driver
+            // also fetched from Devices): one row, not one more install of the same driver.
+            var knownHashes = new HashSet<string>(drivers.Where(d => d.Hash.Length > 0).Select(d => d.Hash), StringComparer.OrdinalIgnoreCase);
             var th = new Thread(() =>
             {
                 var installers = new List<string>();
@@ -336,6 +340,7 @@ namespace DriveUp
                     try
                     {
                         var parsed = InfFiles.Parse(f, devices);
+                        if (parsed.Hash.Length > 0 && !knownHashes.Add(parsed.Hash)) continue;
                         parsed.Job = from;
                         found.Add(parsed);
                     }
@@ -488,7 +493,9 @@ namespace DriveUp
 
         void DoInstall()
         {
-            var queue = drivers.Where(d => d.IsChecked && d.Checkable).ToList();
+            // One install per package even if two rows hold the same .inf.
+            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var queue = drivers.Where(d => d.IsChecked && d.Checkable && (d.Hash.Length == 0 || seen.Add(d.Hash))).ToList();
             if (queue.Count == 0 || installing || !Host.CanStartOperation()) return;
             // Firmware (BIOS) only with its own confirmation and the charger plugged in.
             var firmware = queue.Where(Firmware.Is).ToList();
@@ -608,7 +615,8 @@ namespace DriveUp
                     bool rb;
                     string prepError;
                     int code;
-                    if (work.IsAlive)
+                    bool alive = work.IsAlive;
+                    if (alive)
                     {
                         // Left behind: Windows finishes or rolls the driver back on its own; a restart settles it.
                         stuck = true;
@@ -635,7 +643,9 @@ namespace DriveUp
                             drv.State = InfState.Failed;
                             drv.Error = InfFiles.ErrorText(code);
                         }
-                        drv.IsChecked = drv.State == InfState.Failed;
+                        // Still running behind (a hung install, an installer DriveUP stopped waiting for): not ticked
+                        // for a second run of the same driver on top of the first.
+                        drv.IsChecked = drv.State == InfState.Failed && !alive && !(drv.IsInstaller && StillRunning(drv.Path));
                         UpdateRow(drv);
                         var row = RowOf(drv);
                         if (row != null) lv.Flash(new[] { row }, drv.State == InfState.Failed ? Theme.Current.Danger : Theme.Current.Success);
@@ -656,6 +666,13 @@ namespace DriveUp
             }) { IsBackground = true };
             th.SetApartmentState(ApartmentState.STA);
             th.Start();
+        }
+
+        static bool StillRunning(string file)
+        {
+            string dir;
+            try { dir = Path.GetDirectoryName(file); } catch { return false; }
+            lock (VendorInstall.StillRunning) return VendorInstall.StillRunning.Contains(dir);
         }
 
         void InstallDone(List<InfDriver> queue, bool reboot, string rpError, List<Device> devs, Dictionary<string, Bitmap> icons, bool hung)

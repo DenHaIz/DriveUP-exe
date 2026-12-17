@@ -49,6 +49,45 @@ namespace DriveUp
             return (data.Reserved0 & 0x20000000) != 0;   // IsReparseTagNameSurrogate
         }
 
+        [StructLayout(LayoutKind.Sequential)]
+        struct BY_HANDLE_FILE_INFORMATION
+        {
+            public uint Attributes;
+            public System.Runtime.InteropServices.ComTypes.FILETIME Created, Accessed, Written;
+            public uint Volume, SizeHigh, SizeLow, Links, IndexHigh, IndexLow;
+        }
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        static extern bool GetFileInformationByHandle(Microsoft.Win32.SafeHandles.SafeFileHandle file, out BY_HANDLE_FILE_INFORMATION info);
+
+        /// <summary>
+        /// Before DriveUP (as administrator) writes one of its own files in a folder others may write — the .ini and
+        /// the journal next to a portable exe: a link or a second hard link put there in its place is removed (only
+        /// that name goes, never the file it points to), so the write cannot land in a file of Windows or of someone else.
+        /// </summary>
+        public static void Unlink(string path)
+        {
+            try
+            {
+                var attr = File.GetAttributes(path);   // the name itself (a link is not followed); throws when absent
+                if ((attr & FileAttributes.ReparsePoint) != 0 && IsLink(path))
+                {
+                    if ((attr & FileAttributes.Directory) != 0) Directory.Delete(path, false);   // the junction alone
+                    else File.Delete(path);
+                    return;
+                }
+                if ((attr & FileAttributes.Directory) != 0) return;
+                bool shared;
+                using (var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
+                {
+                    BY_HANDLE_FILE_INFORMATION info;
+                    shared = GetFileInformationByHandle(fs.SafeFileHandle, out info) && info.Links > 1;
+                }
+                if (shared) File.Delete(path);
+            }
+            catch { }
+        }
+
         /// <summary>
         /// Staging folders left by an earlier run (closed mid-download, power cut) are removed at start:
         /// only DriveUP-* under %SystemRoot%\Temp, older than half a day, never through a link, and only those
@@ -147,6 +186,30 @@ namespace DriveUp
             if (!Measure(from, ref bytes, ref files, maxBytes, maxFiles, 0)) return null;
             string to = NewStaging();
             Copy(from, to, 0);
+            return to;
+        }
+
+        /// <summary>
+        /// Copies only these files (paths inside the folder, none through a link) into a new protected staging
+        /// folder; null when one of them is a link or leads out of the folder.
+        /// </summary>
+        public static string StageFiles(string from, List<string> files)
+        {
+            string root = Path.GetFullPath(from).TrimEnd('\\') + "\\";
+            foreach (var rel in files)
+            {
+                string full = Path.GetFullPath(Path.Combine(root, rel));
+                if (!full.StartsWith(root, StringComparison.OrdinalIgnoreCase) || IsLink(full)) return null;
+                for (string d = Path.GetDirectoryName(full); d.Length > root.Length; d = Path.GetDirectoryName(d))
+                    if (IsLink(d)) return null;
+            }
+            string to = NewStaging();
+            foreach (var rel in files)
+            {
+                string target = Path.Combine(to, rel);
+                Directory.CreateDirectory(Path.GetDirectoryName(target));
+                File.Copy(Path.Combine(root, rel), target, false);
+            }
             return to;
         }
 

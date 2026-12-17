@@ -294,6 +294,7 @@ namespace DriveUp
         public StartupTweak(bool machine, string sub, string entry)
         {
             Machine = machine;
+            OwnUser = !machine;
             Sub = sub;
             Entry = entry;
             Id = MakeId(machine, sub, entry);
@@ -542,6 +543,7 @@ namespace DriveUp
 
         public PackagedStartupTweak(string family, string task)
         {
+            OwnUser = true;
             Family = family;
             Task = task;
             Id = "pkg." + Convert.ToBase64String(Encoding.UTF8.GetBytes(family + "|" + task)).Replace('=', '_').Replace('+', '-').Replace('/', '~');
@@ -641,9 +643,16 @@ namespace DriveUp
         }
     }
 
-    /// <summary>Window, menu and taskbar animations.</summary>
+    /// <summary>
+    /// Window, menu and taskbar animations, for every user of the PC: the account DriveUP runs as through
+    /// SystemParametersInfo (at once), everyone else in their own settings, read at their next sign-in
+    /// (UserPreferencesMask byte 4 bit 0x02 = SPI_SETCLIENTAREAANIMATION, WindowMetrics\MinAnimate = SPI_SETANIMATION).
+    /// </summary>
     class Animations : Tweak
     {
+        // Until 1.9 it changed only the person at the desktop: such saves still belong to the user recorded with them.
+        public Animations() { PerUser = true; WasOwnUser = true; }
+
         [StructLayout(LayoutKind.Sequential)]
         struct ANIMATIONINFO { public int Size; public int MinAnimate; }
 
@@ -652,14 +661,30 @@ namespace DriveUp
         [DllImport("user32.dll", SetLastError = true)] static extern bool SystemParametersInfo(int action, int param, ref ANIMATIONINFO value, int winIni);
 
         const string Adv = @"Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced";
+        const string Desk = @"Control Panel\Desktop", Metrics = @"Control Panel\Desktop\WindowMetrics";
+        /// <summary>Windows' own UserPreferencesMask of a new profile, for a user who has none yet.</summary>
+        /// <summary>
+        /// Another user's settings, or DriveUP elevated as another account (SystemParametersInfo would change the
+        /// session at the desktop but store it in the administrator's own settings): written to the registry.
+        /// </summary>
+        static bool ByRegistry { get { return Reg.TargetIsOther || DesktopUser.Other; } }
+        static readonly byte[] DefaultMask = { 0x9E, 0x1E, 0x07, 0x80, 0x12, 0x00, 0x00, 0x00 };
 
-        /// <summary>Applied through SystemParametersInfo, which reaches only the account DriveUP runs as.</summary>
-        public override bool Available(Machine m) { return !DesktopUser.Other; }
-
+        /// <summary>
+        /// "client,minimize,taskbar"; another user's (read from the registry) also carries the exact values it was
+        /// read from — "…|mask|minAnimate" — so that it goes back byte for byte.
+        /// </summary>
         public override string Capture()
         {
             string bar = Reg.Capture(false, Adv, "TaskbarAnimations");
             if (Reg.TestRoot != null) return Convert.ToString(Reg.Get(false, "Anim", "State") ?? "1,1") + "," + bar;
+            if (ByRegistry)
+            {
+                var mask = Reg.Get(false, Desk, "UserPreferencesMask") as byte[];
+                bool clientOn = mask == null || mask.Length < 5 || (mask[4] & 0x02) != 0;
+                bool minOn = (Reg.Get(false, Metrics, "MinAnimate") as string ?? "1").Trim() != "0";
+                return (clientOn ? 1 : 0) + "," + (minOn ? 1 : 0) + "," + bar + "|" + Reg.Capture(false, Desk, "UserPreferencesMask") + "|" + Reg.Capture(false, Metrics, "MinAnimate");
+            }
             int client = 1;
             SystemParametersInfo(0x1042 /* SPI_GETCLIENTAREAANIMATION */, 0, ref client, 0);
             var ai = new ANIMATIONINFO { Size = 8 };
@@ -670,6 +695,19 @@ namespace DriveUp
         void Write(bool client, bool minimize)
         {
             if (Reg.TestRoot != null) { Reg.SetString(false, "Anim", "State", (client ? 1 : 0) + "," + (minimize ? 1 : 0)); return; }
+            if (ByRegistry)
+            {
+                var mask = Reg.Get(false, Desk, "UserPreferencesMask") as byte[];
+                mask = mask != null && mask.Length >= 5 ? (byte[])mask.Clone() : (byte[])DefaultMask.Clone();
+                bool now = (mask[4] & 0x02) != 0;
+                if (now != client)
+                {
+                    mask[4] = (byte)(client ? mask[4] | 0x02 : mask[4] & ~0x02);
+                    Reg.SetBytes(false, Desk, "UserPreferencesMask", mask);
+                }
+                Reg.SetString(false, Metrics, "MinAnimate", minimize ? "1" : "0");
+                return;
+            }
             SystemParametersInfo(0x1043 /* SPI_SETCLIENTAREAANIMATION */, 0, (IntPtr)(client ? 1 : 0), 1 | 2);
             var ai = new ANIMATIONINFO { Size = 8, MinAnimate = minimize ? 1 : 0 };
             SystemParametersInfo(0x0049 /* SPI_SETANIMATION */, 8, ref ai, 1 | 2);
@@ -679,8 +717,15 @@ namespace DriveUp
         {
             var p = raw.Split(new[] { ',' }, 3);
             if (p.Length != 3) throw new System.IO.InvalidDataException(L.T("сохранённое состояние не распознано — верните вручную", "the saved state is not recognised — put it back by hand"));
-            Write(p[0] == "1", p[1] != "0");
-            Reg.Restore(false, Adv, "TaskbarAnimations", p[2]);
+            var exact = p[2].Split(new[] { '|' }, 3);
+            if (exact.Length == 3 && ByRegistry && Reg.TestRoot == null)
+            {
+                // Read from this user's registry: the very values go back.
+                Reg.Restore(false, Desk, "UserPreferencesMask", exact[1]);
+                Reg.Restore(false, Metrics, "MinAnimate", exact[2]);
+            }
+            else Write(p[0] == "1", p[1] != "0");
+            Reg.Restore(false, Adv, "TaskbarAnimations", exact[0]);
         }
 
         public override string ValueOf(string raw) { return raw.StartsWith("0,") ? "0" : "1"; }

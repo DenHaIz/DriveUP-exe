@@ -10,7 +10,7 @@ using System.Windows.Forms;
 
 namespace DriveUp
 {
-    enum RowKind { Normal, Dim, Danger, Header }
+    enum RowKind { Normal, Dim, Danger }
 
     /// <summary>Rows whose columns sort by a value rather than by their text (sizes, dates).</summary>
     interface ISortable
@@ -60,7 +60,6 @@ namespace DriveUp
         public int SortColumn;
         public bool SortDesc;
         public bool[] Numeric = new bool[0];
-        public bool QuietSelection;
         /// <summary>Own animated check boxes in the first column; a click on a row toggles it.</summary>
         public bool CheckBoxesEx;
         public bool IconColumn = true;
@@ -461,7 +460,7 @@ namespace DriveUp
         {
             base.OnItemSelectionChanged(e);
             // Range selections (Shift+click) change many rows at once: animating each would only cost frames.
-            if (QuietSelection || sel.Count > 24) return;
+            if (sel.Count > 24) return;
             Animate(sel, e.Item, "s", e.IsSelected ? 1 : 0, e.IsSelected ? 140 : 220);
         }
 
@@ -728,11 +727,9 @@ namespace DriveUp
                     int right = left + Columns[c].Width;
                     Color fg = c == 0 ? p.Text : Anim.Blend(p.Text, p.TextDim, 0.35f);
                     if (info != null && info.RowKind == RowKind.Dim) fg = p.TextDim;
-                    else if (info != null && info.RowKind == RowKind.Header) fg = c == 0 ? p.Text : p.TextDim;
                     else if (info != null && info.RowKind == RowKind.Danger) fg = p.Danger;
                     if (fd > 0) fg = Anim.Blend(fg, bg, fd);
-                    var font = info != null && info.RowKind == RowKind.Header && c == 0 ? Theme.UiBold : Font;
-                    GdiText.Draw(hdc, it.SubItems[c].Text, font, new Rectangle(textX[c], r.Y, Math.Max(0, right - textX[c] - S(8)), r.Height), fg);
+                    GdiText.Draw(hdc, it.SubItems[c].Text, Font, new Rectangle(textX[c], r.Y, Math.Max(0, right - textX[c] - S(8)), r.Height), fg);
                     left = right;
                 }
             }
@@ -762,7 +759,7 @@ namespace DriveUp
                     x += S(16) + S(12);
                 }
                 else if (CheckBoxesEx) x += S(16) + S(12);
-                if (IconColumn && (info == null || info.RowKind != RowKind.Header))
+                if (IconColumn)
                 {
                     DrawIcon(g, info, new Rectangle(x, y + (h - S(16)) / 2, S(16), S(16)), bg, fd);
                     x += S(16) + S(10);

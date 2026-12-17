@@ -274,6 +274,7 @@ namespace DriveUp
         /// <summary>Hives this program loaded (signed-out users, the default profile), unloaded when the batch ends.</summary>
         static readonly System.Collections.Generic.List<string> loaded = new System.Collections.Generic.List<string>();
         static System.Collections.Generic.List<string> sids;
+        static bool exitHooked;
 
         /// <summary>
         /// The users whose settings a batch of reads or changes covers. Loads signed-out users' settings; dispose to
@@ -283,6 +284,7 @@ namespace DriveUp
         {
             lock (sync)
             {
+                if (!exitHooked) { exitHooked = true; AppDomain.CurrentDomain.ProcessExit += OnExit; }
                 if (mounts++ == 0) sids = Load();
             }
             return new Unmounter();
@@ -372,23 +374,58 @@ namespace DriveUp
             if (string.IsNullOrEmpty(dir)) return false;
             string file = Path.Combine(dir, "NTUSER.DAT");
             if (!File.Exists(file) || SafePath.IsLink(dir)) return false;
-            if (RegLoadKeyW(HKEY_USERS, name, file) != 0) return false;   // in use, damaged or not ours to load: skipped
+            if (RegLoadKeyW(HKEY_USERS, name, file) != 0)
+            {
+                // The default profile left loaded under DriveUP's own name by a run that ended mid-way: used and
+                // unloaded this time (otherwise it stayed "unavailable" and every Return was partial until a restart).
+                if (name == DefaultUser && HiveLoaded(name)) { if (!loaded.Contains(name)) loaded.Add(name); return true; }
+                return false;   // in use, damaged or not ours to load: skipped
+            }
             loaded.Add(name);
             return true;
         }
 
+        static bool HiveLoaded(string name)
+        {
+            try
+            {
+                using (var users = Microsoft.Win32.RegistryKey.OpenBaseKey(Microsoft.Win32.RegistryHive.Users, Microsoft.Win32.RegistryView.Registry64))
+                using (var k = users.OpenSubKey(name))
+                    return k != null;
+            }
+            catch { return false; }
+        }
+
         static void Unload()
         {
+            var left = new System.Collections.Generic.List<string>();
             foreach (var name in loaded)
-                for (int attempt = 0; attempt < 5; attempt++)
+            {
+                bool done = false;
+                for (int attempt = 0; attempt < 5 && !done; attempt++)
                 {
                     // Every handle into the hive must be closed first: collect any the GC still holds.
                     GC.Collect();
                     GC.WaitForPendingFinalizers();
-                    if (RegUnLoadKeyW(HKEY_USERS, name) == 0) break;
-                    System.Threading.Thread.Sleep(200);
+                    if (RegUnLoadKeyW(HKEY_USERS, name) == 0) done = true;
+                    else System.Threading.Thread.Sleep(200);
                 }
+                // Still loaded: tried again at the end of the next batch and when DriveUP closes.
+                if (!done) left.Add(name);
+            }
             loaded.Clear();
+            loaded.AddRange(left);
+        }
+
+        /// <summary>DriveUP closing in the middle of a batch (window closed during an apply): hives it loaded are
+        /// unloaded — left loaded, a signed-out user could get a temporary profile at the next sign-in.</summary>
+        static void OnExit(object sender, EventArgs e)
+        {
+            // A worker thread that ended with the process may still own the lock: never wait for it for long.
+            if (!System.Threading.Monitor.TryEnter(sync, 1000)) return;
+            try { if (loaded.Count > 0) Unload(); }
+            catch { }
+            finally { System.Threading.Monitor.Exit(sync); }
         }
 
         // ---------- SeBackupPrivilege / SeRestorePrivilege: loading another user's hive needs both ----------

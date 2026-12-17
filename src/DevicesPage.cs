@@ -333,7 +333,7 @@ namespace DriveUp
 
         /// <summary>
         /// Looks the device up in the Microsoft Update Catalog right here: a driver whose hardware IDs
-        /// include this device's (newer than its own, or any for a device without a working driver) is
+        /// include this device's (newer than its own; the same one too for a device with a problem; any for a device without a driver) is
         /// offered for download and install. Nothing found: the catalog search opens in the browser.
         /// </summary>
         void FindInCatalog()
@@ -349,7 +349,7 @@ namespace DriveUp
             {
                 CatalogHit hit = null;
                 string error = null;
-                try { hit = CatalogSource.Lookup(dev, !dev.HasDriver || dev.NeedsAttention, DateTime.UtcNow.AddSeconds(60)); }
+                try { hit = CatalogSource.Lookup(dev, dev.NeedsAttention, DateTime.UtcNow.AddSeconds(60)); }
                 catch (Exception ex) { error = ex.Message; }
                 Post(() =>
                 {

@@ -289,11 +289,6 @@ namespace DriveUp
             for (int j = i + 1; i >= 0 && j < rows.Count && rows[j].Kind != TuneKind.Header; j++) yield return rows[j];
         }
 
-        public void RefreshChecks()
-        {
-            foreach (var r in rows) Animate(check, r, "c", r.Checked ? 1 : 0, r.Checked ? 260 : 160);
-        }
-
         /// <summary>
         /// Adds a row at the end of its group (a new group gets its title first). It unfolds into place, so the rows
         /// below slide down instead of jumping; the list follows it while the view is at the bottom.
@@ -715,8 +710,6 @@ namespace DriveUp
             float pcy = y + S(21);
             if (r.Tweak.NeedsReboot && r.Kind != TuneKind.Same && px < textR - S(80))
                 px += Pill.Draw(g, L.T("после перезагрузки", "after a restart"), px, pcy, p.Warning, rowBg, ink) + S(6);
-            if (r.Kind == TuneKind.Return && px < textR - S(60))
-                px += Pill.Draw(g, L.T("вернётся", "goes back"), px, pcy, p.Accent, rowBg, ink) + S(6);
             if (r.Procs > 0 && r.Kind != TuneKind.Changed)
             {
                 string run = L.T("в фоне: ", "running: ") + L.Count(r.Procs, "процесс", "процесса", "процессов", "process", "processes") +
@@ -846,7 +839,7 @@ namespace DriveUp
             g.SmoothingMode = SmoothingMode.None;
         }
 
-        static Color LevelColor(NetLevel l)
+        internal static Color LevelColor(NetLevel l)
         {
             var p = Theme.Current;
             // Information is neutral: the accent is red in this theme and would read as an error.

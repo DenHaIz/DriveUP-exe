@@ -260,8 +260,7 @@ namespace DriveUp
         public object Tag;
         public Func<string> Name, Note;
         public long Size = -1;        // -1 = not measured yet
-        public bool Checked, Warn, Disabled;
-        public Func<string> DisabledText;
+        public bool Checked, Warn;
         /// <summary>
         /// A link row instead of a check row: no check box, an "open" mark; a click calls this
         /// (e.g. a newer driver on the vendor's site). Link rows never count as ticked.
@@ -297,17 +296,7 @@ namespace DriveUp
             get
             {
                 long s = 0;
-                foreach (var i in Items) if (i.Checked && !i.Disabled && i.Tickable && i.Size > 0) s += i.Size;
-                return s;
-            }
-        }
-
-        public long TotalSize
-        {
-            get
-            {
-                long s = 0;
-                foreach (var i in Items) if (i.Size > 0) s += i.Size;
+                foreach (var i in Items) if (i.Checked && i.Tickable && i.Size > 0) s += i.Size;
                 return s;
             }
         }
@@ -316,7 +305,7 @@ namespace DriveUp
         {
             get
             {
-                foreach (var i in Items) if (i.Size < 0 && !i.Disabled && i.Open == null) return false;
+                foreach (var i in Items) if (i.Size < 0 && i.Open == null) return false;
                 return true;
             }
         }
@@ -334,7 +323,6 @@ namespace DriveUp
         readonly Dictionary<object, float> hover = new Dictionary<object, float>();
         readonly Dictionary<object, float> check = new Dictionary<object, float>();
         readonly Dictionary<object, float> expand = new Dictionary<object, float>();
-        readonly Dictionary<object, float> sizeIn = new Dictionary<object, float>();
         object hoverObj;
         float scroll, scrollTarget;
         readonly object scrollKey = new object();
@@ -381,7 +369,6 @@ namespace DriveUp
             hover.Clear();
             check.Clear();
             expand.Clear();
-            sizeIn.Clear();
             hoverObj = null;
             hoverAct = null;
             foreach (var g in Groups)
@@ -392,13 +379,6 @@ namespace DriveUp
             scroll = scrollTarget = 0;
             loading = false;
             Invalidate();
-        }
-
-        /// <summary>Call after an item's Size changed; the size fades in.</summary>
-        public void SizeArrived(CatItem item)
-        {
-            var it = item;
-            Anim.Run(Tuple.Create(this, (object)it, "sz"), 420, t => { sizeIn[it] = t; Invalidate(); });
         }
 
         public void RefreshChecks()
@@ -516,7 +496,7 @@ namespace DriveUp
                     {
                         var item = g.Items[idx];
                         obj = item;
-                        if (item.Act != null && !item.Disabled && ActRect(item, y + idx * ItemH, Width - S(10)).Contains(pt)) return Part.Act;
+                        if (item.Act != null && ActRect(item, y + idx * ItemH, Width - S(10)).Contains(pt)) return Part.Act;
                         return Part.Item;
                     }
                 }
@@ -578,8 +558,6 @@ namespace DriveUp
             barHover.To(onBar ? 1 : 0, onBar ? 120 : 260);
             object o = null;
             var part = onBar ? Part.None : HitTest(e.Location, out o);
-            var item = o as CatItem;
-            if (item != null && item.Disabled) o = null;
             SetHover(o);
             SetHoverAct(part == Part.Act ? o : null);
             Cursor = o != null ? Cursors.Hand : Cursors.Default;
@@ -625,13 +603,13 @@ namespace DriveUp
                 item.Open();
                 return;
             }
-            if (part == Part.GroupCheck && g != null && !g.Items.Exists(i => i.Tickable && !i.Disabled)) part = Part.GroupBody;
+            if (part == Part.GroupCheck && g != null && !g.Items.Exists(i => i.Tickable)) part = Part.GroupBody;
             if (Locked && (part == Part.GroupCheck || part == Part.Item)) return;
             if (part == Part.GroupCheck && g != null)
             {
                 bool all = true;
-                foreach (var i in g.Items) if (!i.Disabled && i.Tickable && !i.Checked) all = false;
-                foreach (var i in g.Items) if (!i.Disabled && i.Tickable) { i.Checked = !all; AnimateCheck(i); }
+                foreach (var i in g.Items) if (i.Tickable && !i.Checked) all = false;
+                foreach (var i in g.Items) if (i.Tickable) { i.Checked = !all; AnimateCheck(i); }
                 if (CheckedChanged != null) CheckedChanged(this, EventArgs.Empty);
             }
             else if (part == Part.GroupBody && g != null)
@@ -651,7 +629,7 @@ namespace DriveUp
                     });
                 }
             }
-            else if (part == Part.Item && item != null && !item.Disabled)
+            else if (part == Part.Item && item != null)
             {
                 item.Checked = !item.Checked;
                 AnimateCheck(item);
@@ -781,7 +759,7 @@ namespace DriveUp
             foreach (var i in grp.Items)
             {
                 if (i.Open != null) links = true;
-                if (i.Disabled || !i.Tickable) continue;
+                if (!i.Tickable) continue;
                 total++;
                 if (i.Checked) on++;
                 sum += Get(check, i);
@@ -831,19 +809,18 @@ namespace DriveUp
             if (h > 0.01f)
                 Theme.FillRound(g, Anim.Blend(bg, p.Hover, h * 0.5f), new RectangleF(S(40), y + S(3), w - S(40), ItemH - S(6)), S(6));
             Color rowBg = Anim.Blend(bg, p.Hover, h * 0.5f);
-            Color text = item.Disabled ? Anim.Blend(p.TextDim, bg, 0.3f) : p.Text;
-            text = Anim.Blend(bg, text, ex);
+            Color text = Anim.Blend(bg, p.Text, ex);
 
             if (!item.Tickable)
                 GlyphShape.Draw(g, "\uE8A7", new PointF(S(60), y + ItemH / 2f), S(14),
                     Anim.Blend(bg, Anim.Blend(p.TextDim, p.Accent, 0.55f + 0.45f * h), ex), Math.Max(0.6f, S(1) * 0.8f));
             else
-                CheckMark.Draw(g, new RectangleF(S(52), y + (ItemH - S(16)) / 2f, S(16), S(16)), Get(check, item), false, h, !item.Disabled, rowBg);
+                CheckMark.Draw(g, new RectangleF(S(52), y + (ItemH - S(16)) / 2f, S(16), S(16)), Get(check, item), false, h, true, rowBg);
             int x = S(82);
             string name = item.Name();
             int sizeW = S(110);
             RectangleF act = RectangleF.Empty;
-            if (item.Act != null && !item.Disabled)
+            if (item.Act != null)
             {
                 act = ActRect(item, y, w);
                 sizeW = Math.Max(sizeW, (int)(w - act.X) - S(40) + S(8));
@@ -865,7 +842,7 @@ namespace DriveUp
                     g.FillEllipse(b, x, y + (ItemH - d) / 2f, d, d);
                 x += d + S(8);
             }
-            string note = item.Disabled && item.DisabledText != null ? item.DisabledText() : (item.Note != null ? item.Note() : "");
+            string note = item.Note != null ? item.Note() : "";
             if (!string.IsNullOrEmpty(note) && x < w - sizeW - S(48))
                 TextDraw.DrawText(g, note, Theme.SmallFont, new RectangleF(x, y, w - sizeW - S(48) - x, ItemH),
                     Anim.Blend(bg, p.TextDim, ex * 0.9f), TextLeft);
@@ -884,9 +861,9 @@ namespace DriveUp
                 TextDraw.DrawText(g, item.Badge ?? "", Font, Rectangle.Round(act), Anim.Blend(bg, Anim.Blend(p.Accent, p.Text, ha * 0.5f), ex),
                     TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPadding | TextFormatFlags.NoPrefix);
             }
-            else if (!item.Disabled)
+            else
             {
-                float a = item.Size < 0 ? 0.6f : (sizeIn.ContainsKey(item) ? sizeIn[item] : 1f);
+                float a = item.Size < 0 ? 0.6f : 1f;
                 Color sc = item.Checked ? Anim.Blend(p.TextDim, p.Text, 0.6f) : p.TextDim;
                 TextDraw.DrawText(g, item.Badge ?? SizeText(item.Size), Font, new RectangleF(w - sizeW - S(40), y, sizeW, ItemH),
                     Anim.Blend(bg, sc, a * ex), TextFormatFlags.Right | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPadding);

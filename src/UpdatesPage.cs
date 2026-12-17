@@ -206,8 +206,8 @@ namespace DriveUp
 
         // ---------- texts ----------
 
-        int Available { get { return cats.Sum(g => g.Items.Count(i => !i.Disabled)); } }
-        int Selected { get { return cats.Sum(g => g.Items.Count(i => i.Checked && !i.Disabled)); } }
+        int Available { get { return cats.Sum(g => g.Items.Count); } }
+        int Selected { get { return cats.Sum(g => g.Items.Count(i => i.Checked)); } }
 
         void UpdateTexts()
         {
@@ -515,6 +515,7 @@ namespace DriveUp
             stageTimer.Stop();
             Host.EndBusy();
             checkedOnce = true;
+            vendors = NotFromWindowsUpdate(vendors, found);
             vendorCats = VendorGroups(vendors).Concat(RuntimeGroups(runtimes)).ToList();
             if (found == null)
             {
@@ -628,6 +629,20 @@ namespace DriveUp
         /// (with the user's rights). When the vendor's feed names the file, the row also has a
         /// "download and install" button (VendorInstall: vendor's host, hash, signature, confirmation).
         /// </summary>
+        /// <summary>
+        /// The vendor and catalog rows without what Windows Update offers itself: the catalog's copy of the very update
+        /// (the same id), and a catalog driver for a device Windows Update already has one for. Shown twice, the same
+        /// driver was installed by the ring and then again from the Install tab.
+        /// </summary>
+        static List<VendorUpdate> NotFromWindowsUpdate(List<VendorUpdate> vendors, List<DriverUpdate> wu)
+        {
+            if (wu == null || wu.Count == 0) return vendors;
+            var ids = new HashSet<string>(wu.Select(u => u.Id), StringComparer.OrdinalIgnoreCase);
+            var devs = new HashSet<Device>(wu.Where(u => u.Device != null).Select(u => u.Device));
+            return vendors.Where(v => !(v.CatalogId.Length > 0 && ids.Contains(v.CatalogId)) &&
+                                      !(v.Vendor == "Microsoft" && v.Device != null && devs.Contains(v.Device))).ToList();
+        }
+
         List<CatGroup> VendorGroups(List<VendorUpdate> vendors)
         {
             var result = new List<CatGroup>();
@@ -716,8 +731,7 @@ namespace DriveUp
         void DownloadOne(VendorUpdate vu)
         {
             var job = Downloads.Of(vu);
-            if (job != null && job.State == DownloadState.Done) { Host.OpenTab(2); return; }
-            if (job != null && job.State != DownloadState.Failed)
+            if (job != null && job.State != DownloadState.Failed && job.State != DownloadState.Done)
             {
                 Host.ShowToast(L.T("Уже в очереди на скачивание", "Already in the download queue"), ToastKind.Info);
                 return;
@@ -727,10 +741,12 @@ namespace DriveUp
 
         void Queue(List<VendorUpdate> updates)
         {
-            int n = Downloads.Add(updates);
+            int resent;
+            int n = Downloads.Add(updates, out resent);
+            if (resent > 0) Host.OpenTab(2);
             if (n == 0)
             {
-                if (updates.Count > 0) Host.ShowToast(L.T("Эти драйверы уже скачаны или в очереди", "These drivers are already downloaded or queued"), ToastKind.Info);
+                if (resent == 0 && updates.Count > 0) Host.ShowToast(L.T("Эти драйверы уже в очереди", "These drivers are already queued"), ToastKind.Info);
                 return;
             }
             if (!queueBusy)
@@ -890,10 +906,20 @@ namespace DriveUp
 
         // ---------- installing ----------
 
+        /// <summary>The last install's thread: one given up on (hung, stopped) may still be inside Windows Update.</summary>
+        Thread installThread;
+
         void DoInstall()
         {
             if (Busy || !Host.CanStartOperation()) return;
-            var items = AllItems().Where(i => i.Checked && !i.Disabled).ToList();
+            // A second install of the same updates on top of the one Windows Update is still finishing.
+            if (installThread != null && installThread.IsAlive)
+            {
+                Host.ShowToast(L.T("Windows Update ещё заканчивает прерванную установку — подождите или перезагрузите компьютер",
+                                   "Windows Update is still finishing the stopped install — wait or restart the PC"), ToastKind.Info);
+                return;
+            }
+            var items = AllItems().Where(i => i.Checked).ToList();
             var updates = items.Select(i => (DriverUpdate)i.Tag).ToList();
             if (updates.Count == 0)
             {
@@ -1014,6 +1040,7 @@ namespace DriveUp
                 RunUI(() => { if (run == installRun) InstallDone(updates, result, rpOk, rpNote, wantPoint); });
             }) { IsBackground = true };
             th.SetApartmentState(ApartmentState.MTA);
+            installThread = th;
             th.Start();
         }
 
@@ -1037,6 +1064,13 @@ namespace DriveUp
             else if (result.Failed.Count > 0)
                 Journal.Add(JournalKind.Update, 0, result.Failed.Count, result.Error ?? string.Join(", ", result.Failed.Select(u => u.DisplayName)));
             Inventory.UpdatesInstalled(result.Installed);
+            // A device that just got its driver from Windows Update: its vendor / catalog row is out of date (it offered
+            // that version or an older one) and would install a driver once more.
+            var updated = new HashSet<Device>(result.Installed.Where(u => u.Device != null).Select(u => u.Device));
+            if (updated.Count > 0)
+                foreach (var g in vendorCats)
+                    g.Items.RemoveAll(i => { var vu = i.Tag as VendorUpdate; return vu != null && vu.Device != null && updated.Contains(vu.Device) && Downloads.Of(vu) == null; });
+            vendorCats.RemoveAll(g => g.Items.Count == 0);
             if (result.Installed.Count > 0)
             {
                 // Versions changed: read the devices again (the Devices tab and vendor rows follow).

@@ -11,11 +11,6 @@ namespace DriveUp
     /// </summary>
     static class TextDraw
     {
-        public static void DrawText(Graphics g, string text, Font font, Rectangle r, Color color)
-        {
-            TextRenderer.DrawText(g, text, font, r, color);
-        }
-
         public static void DrawText(Graphics g, string text, Font font, Rectangle r, Color color, TextFormatFlags f)
         {
             if (string.IsNullOrEmpty(text) || r.Width <= 0 || r.Height <= 0) return;
@@ -34,25 +29,9 @@ namespace DriveUp
             DrawText(g, text, font, Rectangle.Round(r), color, f);
         }
 
-        public static void DrawText(Graphics g, string text, Font font, Point pt, Color color, TextFormatFlags f)
-        {
-            if (string.IsNullOrEmpty(text)) return;
-            TextRenderer.DrawText(g, text, font, pt, color, f);
-        }
-
-        public static Size MeasureText(string text, Font font)
-        {
-            return TextRenderer.MeasureText(text, font);
-        }
-
         public static Size MeasureText(string text, Font font, Size proposed, TextFormatFlags f)
         {
             return TextRenderer.MeasureText(text, font, proposed, f);
-        }
-
-        public static Size MeasureText(IDeviceContext dc, string text, Font font, Size proposed, TextFormatFlags f)
-        {
-            return TextRenderer.MeasureText(dc, text, font, proposed, f);
         }
     }
 

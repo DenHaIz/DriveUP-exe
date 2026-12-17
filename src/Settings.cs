@@ -15,8 +15,12 @@ namespace DriveUp
     {
         public static string Theme = "dark";
         public static string Language = "";
-        /// <summary>Create a System Restore point before installing drivers (where Windows has System Restore).</summary>
-        public static bool RestorePoint = true;
+        /// <summary>
+        /// Create a System Restore point before installing drivers or tuning (where Windows has System Restore). Off unless
+        /// the user turns it on: Windows takes up to a couple of minutes over it, and tuning keeps its own way back.
+        /// Kept as "RestorePointOn": the old "RestorePoint=1" was written for everyone, chosen or not.
+        /// </summary>
+        public static bool RestorePoint = false;
         /// <summary>Look for driver updates as soon as the window opens.</summary>
         public static bool CheckOnStart = true;
         /// <summary>Tuning: measure the system before the first change and offer a before/after comparison (off unless the user turns it on).</summary>
@@ -104,8 +108,10 @@ namespace DriveUp
                 if (!File.Exists(LogPath) && File.Exists(LegacyPath(".log"))) File.Copy(LegacyPath(".log"), LogPath);
             }
             catch { }
-            // Old states kept by 1.1 / 1.2 in the .ini are kept (moved to the registry on the next save);
-            // the registry wins where both have one.
+            // Old states come only from the registry (HKLM, administrators only). The .ini sits next to a portable exe,
+            // often in a folder any program of the user can write: a forged "Saved.net.svc.X" there was put back by
+            // "Return all" as administrator (a service enabled and started, DNS switched). 1.3+ moved 1.1 / 1.2 states
+            // from the .ini to the registry long ago.
             LoadTuning();
         }
 
@@ -132,7 +138,7 @@ namespace DriveUp
             {
                 case "Theme": Theme = val; break;
                 case "Language": Language = val; break;
-                case "RestorePoint": RestorePoint = val == "1"; break;
+                case "RestorePointOn": RestorePoint = val == "1"; break;
                 case "CheckOnStart": CheckOnStart = val == "1"; break;
                 case "TuneMeasure": TuneMeasure = val == "1"; break;
                 case "LastCheck": LastCheck = ParseDate(val); break;
@@ -141,10 +147,6 @@ namespace DriveUp
                 case "NetLong": NetLong = val == "1"; break;
                 case "BackupRoot": BackupRoot = val; break;
                 case "TuneMode": TuneMode = val; break;
-                default:
-                    if (key.StartsWith("Saved.", StringComparison.Ordinal) && key.Length > 6) TuneSaved[key.Substring(6)] = val;
-                    else if (key.StartsWith("When.", StringComparison.Ordinal) && key.Length > 5) TuneWhen[key.Substring(5)] = val;
-                    break;
             }
         }
 
@@ -264,7 +266,7 @@ namespace DriveUp
             sb.AppendLine("[Settings]");
             sb.AppendLine("Theme=" + Theme);
             sb.AppendLine("Language=" + Language);
-            sb.AppendLine("RestorePoint=" + (RestorePoint ? "1" : "0"));
+            sb.AppendLine("RestorePointOn=" + (RestorePoint ? "1" : "0"));
             sb.AppendLine("CheckOnStart=" + (CheckOnStart ? "1" : "0"));
             sb.AppendLine("TuneMeasure=" + (TuneMeasure ? "1" : "0"));
             sb.AppendLine("LastCheck=" + FormatDate(LastCheck));
@@ -275,9 +277,17 @@ namespace DriveUp
             // Written aside and swapped in: a crash mid-write never leaves a half file (DriveUP
             // keeps the old values of changed settings here).
             string tmp = IniPath + ".tmp";
+            // Written as administrator, often in a folder any program of the user may change: a link put in place of
+            // either file is removed first (the write would land in the file it points to).
+            SafePath.Unlink(IniPath);
+            try { File.Delete(tmp); } catch { }
             try
             {
-                File.WriteAllText(tmp, sb.ToString(), new UTF8Encoding(false));
+                using (var fs = new FileStream(tmp, FileMode.CreateNew, FileAccess.Write))
+                {
+                    var bytes = new UTF8Encoding(false).GetBytes(sb.ToString());
+                    fs.Write(bytes, 0, bytes.Length);
+                }
                 if (File.Exists(IniPath)) File.Replace(tmp, IniPath, null);
                 else File.Move(tmp, IniPath);
                 return true;

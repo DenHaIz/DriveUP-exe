@@ -97,10 +97,13 @@ namespace DriveUp
             return pc;
         }
 
+        /// <summary>A stuck WMI service must not hold the check for ever: 10 s per query, then it gives up.</summary>
         static void Query(string wql, Action<ManagementBaseObject> each)
         {
-            using (var q = new ManagementObjectSearcher(wql))
-                foreach (ManagementBaseObject o in q.Get())
+            var opt = new EnumerationOptions { Timeout = TimeSpan.FromSeconds(10), ReturnImmediately = true, Rewindable = false };
+            using (var q = new ManagementObjectSearcher(new ManagementScope(@"root\cimv2"), new ObjectQuery(wql), opt))
+            using (var all = q.Get())
+                foreach (ManagementBaseObject o in all)
                     using (o) each(o);
         }
 
@@ -133,6 +136,8 @@ namespace DriveUp
         public string SilentArgs;
         /// <summary>Exit codes the feed counts as success (Lenovo lists them); empty = 0, 3010 and 1641.</summary>
         public int[] OkCodes = new int[0];
+        /// <summary>Lenovo: the package names only the driver's date, not its version (VersionText is the package's number then).</summary>
+        public bool ByDate;
     }
 
     /// <summary>One vendor's way of telling the newest driver for the hardware of this PC.</summary>

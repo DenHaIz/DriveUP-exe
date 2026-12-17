@@ -11,7 +11,7 @@ namespace DriveUp
     class DriverUpdate
     {
         public object Com;
-        public string Id = "", Title = "", Model = "", Manufacturer = "", Provider = "", ClassKey = "", HardwareId = "", VersionText = "";
+        public string Id = "", Title = "", Model = "", ClassKey = "", HardwareId = "", VersionText = "";
         public DateTime? Date;
         public long Size = -1;
         public Device Device;
@@ -223,8 +223,6 @@ namespace DriveUp
                 if (d.Id.Length > 0 && !seen.Add(d.Id)) continue;
                 d.Title = Str(() => u.Title);
                 d.Model = Str(() => u.DriverModel);
-                d.Manufacturer = Str(() => u.DriverManufacturer);
-                d.Provider = Str(() => u.DriverProvider);
                 d.ClassKey = Str(() => u.DriverClass);
                 d.HardwareId = Str(() => u.DriverHardwareID);
                 try { d.Date = ((DateTime)u.DriverVerDate).Date; } catch { }
@@ -392,7 +390,9 @@ namespace DriveUp
                 if (code == 2 || code == 3)
                 {
                     u.Installed = true;
-                    u.Status = L.T("Установлено", "Installed");
+                    // 3: in place, but Windows Update reported a problem on the way — said, not hidden.
+                    u.Status = code == 2 ? L.T("Установлено", "Installed")
+                        : L.T("Установлено с ошибками", "Installed with errors") + (hr != 0 ? ": " + ErrorText(hr) : "");
                     result.Installed.Add(u);
                 }
                 else

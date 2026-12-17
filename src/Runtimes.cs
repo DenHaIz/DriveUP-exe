@@ -23,7 +23,6 @@ namespace DriveUp
         public bool Unpack;
         /// <summary>.NET Framework 3.5: a Windows feature (DISM), nothing to download here.</summary>
         public bool Feature;
-        public long Size;
     }
 
     /// <summary>
@@ -322,6 +321,9 @@ namespace DriveUp
             {
                 if (!p.WaitForExit(timeoutMs))
                 {
+                    // The whole tree: killing the bootstrapper alone left its msiexec running, and the next runtime
+                    // failed with 1618 ("another installation is in progress").
+                    try { VendorInstall.KillTree(p.Id); } catch { }
                     try { p.Kill(); } catch { }
                     throw new TimeoutException(L.T("установка идёт слишком долго", "the install takes too long"));
                 }

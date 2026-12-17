@@ -47,7 +47,7 @@ namespace DriveUp
         /// <summary>Interface zoom that follows the window size (1 = default window, up to MaxZoom).</summary>
         public static float Zoom = 1f;
         public const float MaxZoom = 1.6f;
-        public static Font UiFont, UiBold, SmallFont, TitleFont, HeadFont, BigFont, Glyph, GlyphSmall, GlyphLarge, GlyphHuge;
+        public static Font UiFont, UiBold, SmallFont, TitleFont, HeadFont, BigFont, Glyph, GlyphSmall;
         public static bool HasGlyphs;
 
         // One font set per zoom step, kept: controls switch between them and old ones stay valid.
@@ -79,12 +79,11 @@ namespace DriveUp
                     new Font("Segoe UI", 9.5f * zoom), new Font("Segoe UI Semibold", 9.5f * zoom), new Font("Segoe UI", 9f * zoom),
                     new Font("Segoe UI Semibold", 13f * zoom), new Font("Segoe UI Semibold", 11f * zoom), new Font("Segoe UI Semibold", 24f * zoom),
                     new Font("Segoe MDL2 Assets", 10f * zoom), new Font("Segoe MDL2 Assets", 8f * zoom),
-                    new Font("Segoe MDL2 Assets", 14f * zoom), new Font("Segoe MDL2 Assets", 26f * zoom),
                 };
                 fontSets[key] = f;
             }
             UiFont = f[0]; UiBold = f[1]; SmallFont = f[2]; TitleFont = f[3]; HeadFont = f[4]; BigFont = f[5];
-            Glyph = f[6]; GlyphSmall = f[7]; GlyphLarge = f[8]; GlyphHuge = f[9];
+            Glyph = f[6]; GlyphSmall = f[7];
             return true;
         }
 

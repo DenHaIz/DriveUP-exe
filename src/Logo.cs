@@ -16,7 +16,6 @@ namespace DriveUp
     {
         /// <summary>Colour of the mark: crimson, like the accent (the big ring on the Updates tab follows it).</summary>
         public static readonly Color Mark = Color.FromArgb(0xD6, 0x30, 0x4F);
-        public static readonly Color Tile = Color.FromArgb(0x2B, 0x2D, 0x31);
 
         public const float SolidStart = 270f;   // 12 o'clock (GDI angles grow clockwise from 3 o'clock)
         public const float SolidSweep = 247.4f; // ends at about 8 o'clock
@@ -55,11 +54,6 @@ namespace DriveUp
             g.PixelOffsetMode = PixelOffsetMode.Half;
             g.DrawImage(header, new Rectangle(x, y, size, size), 0, 0, size, size, GraphicsUnit.Pixel);
             g.Restore(state);
-        }
-
-        public static void Draw(Graphics g, RectangleF r, bool tile)
-        {
-            Draw(g, r, tile, 0);
         }
 
         /// <summary>shown: the size it ends up on screen (drawn larger to be scaled down), for the line weights.</summary>

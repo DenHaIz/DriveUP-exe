@@ -502,13 +502,6 @@ namespace DriveUp
             }
         }
 
-        public void Appear()
-        {
-            // Slide the knob in from "off" so the control visibly arrives.
-            knob.Set(0);
-            knob.To(isChecked ? 1 : 0, 240);
-        }
-
         protected override void OnTextChanged(EventArgs e)
         {
             base.OnTextChanged(e);

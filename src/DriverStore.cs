@@ -256,6 +256,9 @@ namespace DriveUp
                 catch (Exception ex)
                 {
                     errors.Add(p.Original + ": " + ex.Message);
+                    // A half-copied package is not left behind: installed back from the backup it would fail or
+                    // put an incomplete driver in. The folder was new (made above), never a link.
+                    try { if (Directory.Exists(target) && !SafePath.IsLink(target)) Directory.Delete(target, true); } catch { }
                 }
                 progress(i + 1, items.Count);
             }

@@ -162,18 +162,33 @@ namespace DriveUp
             lock (pending) pending.Add(guid);
         }
 
-        /// <summary>Restarts the marked adapters (the connection drops for a few seconds). Returns the ones that failed.</summary>
-        public static List<string> Flush()
+        /// <summary>
+        /// Restarts the marked adapters (the connection drops for a few seconds). Returns how many were not restarted
+        /// (still on, the change applies after a restart); <paramref name="off"/> = how many did not come back on.
+        /// </summary>
+        public static int Flush(out int off)
         {
             List<string> list;
             lock (pending) { list = pending.ToList(); pending.Clear(); }
-            var failed = new List<string>();
+            int failed = 0;
+            off = 0;
             foreach (var g in list)
-                if (!Restart(g)) failed.Add(g);
+            {
+                int r = Restart(g);
+                if (r == 1) failed++;
+                else if (r == 2) off++;
+            }
             return failed;
         }
 
-        static bool Restart(string guid)
+        static uint State(ManagementObject o)
+        {
+            try { return Convert.ToUInt32(o["State"] ?? 0u, CultureInfo.InvariantCulture); }
+            catch { return 0; }
+        }
+
+        /// <summary>0 = restarted (or switched off by the user), 1 = not restarted (still on), 2 = left off.</summary>
+        static int Restart(string guid)
         {
             // MSFT_NetAdapter.DeviceID is the interface GUID; Disable + Enable is what Restart-NetAdapter does.
             try
@@ -182,8 +197,16 @@ namespace DriveUp
                     foreach (ManagementObject o in s.Get())
                         using (o)
                         {
-                            bool on = false;
-                            try { o.InvokeMethod("Disable", null); }
+                            // Switched off by the user (State 3 = Disabled): stays off — Enable below would switch on a
+                            // card they turned off; the new settings apply when they switch it on.
+                            if (State(o) == 3) return 0;
+                            bool down = false, on = false;
+                            try
+                            {
+                                object rv = o.InvokeMethod("Disable", null);
+                                down = rv == null || Convert.ToUInt32(rv, CultureInfo.InvariantCulture) == 0;
+                            }
+                            catch { }
                             finally
                             {
                                 // Enabled again whatever happened: an adapter left off would cut the computer off.
@@ -198,12 +221,14 @@ namespace DriveUp
                                     if (!on) Thread.Sleep(1000);
                                 }
                             }
-                            // A card that did not come back is a failure the page reports (it said nothing before).
-                            return on;
+                            if (on) return down ? 0 : 1;
+                            // Enable failed: off only if Windows says so (a Disable that failed left it on).
+                            try { o.Get(); } catch { return 2; }
+                            return State(o) == 3 ? 2 : 1;
                         }
             }
             catch { }
-            return false;
+            return 1;
         }
     }
 
@@ -269,7 +294,14 @@ namespace DriveUp
             throw new InvalidOperationException(L.T("Windows не сообщила настройку TCP", "Windows did not report the TCP setting"));
         }
 
-        public override void Restore(string raw) { Set(raw); }
+        public override void Restore(string raw)
+        {
+            // As it was: Windows' own "default" (CUBIC), not an explicit CUBIC in its place, where netsh knows it.
+            if (raw == "default")
+                try { NetFix.Netsh("int tcp set supplemental template=internet congestionprovider=default"); return; }
+                catch (Exception) { }
+            Set(raw);
+        }
         public override string ValueOf(string raw) { return raw == "default" ? "cubic" : raw; }
         public override void Set(string value)
         {
@@ -649,6 +681,15 @@ namespace DriveUp
             return list;
         }
 
+        /// <summary>
+        /// On a laptop a card that never sleeps also drains the battery: such a fix is only the user's choice, never
+        /// ticked by itself (the rule — no forced power saving changes on laptops).
+        /// </summary>
+        static string Battery()
+        {
+            return L.T("на ноутбуке адаптер будет тратить больше заряда батареи", "on a laptop the adapter uses more battery");
+        }
+
         static TuneStep Step(Tweak t, string value, Func<string> reason, bool optional = false, Func<string> warn = null)
         {
             return new TuneStep { Tweak = t, Value = value, Reason = reason, Optional = optional, Warn = warn };
@@ -687,14 +728,16 @@ namespace DriveUp
                 {
                     var su = new NicProperty(p.Guid, "suspend");
                     if (su.Available(m))
-                        s.Add(Step(su, "1", () => L.T("USB-адаптер не будет засыпать между передачами — меньше обрывов", "The USB adapter no longer sleeps between transfers — fewer drops"), !c.DropTrouble));
+                        s.Add(Step(su, "1", () => L.T("USB-адаптер не будет засыпать между передачами — меньше обрывов", "The USB adapter no longer sleeps between transfers — fewer drops"), !c.DropTrouble,
+                                   m.Laptop ? (Func<string>)Battery : null));
                 }
                 string pnp;
                 int caps;
                 bool mayOff = !(c.NicValues.TryGetValue("PnPCapabilities", out pnp) && int.TryParse(pnp, out caps) && (caps & 0x18) == 0x18);
                 bool trouble = c.DropTrouble || (p.Kind == LinkKind.WiFi ? c.WifiTrouble : c.WiredTrouble);
                 if (mayOff && trouble)
-                    s.Add(Step(new NicPower(p.Guid), "1", () => L.T("Связь пропадала: Windows больше не будет отключать карту ради экономии энергии", "The link dropped: Windows will no longer turn the card off to save power")));
+                    s.Add(Step(new NicPower(p.Guid), "1", () => L.T("Связь пропадала: Windows больше не будет отключать карту ради экономии энергии", "The link dropped: Windows will no longer turn the card off to save power"),
+                               false, m.Laptop ? (Func<string>)Battery : null));
             }
 
             string nicRss;

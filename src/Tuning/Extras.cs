@@ -108,8 +108,12 @@ namespace DriveUp
             }
             catch { }
             Appx.Changed();
-            // Not on this computer any more: its Store page opens for the user (with the user's rights).
-            if (Family() == null) UserShell.OpenUrl("ms-windows-store://pdp/?PFN=" + p[1]);
+            if (Family() != null) return;
+            // Not on this computer any more: its Store page opens for the user (with the user's rights), and the old
+            // state is kept — the row stays under Changed until the app is back (then it is forgotten by itself).
+            UserShell.OpenUrl("ms-windows-store://pdp/?PFN=" + p[1]);
+            throw new InvalidOperationException(L.T("Windows не вернула приложение — открыта его страница в Microsoft Store, установите оттуда",
+                                                    "Windows did not bring the app back — its Microsoft Store page is open, install it from there"));
         }
 
         public override string ValueOf(string raw) { return raw.StartsWith("1|") ? "1" : "0"; }

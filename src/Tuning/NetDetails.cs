@@ -169,8 +169,6 @@ namespace DriveUp
             Visible = false;
         }
 
-        public NetFinding Finding { get { return finding; } }
-
         static Font Mono
         {
             get
@@ -389,12 +387,6 @@ namespace DriveUp
             else if (e.KeyCode == Keys.Up || e.KeyCode == Keys.PageUp) ScrollTo(scrollTarget - (e.KeyCode == Keys.Up ? S(60) : Height - HeadH - S(40)));
         }
 
-        static Color LevelColor(NetLevel l)
-        {
-            var p = Theme.Current;
-            return l == NetLevel.Bad ? p.Danger : l == NetLevel.Warn ? p.Warning : l == NetLevel.Good ? p.Success : p.TextDim;
-        }
-
         public static string LevelText(NetLevel l)
         {
             switch (l)
@@ -416,7 +408,7 @@ namespace DriveUp
             if (f == null) return;
             if (laidW != Width) LayoutBlocks();
             g.SmoothingMode = SmoothingMode.AntiAlias;
-            Color tone = LevelColor(f.Level);
+            Color tone = TuneList.LevelColor(f.Level);
 
             // ---- the scrolling content, under the header ----
             var state = g.Save();

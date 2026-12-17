@@ -35,9 +35,7 @@ namespace DriveUp
             {
                 using (var k = Microsoft.Win32.Registry.LocalMachine.OpenSubKey(@"SOFTWARE\Microsoft\Windows NT\CurrentVersion"))
                 {
-                    int build;
-                    int.TryParse(Convert.ToString(k.GetValue("CurrentBuildNumber")), out build);
-                    is11 = build >= 22000;
+                    is11 = OsInfo.Build >= 22000;
                     string dv = Convert.ToString(k.GetValue("DisplayVersion"));
                     if (dv.Length == 0) dv = Convert.ToString(k.GetValue("ReleaseId"));
                     return Math.Max(0, Key(dv));
@@ -80,7 +78,7 @@ namespace DriveUp
     /// <summary>A driver in the Microsoft Update Catalog.</summary>
     class CatalogHit
     {
-        public string Id = "", Title = "", Version = "", Provider = "";
+        public string Id = "", Title = "", Version = "";
         public DateTime? Date;
         public long Size;
         public string Page { get { return CatalogSource.Base + "ScopedViewInline.aspx?updateid=" + Id; } }
@@ -135,7 +133,7 @@ namespace DriveUp
                             d = queue.Dequeue();
                         }
                         CatalogHit hit;
-                        try { hit = Lookup(d, !d.HasDriver || d.NeedsAttention, deadline); }
+                        try { hit = Lookup(d, d.NeedsAttention, deadline); }
                         catch { continue; }
                         if (hit == null) continue;
                         lock (result)
@@ -198,8 +196,12 @@ namespace DriveUp
             return q;
         }
 
-        /// <summary>The newest catalog driver for this device that is newer than its own (any, when anyVersion); null if none.</summary>
-        public static CatalogHit Lookup(Device d, bool anyVersion, DateTime deadline)
+        /// <summary>
+        /// The newest catalog driver for this device that is newer than its own; null if none. Any version for a
+        /// device without a driver; the same version too when sameOk (a device with a problem: installing it again
+        /// may mend it). Never an older one: Windows would only add it to the driver store and keep its own.
+        /// </summary>
+        public static CatalogHit Lookup(Device d, bool sameOk, DateTime deadline)
         {
             var mine = new HashSet<string>(d.HardwareIds.Select(x => x.ToLowerInvariant()));
             int details = 0;
@@ -221,7 +223,11 @@ namespace DriveUp
                         version = vm.Success ? vm.Groups[1].Value : "";
                     }
                     if (version.Length == 0) continue;
-                    if (!anyVersion && VendorCheck.Compare(version, d.VersionText) <= 0) continue;
+                    if (d.HasDriver)
+                    {
+                        int cmp = VendorCheck.Compare(version, d.VersionText);
+                        if (cmp < 0 || (cmp == 0 && !sameOk)) continue;
+                    }
                     details++;
                     var hit = Details(id, mine);
                     if (hit == null) continue;
@@ -266,7 +272,7 @@ namespace DriveUp
             }
             return new CatalogHit
             {
-                Id = id, Version = Span(html, "version"), Provider = Span(html, "driverProvider"),
+                Id = id, Version = Span(html, "version"),
                 Date = VendorCheck.ParseDate(Span(html, "versionDate"), "M/d/yyyy"),
             };
         }
@@ -300,9 +306,21 @@ namespace DriveUp
             return file;
         }
 
+        static readonly HashSet<string> fetching = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
         /// <summary>One driver from the Devices tab: downloaded now and opened on the Install tab.</summary>
         public static void Fetch(IHost host, Control ui, string updateId, string title, long size)
         {
+            // One download per update: a second click while it runs, or the same one queued on the Updates tab,
+            // gave a second copy and a second install of the same driver.
+            var queued = Downloads.Of(new VendorUpdate { Vendor = "Microsoft", CatalogId = updateId });
+            lock (fetching)
+                if (fetching.Contains(updateId) || (queued != null && queued.State != DownloadState.Failed))
+                {
+                    host.ShowToast(L.T("Этот драйвер уже скачивается или скачан — он на вкладке «Установка»", "This driver is already downloading or downloaded — see the Install tab"), ToastKind.Info);
+                    return;
+                }
+                else fetching.Add(updateId);
             host.BeginBusy();
             host.ShowToast(L.T("Скачиваю: ", "Downloading: ") + title + (size > 0 ? " (" + L.Size(size) + ")" : ""), ToastKind.Info);
             var th = new Thread(() =>
@@ -310,6 +328,7 @@ namespace DriveUp
                 string file = null, error = null;
                 try { file = Download(updateId, null); }
                 catch (Exception ex) { error = ex.Message; }
+                finally { lock (fetching) fetching.Remove(updateId); }
                 try
                 {
                     ui.BeginInvoke((MethodInvoker)delegate

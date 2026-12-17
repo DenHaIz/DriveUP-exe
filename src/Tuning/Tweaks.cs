@@ -80,7 +80,7 @@ namespace DriveUp
 
         public static Machine Read()
         {
-            var m = new Machine { Build = WindowsBuild() };
+            var m = new Machine { Build = OsInfo.Build > 0 ? OsInfo.Build : Environment.OSVersion.Version.Build };
             try
             {
                 using (var k = Registry.LocalMachine.OpenSubKey(@"SOFTWARE\Microsoft\Windows NT\CurrentVersion"))
@@ -179,20 +179,6 @@ namespace DriveUp
         }
 
         /// <summary>The real build number (Environment.OSVersion depends on the exe's manifest).</summary>
-        static int WindowsBuild()
-        {
-            try
-            {
-                using (var k = Registry.LocalMachine.OpenSubKey(@"SOFTWARE\Microsoft\Windows NT\CurrentVersion"))
-                {
-                    int b;
-                    if (k != null && int.TryParse(Convert.ToString(k.GetValue("CurrentBuildNumber")), out b)) return b;
-                }
-            }
-            catch { }
-            return Environment.OSVersion.Version.Build;
-        }
-
         public static bool IsGaming(string name, string id)
         {
             // Not every NVIDIA chip is for games: MX / GT in office laptops, Quadro / T-series / RTX A / Ada workstation cards.
@@ -515,7 +501,7 @@ namespace DriveUp
     {
         public string Id, Glyph = "";
         public TuneCat Category;
-        public Func<string> Name, Hint;
+        public Func<string> Name;
         /// <summary>Takes effect after a restart.</summary>
         public bool NeedsReboot;
         /// <summary>Process names (without .exe) this setting keeps from running in the background, to show what runs now.</summary>
@@ -545,6 +531,24 @@ namespace DriveUp
         /// (<see cref="AllUsers"/>), each with their own old state. The *All methods are what the tuner calls.
         /// </summary>
         public bool PerUser;
+
+        /// <summary>
+        /// One user's own setting that is not changed for everyone (that user's startup entries, animations): its saved
+        /// state belongs to the user recorded with the change and goes back to that user only, even when another
+        /// account runs DriveUP later.
+        /// </summary>
+        public bool OwnUser;
+        /// <summary>An <see cref="OwnUser"/> setting Windows applies only to the signed-in session (SystemParametersInfo):
+        /// it cannot be put back from another account.</summary>
+        public bool SessionOnly;
+        /// <summary>Changed for one user only in older versions, for every user now: an old plain save is still that user's own.</summary>
+        public bool WasOwnUser;
+
+        /// <summary>This saved state belongs to the one user recorded with the change (see <see cref="OwnUser"/>).</summary>
+        public bool OwnState(string saved)
+        {
+            return OwnUser || (WasOwnUser && saved != null && Split(saved) == null);
+        }
 
         const string UsersTag = "users:";
 
@@ -676,7 +680,9 @@ namespace DriveUp
                 var present = new HashSet<string>(AllUsers.Sids, StringComparer.OrdinalIgnoreCase);
                 var left = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
                 Exception first = null;
-                foreach (var kv in d)
+                // Newest saves first, the first-saved user last: a per-user setting with a machine part (Recall) gets that part
+                // back from the state saved before DriveUP changed anything, not from a later user's (CompleteUsers).
+                foreach (var kv in d.Reverse())
                 {
                     if (!present.Contains(kv.Key))
                     {

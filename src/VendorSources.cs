@@ -23,21 +23,42 @@ namespace DriveUp
             var result = new List<VendorUpdate>();
             // NVIDIA's packages here are for x64 Windows only (osID 57/135).
             if (!OsInfo.X64) return result;
+            // Each card on its own: one failed lookup must not lose the other card's answer. Two cards of
+            // one model are looked up once. Only when every lookup failed does the check report a failure.
+            var answers = new Dictionary<string, object>(StringComparer.OrdinalIgnoreCase);
+            Exception failed = null;
+            int asked = 0;
             foreach (var d in devices.Where(x => VendorCheck.VendorId(x) == "10DE" && VendorCheck.IsDisplay(x) && x.HasDriver))
             {
                 string dev = VendorCheck.DeviceId(d);
                 if (dev == null) continue;
-                string url = "https://gfwsl.geforce.com/services_toolkit/services/com/nvidia/services/AjaxDriverService.php?func=DriverManualLookup" +
-                             "&deviceID=" + dev + "&osID=" + (pc.IsWindows11 ? "135" : "57") +
-                             "&languageCode=1033&beta=0&isWHQL=1&dltype=-1&dch=1&sort1=0&numberOfResults=1";
-                var json = VendorCheck.Json(VendorCheck.Get(url, null, 30000));
-                if (VendorCheck.Str(json, "Success") != "1") continue;
-                var info = VendorCheck.At(VendorCheck.Arr(VendorCheck.At(json, "IDS")).FirstOrDefault(), "downloadInfo");
+                object info;
+                if (!answers.TryGetValue(dev, out info))
+                {
+                    asked++;
+                    try
+                    {
+                        string url = "https://gfwsl.geforce.com/services_toolkit/services/com/nvidia/services/AjaxDriverService.php?func=DriverManualLookup" +
+                                     "&deviceID=" + dev + "&osID=" + (pc.IsWindows11 ? "135" : "57") +
+                                     "&languageCode=1033&beta=0&isWHQL=1&dltype=-1&dch=1&sort1=0&numberOfResults=1";
+                        var json = VendorCheck.Json(VendorCheck.Get(url, null, 30000));
+                        info = VendorCheck.Str(json, "Success") == "1"
+                            ? VendorCheck.At(VendorCheck.Arr(VendorCheck.At(json, "IDS")).FirstOrDefault(), "downloadInfo") : null;
+                        answers[dev] = info;
+                    }
+                    catch (Exception ex)
+                    {
+                        if (failed == null) failed = ex;
+                        continue;
+                    }
+                }
+                if (info == null) continue;
                 string latest = VendorCheck.Str(info, "Version");
                 string installed = Marketing(d.VersionText);
                 if (latest.Length == 0 || installed == null || VendorCheck.Compare(latest, installed) <= 0) continue;
                 result.Add(Entry(d, info, latest, installed));
             }
+            if (failed != null && answers.Count == 0 && asked > 0) throw failed;
             return result;
         }
 
@@ -402,10 +423,22 @@ namespace DriveUp
                 foreach (var g in found.GroupBy(v => v.Device))
                 {
                     var top = g.First();
-                    foreach (var v in g) if (VendorCheck.Compare(v.VersionText, top.VersionText) > 0) top = v;
+                    foreach (var v in g) if (Newer(v, top)) top = v;
                     result.Add(top);
                 }
             return result;
+        }
+
+        /// <summary>
+        /// Two packages for one device: by the driver's version when both give it; otherwise (a package that
+        /// gives only the driver's date has just its own package number, not comparable) by release date.
+        /// </summary>
+        static bool Newer(VendorUpdate a, VendorUpdate b)
+        {
+            if (!a.ByDate && !b.ByDate) return VendorCheck.Compare(a.VersionText, b.VersionText) > 0;
+            if (a.Date.HasValue && b.Date.HasValue && a.Date.Value != b.Date.Value) return a.Date.Value > b.Date.Value;
+            // Same day or no dates: the one with a real driver version.
+            return !a.ByDate && b.ByDate;
         }
 
         static List<VendorUpdate> Package(string url, IList<Device> devices)
@@ -448,7 +481,7 @@ namespace DriveUp
                         var found = new VendorUpdate
                         {
                             Vendor = "Lenovo", Device = d, Title = title, VersionText = version, CurrentText = d.VersionText, Date = date,
-                            Url = page ?? "https://pcsupport.lenovo.com/",
+                            Url = page ?? "https://pcsupport.lenovo.com/", ByDate = own == null,
                         };
                         Installer(root, folder, found);
                         list.Add(found);

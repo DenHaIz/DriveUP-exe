@@ -183,7 +183,6 @@ namespace DriveUp
     class MenuTag
     {
         public string Glyph;
-        public bool Danger;
     }
 
     /// <summary>Context menu renderer that follows the current theme; glyphs come from the item's MenuTag.</summary>
@@ -215,7 +214,7 @@ namespace DriveUp
             var tag = e.Item.Tag as MenuTag;
             if (tag != null && Theme.HasGlyphs)
             {
-                Color c = !e.Item.Enabled ? Anim.Blend(p.TextDim, p.SurfaceAlt, 0.5f) : (tag.Danger ? p.Danger : p.TextDim);
+                Color c = !e.Item.Enabled ? Anim.Blend(p.TextDim, p.SurfaceAlt, 0.5f) : p.TextDim;
                 TextDraw.DrawText(g, tag.Glyph, Theme.Glyph, new Rectangle(Theme.S(8), 0, Theme.S(20), r.Height), c,
                     TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding);
             }
@@ -224,9 +223,7 @@ namespace DriveUp
         protected override void OnRenderItemText(ToolStripItemTextRenderEventArgs e)
         {
             var p = Theme.Current;
-            var tag = e.Item.Tag as MenuTag;
-            e.TextColor = !e.Item.Enabled ? Anim.Blend(p.TextDim, p.SurfaceAlt, 0.5f)
-                : (tag != null && tag.Danger && e.Item.Selected ? p.Danger : p.Text);
+            e.TextColor = !e.Item.Enabled ? Anim.Blend(p.TextDim, p.SurfaceAlt, 0.5f) : p.Text;
             base.OnRenderItemText(e);
         }
 

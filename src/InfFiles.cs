@@ -61,7 +61,8 @@ namespace DriveUp
         }
 
         public bool Checked { get { return IsChecked; } set { IsChecked = value; } }
-        public bool Checkable { get { return !WrongArch && IsDevice && State != InfState.Installing; } }
+        /// <summary>Installed or stored already: not ticked again (Ctrl+A ticked them, and the next click installed them twice).</summary>
+        public bool Checkable { get { return !WrongArch && IsDevice && State != InfState.Installing && State != InfState.Installed && State != InfState.Staged; } }
         public RowKind RowKind
         {
             get { return State == InfState.Failed ? RowKind.Danger : (WrongArch || !IsDevice ? RowKind.Dim : RowKind.Normal); }
@@ -169,6 +170,10 @@ namespace DriveUp
 
         static bool InStaging(string path)
         {
+            // "…\DriveUP-x\..\..\Users\Public\evil.inf" starts with a staging folder but is not in it: compared
+            // as a full path, or the protected copy was skipped for a file anyone can swap.
+            try { path = System.IO.Path.GetFullPath(path); }
+            catch { return false; }
             lock (tempDirs)
                 foreach (var d in tempDirs)
                     if (path.StartsWith(d.TrimEnd('\\') + "\\", StringComparison.OrdinalIgnoreCase)) return true;
@@ -191,12 +196,25 @@ namespace DriveUp
                 {
                     string dir = System.IO.Path.GetDirectoryName(path);
                     string copy;
-                    if (!copies.TryGetValue(dir, out copy))
+                    if (!copies.TryGetValue(dir, out copy) && !copies.TryGetValue(path, out copy))
                     {
-                        // Up to 4 GB / 20 000 files.
-                        copy = SafePath.StageCopy(dir, 4L << 30, 20000);
+                        // A driver's own folder is copied whole (up to 1 GB / 5 000 files). A larger one — an .inf
+                        // added straight from "Downloads" — only with the files the .inf names; when those cannot be
+                        // told for sure, the whole folder again, up to 4 GB / 20 000 files (as before).
+                        string key = dir;
+                        copy = SafePath.StageCopy(dir, 1L << 30, 5000);
+                        if (copy == null)
+                        {
+                            var files = NeededFiles(path);
+                            if (files != null)
+                            {
+                                copy = SafePath.StageFiles(dir, files);
+                                key = path;
+                            }
+                        }
+                        if (copy == null) copy = SafePath.StageCopy(dir, 4L << 30, 20000);
                         if (copy != null) lock (tempDirs) tempDirs.Add(copy);
-                        copies[dir] = copy;
+                        copies[key] = copy;
                     }
                     // Never installed in place: in a folder the user can write, the .inf and its catalog could be swapped
                     // for another signed package between the check below and the install.
@@ -231,8 +249,39 @@ namespace DriveUp
         static string Unzip(string zip)
         {
             string dir = NewTemp();
-            // .NET 4.6.1+ refuses entries that would land outside the folder ("zip slip").
-            System.IO.Compression.ZipFile.ExtractToDirectory(zip, dir);
+            string root = dir.TrimEnd('\\') + "\\";
+            // Entry by entry, within limits: a small zip that unpacks to tens of gigabytes would fill the system drive
+            // (the folder is in %SystemRoot%\Temp). Every entry must land inside the folder ("zip slip").
+            const long MaxTotal = 4L << 30;
+            const int MaxEntries = 20000;
+            long total = 0;
+            using (var archive = System.IO.Compression.ZipFile.OpenRead(zip))
+            {
+                if (archive.Entries.Count > MaxEntries) throw new IOException(L.T("в архиве слишком много файлов", "the archive has too many files"));
+                foreach (var e in archive.Entries)
+                {
+                    string target = System.IO.Path.GetFullPath(System.IO.Path.Combine(dir, e.FullName));
+                    if (!target.StartsWith(root, StringComparison.OrdinalIgnoreCase)) throw new IOException(L.T("архив пытается записать файлы вне своей папки", "the archive tries to write outside its folder"));
+                    if (e.FullName.EndsWith("/") || e.FullName.EndsWith("\\")) { Directory.CreateDirectory(target); continue; }
+                    total += e.Length;
+                    if (total > MaxTotal) throw new IOException(L.T("архив распаковывается больше чем в 4 ГБ", "the archive unpacks to more than 4 GB"));
+                    Directory.CreateDirectory(System.IO.Path.GetDirectoryName(target));
+                    // Length is what the archive claims: the copy itself is limited too.
+                    using (var src = e.Open())
+                    using (var dst = new FileStream(target, FileMode.CreateNew, FileAccess.Write))
+                    {
+                        var buf = new byte[81920];
+                        long left = e.Length;
+                        int n;
+                        while ((n = src.Read(buf, 0, buf.Length)) > 0)
+                        {
+                            left -= n;
+                            if (left < 0) throw new IOException(L.T("архив повреждён", "the archive is damaged"));
+                            dst.Write(buf, 0, n);
+                        }
+                    }
+                }
+            }
             return dir;
         }
 
@@ -388,6 +437,85 @@ namespace DriveUp
             }
             d.IsChecked = d.Matches.Count > 0 && !Firmware.Is(d);   // BIOS: only when ticked by hand
             return d;
+        }
+
+        /// <summary>
+        /// The files a driver package is made of, relative to its .inf: the .inf, its catalogs and every file of
+        /// [SourceDisksFiles] in its disk's folder. Null when that cannot be told for sure (a file missing, a path
+        /// leading out of the folder): the caller then copies the whole folder.
+        /// </summary>
+        static List<string> NeededFiles(string inf)
+        {
+            try
+            {
+                string root = System.IO.Path.GetDirectoryName(System.IO.Path.GetFullPath(inf));
+                string rootSlash = root.TrimEnd('\\') + "\\";
+                var sections = ReadSections(inf);
+                var strings = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+                foreach (var key in sections.Keys.Where(k => k.Equals("strings", StringComparison.OrdinalIgnoreCase) || k.StartsWith("strings.", StringComparison.OrdinalIgnoreCase)))
+                    foreach (var line in sections[key])
+                    {
+                        int eq = line.IndexOf('=');
+                        if (eq <= 0) continue;
+                        string k = line.Substring(0, eq).Trim();
+                        if (!strings.ContainsKey(k)) strings[k] = Unquote(line.Substring(eq + 1).Trim());
+                    }
+                Func<string, string> resolve = s =>
+                {
+                    s = Unquote(s.Trim());
+                    string v;
+                    return s.Length > 2 && s[0] == '%' && s[s.Length - 1] == '%' && strings.TryGetValue(s.Substring(1, s.Length - 2), out v) ? v : s;
+                };
+                var files = new List<string> { System.IO.Path.GetFileName(inf) };
+                List<string> version;
+                if (sections.TryGetValue("version", out version))
+                    foreach (var line in version)
+                    {
+                        int eq = line.IndexOf('=');
+                        if (eq > 0 && line.Substring(0, eq).Trim().StartsWith("CatalogFile", StringComparison.OrdinalIgnoreCase))
+                            files.Add(resolve(line.Substring(eq + 1)));
+                    }
+                // Disk id → its folders (one per platform section: all of them).
+                var disks = new Dictionary<string, HashSet<string>>(StringComparer.OrdinalIgnoreCase);
+                foreach (var key in sections.Keys.Where(k => k.StartsWith("SourceDisksNames", StringComparison.OrdinalIgnoreCase)))
+                    foreach (var line in sections[key])
+                    {
+                        int eq = line.IndexOf('=');
+                        if (eq <= 0) continue;
+                        var f = line.Substring(eq + 1).Split(',');
+                        string id = line.Substring(0, eq).Trim();
+                        HashSet<string> set;
+                        if (!disks.TryGetValue(id, out set)) disks[id] = set = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                        set.Add(f.Length > 3 ? resolve(f[3]).Trim('\\', ' ') : "");
+                    }
+                foreach (var key in sections.Keys.Where(k => k.StartsWith("SourceDisksFiles", StringComparison.OrdinalIgnoreCase)))
+                    foreach (var line in sections[key])
+                    {
+                        int eq = line.IndexOf('=');
+                        string name = resolve(eq > 0 ? line.Substring(0, eq) : line);
+                        var f = eq > 0 ? line.Substring(eq + 1).Split(',') : new string[0];
+                        string id = f.Length > 0 ? f[0].Trim() : "";
+                        string sub = f.Length > 1 ? resolve(f[1]).Trim('\\', ' ') : "";
+                        HashSet<string> dirs;
+                        if (!disks.TryGetValue(id, out dirs)) dirs = new HashSet<string> { "" };
+                        bool any = false;
+                        foreach (var d in dirs)
+                        {
+                            string rel = System.IO.Path.Combine(d, sub, name);
+                            if (File.Exists(System.IO.Path.Combine(root, rel))) { files.Add(rel); any = true; }
+                        }
+                        if (!any) return null;
+                    }
+                // Every one inside the folder, and there.
+                foreach (var rel in files)
+                {
+                    if (rel.Length == 0 || System.IO.Path.IsPathRooted(rel)) return null;
+                    string full = System.IO.Path.GetFullPath(System.IO.Path.Combine(root, rel));
+                    if (!full.StartsWith(rootSlash, StringComparison.OrdinalIgnoreCase) || !File.Exists(full)) return null;
+                }
+                return files.Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+            }
+            catch { return null; }
         }
 
         static string Unquote(string s)

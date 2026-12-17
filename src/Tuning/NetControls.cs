@@ -171,8 +171,6 @@ namespace DriveUp
             Visible = false;
         }
 
-        public bool Showing { get { return Visible && !hiding; } }
-
         /// <summary>Slides up into place: its bottom edge at <paramref name="bottom"/>.</summary>
         public void Open(Rectangle area, int bottom)
         {

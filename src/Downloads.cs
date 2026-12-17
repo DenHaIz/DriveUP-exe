@@ -53,6 +53,8 @@ namespace DriveUp
         public static event Action<DownloadJob> Finished;
         /// <summary>Nothing is queued or downloading any more.</summary>
         public static event Action Idle;
+        /// <summary>A driver downloaded earlier is asked for again (the Install tab's list was cleared meanwhile): give it to the Install tab once more.</summary>
+        public static event Action<DownloadJob> Resend;
 
         /// <summary>The same driver (a new check makes new objects): by catalog ID, or by the vendor's file address.</summary>
         public static bool Same(VendorUpdate a, VendorUpdate b)
@@ -86,22 +88,34 @@ namespace DriveUp
             return v != null && (v.CatalogId.Length > 0 || VendorInstall.Offers(v));
         }
 
-        /// <summary>Queues the updates (UI thread). Already queued or downloaded ones are skipped; failed ones go again. Returns how many were added.</summary>
-        public static int Add(IEnumerable<VendorUpdate> updates)
+        /// <summary>
+        /// Queues the updates (UI thread). Queued ones are skipped; failed ones go again; downloaded ones are
+        /// given to the Install tab again (it skips what it already lists), or fetched again if the file is gone.
+        /// Returns how many were added to the queue; resent: how many downloaded ones were given again.
+        /// </summary>
+        public static int Add(IEnumerable<VendorUpdate> updates, out int resent)
         {
             if (ui == null) ui = SynchronizationContext.Current;
             var added = new List<DownloadJob>();
+            var again = new List<DownloadJob>();
             lock (jobs)
                 foreach (var v in updates)
                 {
                     if (!Offers(v)) continue;
                     var old = jobs.LastOrDefault(j => Same(j.Update, v));
-                    if (old != null && old.State != DownloadState.Failed) continue;
+                    if (old != null && old.State == DownloadState.Done && FileThere(old))
+                    {
+                        if (!again.Contains(old)) again.Add(old);
+                        continue;
+                    }
+                    if (old != null && old.State != DownloadState.Failed && old.State != DownloadState.Done) continue;
                     if (old != null) jobs.Remove(old);
                     var job = new DownloadJob { Update = v };
                     jobs.Add(job);
                     added.Add(job);
                 }
+            resent = again.Count;
+            foreach (var j in again) Raise(Resend, j);
             foreach (var j in added) Raise(Changed, j);
             lock (jobs)
                 if (added.Count > 0 && worker == null)
@@ -111,6 +125,12 @@ namespace DriveUp
                     worker.Start();
                 }
             return added.Count;
+        }
+
+        static bool FileThere(DownloadJob j)
+        {
+            try { return j.File != null && System.IO.File.Exists(j.File); }
+            catch { return false; }
         }
 
         static void Work()
