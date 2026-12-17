@@ -294,16 +294,44 @@ namespace DriveUp
         /// Downloads a catalog driver into a new protected folder (progress(done, total)) and returns the .cab;
         /// the Install tab unpacks it, matches it to the devices and installs it after the usual confirmation.
         /// </summary>
-        public static string Download(string updateId, Action<long, long> progress)
+        public static string Download(string updateId, Action<long, long> progress, CancellationToken cancel = default(CancellationToken))
         {
             string url = DownloadUrl(updateId);
+            string name = Path.GetFileName(new Uri(url).LocalPath);
+            if (!name.EndsWith(".cab", StringComparison.OrdinalIgnoreCase)) throw new IOException(L.T("это не пакет драйвера (.cab)", "not a driver package (.cab)"));
             string dir = InfFiles.NewDownloadDir();
-            string file = Path.Combine(dir, Path.GetFileName(new Uri(url).LocalPath));
-            if (!file.EndsWith(".cab", StringComparison.OrdinalIgnoreCase)) throw new IOException(L.T("это не пакет драйвера (.cab)", "not a driver package (.cab)"));
-            // Redirects only to Microsoft's download servers, like the first link.
-            VendorCheck.DownloadFile(url, file, 2L << 30, u => u.Scheme == "https" &&
-                (u.Host.EndsWith(".windowsupdate.com", StringComparison.OrdinalIgnoreCase) || u.Host.EndsWith(".microsoft.com", StringComparison.OrdinalIgnoreCase)), progress);
+            string file = Path.Combine(dir, name);
+            // The catalog names its files "<id>_<SHA-1 of the file>.cab": a file put together over several
+            // connections (or spoilt on the way) is checked against it and fetched once more from scratch.
+            var sum = Regex.Match(name, @"_([0-9a-fA-F]{40})\.cab$");
+            try
+            {
+                for (int attempt = 0; ; attempt++)
+                {
+                    // Redirects only to Microsoft's download servers, like the first link.
+                    VendorCheck.DownloadFile(url, file, 2L << 30, u => u.Scheme == "https" &&
+                        (u.Host.EndsWith(".windowsupdate.com", StringComparison.OrdinalIgnoreCase) || u.Host.EndsWith(".microsoft.com", StringComparison.OrdinalIgnoreCase)), progress, cancel);
+                    if (!sum.Success || Sha1(file).Equals(sum.Groups[1].Value, StringComparison.OrdinalIgnoreCase)) break;
+                    File.Delete(file);
+                    if (attempt >= 1)
+                        throw new IOException(L.T("файл скачался с ошибками (контрольная сумма не совпала дважды) — попробуйте позже", "the file came damaged (its checksum did not match twice) — try later"));
+                    cancel.ThrowIfCancellationRequested();
+                }
+            }
+            catch
+            {
+                // A failed or cancelled download leaves no empty folder behind.
+                try { Directory.Delete(dir, true); } catch { }
+                throw;
+            }
             return file;
+        }
+
+        static string Sha1(string file)
+        {
+            using (var sha = System.Security.Cryptography.SHA1.Create())
+            using (var s = File.OpenRead(file))
+                return BitConverter.ToString(sha.ComputeHash(s)).Replace("-", "");
         }
 
         static readonly HashSet<string> fetching = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
@@ -321,20 +349,30 @@ namespace DriveUp
                     return;
                 }
                 else fetching.Add(updateId);
-            host.BeginBusy();
-            host.ShowToast(L.T("Скачиваю: ", "Downloading: ") + title + (size > 0 ? " (" + L.Size(size) + ")" : ""), ToastKind.Info);
+            var stop = new CancellationTokenSource();
+            var task = host.BeginTask(L.T("Скачивание · ", "Downloading · ") + title, 1, 20000, () => { stop.Cancel(); return true; });
             var th = new Thread(() =>
             {
                 string file = null, error = null;
-                try { file = Download(updateId, null); }
-                catch (Exception ex) { error = ex.Message; }
+                try
+                {
+                    file = Download(updateId, (done, total) =>
+                    {
+                        if (total > 0) task.Progress((float)done / total, L.T("Скачивание · ", "Downloading · ") + (int)(done * 100 / total) + " % · " + title);
+                        else if (total < 0) task.Say(L.T("Скачивание · переподключение… · ", "Downloading · reconnecting… · ") + title);
+                    }, stop.Token);
+                }
+                catch (Exception ex) { error = NetError.Describe(ex); }
                 finally { lock (fetching) fetching.Remove(updateId); }
                 try
                 {
                     ui.BeginInvoke((MethodInvoker)delegate
                     {
-                        host.EndBusy();
-                        if (error != null) host.ShowToast(L.T("Не удалось скачать: ", "Download failed: ") + error, ToastKind.Error);
+                        bool cancelled = stop.IsCancellationRequested && file == null;
+                        stop.Dispose();
+                        host.EndTask(task, error == null);
+                        if (cancelled) host.ShowToast(L.T("Скачивание отменено", "Download cancelled"), ToastKind.Info);
+                        else if (error != null) host.ShowToast(L.T("Не удалось скачать: ", "Download failed: ") + error, ToastKind.Error);
                         else host.InstallFrom(new[] { file });
                     });
                 }

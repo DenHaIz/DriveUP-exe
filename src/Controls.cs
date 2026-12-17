@@ -795,39 +795,79 @@ namespace DriveUp
     }
 
     /// <summary>
-    /// A small ring that turns in the footer while something loads: calmer than a bar running across the
-    /// top of the window. It fades in and out, turns at an even pace and its arc slowly grows and shrinks.
+    /// The footer's progress bar: it fills smoothly as the running job goes on (a stage whose share is unknown
+    /// creeps at its expected pace), a soft light runs along the filled part so a slow step still looks alive,
+    /// and at the end the bar fills up, rolls into a circle and a tick is drawn in it. A failed job turns the
+    /// bar red and fades. One timeline painted per display frame, no text of its own: nothing jumps or flickers.
     /// </summary>
-    class BusyRing : SkinControl
+    class TaskBar : SkinControl
     {
-        readonly Tweened alpha;
+        enum Mode { Idle, Run, Done, Fail, Quiet }
+
         readonly object frameKey = new object();
-        bool active;
+        Mode mode = Mode.Idle;
+        float shown, alpha;
+        double last = -1, endAt = -1;
 
-        public BusyRing()
+        /// <summary>The job the bar follows (null between two of them).</summary>
+        public Func<Activity> Source;
+
+        public bool Active { get { return mode != Mode.Idle; } }
+
+        /// <summary>A job started: from an empty bar unless one is already filling.</summary>
+        public void Begin()
         {
-            alpha = new Tweened(Invalidate);
+            if (mode != Mode.Run) { shown = 0; endAt = -1; }
+            mode = Mode.Run;
+            Loop();
         }
 
-        public bool Active { get { return active; } }
-
-        public void Start()
+        /// <summary>The last job ended: the tick (ok), the red fade, or (stopped by the person) a plain fade.</summary>
+        public void Finish(bool ok, bool stopped = false)
         {
-            if (active) return;
-            active = true;
-            alpha.To(1, 320);
-            Anim.Frame(frameKey, () =>
+            if (mode != Mode.Run) return;
+            mode = stopped ? Mode.Quiet : ok ? Mode.Done : Mode.Fail;
+            endAt = -1;
+            Loop();
+        }
+
+        void Loop()
+        {
+            last = -1;
+            Anim.Frame(frameKey, Step);
+        }
+
+        // After the bar is full (ms): roll into a circle, draw the tick, hold, fade. A failure: red, hold, fade.
+        const double Roll = 340, Tick = 380, Hold = 1300, Fade = 450, FailHold = 900;
+
+        bool Step()
+        {
+            if (IsDisposed) return false;
+            double now = Anim.FrameNow;
+            float dt = last < 0 ? 16 : (float)Math.Max(0, Math.Min(60, now - last));
+            last = now;
+            if (mode == Mode.Idle) { alpha = 0; Invalidate(); return false; }
+            if (mode == Mode.Run) alpha = Math.Min(1, alpha + dt / 220f);
+            float target = shown;
+            if (mode == Mode.Run)
             {
-                if (IsDisposed) return false;
-                if (Anim.Shown(this)) Invalidate();
-                return active || alpha.Value > 0.01f;
-            });
-        }
-
-        public void Stop()
-        {
-            active = false;
-            alpha.To(0, 480);
+                var a = Source != null ? Source() : null;
+                // Never visibly back, never full before the end.
+                if (a != null) target = Math.Max(shown, Math.Min(0.985f, a.Value));
+            }
+            else if (mode == Mode.Done) target = 1;
+            // Eased follow: quick to catch up with a jump, calm on a creep.
+            shown += (target - shown) * (float)(1 - Math.Exp(-dt / (mode == Mode.Done ? 110.0 : 260.0)));
+            if (mode == Mode.Done && endAt < 0 && shown > 0.995f) { shown = 1; endAt = now; }
+            if ((mode == Mode.Fail || mode == Mode.Quiet) && endAt < 0) endAt = now;
+            if (mode != Mode.Run && endAt >= 0)
+            {
+                double t = now - endAt, total = mode == Mode.Done ? Roll + Tick + Hold : FailHold;
+                if (t > total) alpha = (float)Math.Max(0, 1 - (t - total) / Fade);
+                if (t > total + Fade) { mode = Mode.Idle; alpha = 0; Invalidate(); return false; }
+            }
+            if (Anim.Shown(this)) Invalidate();
+            return true;
         }
 
         protected override void OnPaint(PaintEventArgs e)
@@ -835,22 +875,77 @@ namespace DriveUp
             var g = e.Graphics;
             Color bg = ParentBg;
             g.Clear(bg);
-            float a = alpha.Value;
-            if (a <= 0.01f) return;
+            if (mode == Mode.Idle || alpha <= 0.01f) return;
             var p = Theme.Current;
-            double t = Anim.FrameNow;
-            // One turn in 1.5 s; the arc breathes between a quarter and two thirds of the circle every 2.6 s.
-            float turn = (float)(t % 1500 / 1500 * 360);
-            float k = (float)(0.5 - 0.5 * Math.Cos(t % 2600 / 2600 * 2 * Math.PI));
-            float sweep = 80 + 160 * k;
-            float w = Math.Max(1.6f, S(2) * 0.95f);
-            float d = Math.Min(Width, Height) - w - S(2);
-            var r = new RectangleF((Width - d) / 2f, (Height - d) / 2f, d, d);
+            float a = Anim.EaseOut(alpha);
             g.SmoothingMode = SmoothingMode.AntiAlias;
-            using (var track = new Pen(Anim.Blend(bg, p.Border, a), w))
-                g.DrawEllipse(track, r);
-            using (var pen = new Pen(Anim.Blend(bg, p.Accent, a), w) { StartCap = LineCap.Round, EndCap = LineCap.Round })
-                g.DrawArc(pen, r, turn - sweep / 2 - 90, sweep);
+            float h = Math.Max(4f, S(6)), d = Math.Min(Height - S(2), S(20));
+            float y = (Height - h) / 2f, w = Width - S(2);
+            double t = endAt >= 0 ? Anim.FrameNow - endAt : -1;
+            Color accent = p.Accent;
+            if (mode == Mode.Fail) accent = Anim.Blend(p.Accent, p.Danger, (float)Math.Min(1, Math.Max(0, t) / 250));
+
+            if (mode == Mode.Done && t >= 0)
+            {
+                // Roll: the bar shrinks towards its right end and thickens into a circle; then the tick is drawn.
+                float k = Anim.EaseInOut((float)Math.Min(1, t / Roll));
+                float rh = h + (d - h) * k, rw = w + (d - w) * k;
+                var r = new RectangleF(S(1) + w - rw, (Height - rh) / 2f, rw, rh);
+                float tk = (float)Math.Max(0, Math.Min(1, (t - Roll) / Tick));
+                // The colour turns green only once it is a small circle, as the tick starts (no muddy mid-blend on a long bar).
+                using (var path = Theme.RoundRect(r, rh / 2))
+                using (var b = new SolidBrush(Anim.Blend(bg, Anim.Blend(accent, p.Success, Anim.EaseOut(Math.Min(1, tk / 0.5f))), a)))
+                    g.FillPath(b, path);
+                if (tk > 0)
+                {
+                    var c = new RectangleF(S(1) + w - d, (Height - d) / 2f, d, d);
+                    var p1 = new PointF(c.X + d * 0.28f, c.Y + d * 0.53f);
+                    var p2 = new PointF(c.X + d * 0.44f, c.Y + d * 0.68f);
+                    var p3 = new PointF(c.X + d * 0.73f, c.Y + d * 0.35f);
+                    float e1 = Anim.EaseOut(Math.Min(1, tk / 0.4f)), e2 = Anim.EaseOut(Math.Max(0, (tk - 0.4f) / 0.6f));
+                    using (var pen = new Pen(Anim.Blend(bg, Color.White, a), Math.Max(1.6f, d * 0.12f)) { StartCap = LineCap.Round, EndCap = LineCap.Round, LineJoin = LineJoin.Round })
+                    {
+                        if (e2 <= 0) g.DrawLine(pen, p1, new PointF(Anim.Lerp(p1.X, p2.X, e1), Anim.Lerp(p1.Y, p2.Y, e1)));
+                        else g.DrawLines(pen, new[] { p1, p2, new PointF(Anim.Lerp(p2.X, p3.X, e2), Anim.Lerp(p2.Y, p3.Y, e2)) });
+                    }
+                }
+                g.SmoothingMode = SmoothingMode.None;
+                return;
+            }
+
+            var track = new RectangleF(S(1), y, w, h);
+            using (var path = Theme.RoundRect(track, h / 2))
+            using (var b = new SolidBrush(Anim.Blend(bg, p.Border, a)))
+                g.FillPath(b, path);
+            float fw = Math.Max(h, w * Math.Max(0, Math.Min(1, shown)));
+            var fill = new RectangleF(S(1), y, fw, h);
+            using (var path = Theme.RoundRect(fill, h / 2))
+            {
+                using (var b = new SolidBrush(Anim.Blend(bg, accent, a)))
+                    g.FillPath(b, path);
+                if (mode == Mode.Run && fw > h * 2)
+                {
+                    // A soft light runs along the filled part every 1.8 s.
+                    float band = S(46);
+                    float x = (float)(Anim.FrameNow % 1800 / 1800) * (fw + band) - band;
+                    var lr = new RectangleF(S(1) + x, y, band, h);
+                    using (var lb = new LinearGradientBrush(new RectangleF(lr.X - 1, lr.Y - 1, lr.Width + 2, lr.Height + 2), Color.Transparent, Color.Transparent, LinearGradientMode.Horizontal))
+                    {
+                        lb.InterpolationColors = new ColorBlend
+                        {
+                            Positions = new[] { 0f, 0.5f, 1f },
+                            Colors = new[] { Color.FromArgb(0, Color.White), Color.FromArgb((int)(64 * a), Color.White), Color.FromArgb(0, Color.White) },
+                        };
+                        var state = g.Save();
+                        using (var region = new Region(path))
+                        {
+                            g.SetClip(region, CombineMode.Intersect);
+                            g.FillRectangle(lb, lr);
+                        }
+                        g.Restore(state);
+                    }
+                }
+            }
             g.SmoothingMode = SmoothingMode.None;
         }
     }

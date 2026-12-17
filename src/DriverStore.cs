@@ -234,7 +234,7 @@ namespace DriveUp
         /// Copies each package's store folder to dest\name_version; progress(done, total) after each.
         /// The copy is a ready-to-install folder: install it back from the Install tab.
         /// </summary>
-        public static int Backup(IList<DriverPackage> items, string dest, Action<int, int> progress, List<string> errors, HashSet<DriverPackage> copied = null)
+        public static int Backup(IList<DriverPackage> items, string dest, Action<int, int> progress, List<string> errors, HashSet<DriverPackage> copied = null, Func<bool> stop = null)
         {
             int ok = 0;
             var index = new StringBuilder();
@@ -242,6 +242,8 @@ namespace DriveUp
             index.AppendLine();
             for (int i = 0; i < items.Count; i++)
             {
+                // Stopped: the packages copied so far stay, with their index below.
+                if (stop != null && stop()) break;
                 var p = items[i];
                 string name = Safe(Path.GetFileNameWithoutExtension(p.Original)) + (p.VersionText.Length > 0 ? "_" + p.VersionText : "");
                 string target = Path.Combine(dest, name);

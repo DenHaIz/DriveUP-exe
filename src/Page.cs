@@ -1,3 +1,4 @@
+using System;
 using System.Drawing;
 using System.Windows.Forms;
 
@@ -9,8 +10,16 @@ namespace DriveUp
         Form Window { get; }
         void ShowToast(string text, ToastKind kind);
         void UpdateStatus();
-        void BeginBusy();
-        void EndBusy();
+        /// <summary>
+        /// A job starts: the footer shows its text and a bar that fills as it goes (stages: how many steps; expectMs:
+        /// how long a step whose share is unknown usually takes); cancel (null: cannot be stopped) is the footer's
+        /// stop button, returning false when the person changes their mind. UI thread; the Activity itself is set
+        /// from any thread.
+        /// </summary>
+        /// quiet: a background job the person did not start (a tab reading ahead): it never takes the footer from one they did.
+        Activity BeginTask(string text, int stages = 1, int expectMs = 15000, Func<bool> cancel = null, bool quiet = false);
+        /// <summary>The job ended (a second call does nothing): the bar ends with a tick, or red when ok is false.</summary>
+        void EndTask(Activity a, bool ok = true);
         void OpenTab(int index);
         /// <summary>False (with a hint to the user) while another install / removal / backup is running.</summary>
         bool CanStartOperation();

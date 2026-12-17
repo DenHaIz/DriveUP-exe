@@ -25,6 +25,11 @@ namespace DriveUp
 
         List<DriverPackage> packages = new List<DriverPackage>();
         bool loading, loaded, working;
+        Activity loadTask, workTask;
+        /// <summary>A stop makes the loading thread's late answer stale.</summary>
+        int loadRun;
+        /// <summary>Asked from the footer: the copy / removal stops after the current package.</summary>
+        volatile bool stopWork;
         string lastBackup;
 
         public BackupPage(IHost host) : base(host)
@@ -183,7 +188,18 @@ namespace DriveUp
         {
             if (loading) return;
             loading = true;
-            Host.BeginBusy();
+            int run = ++loadRun;
+            loadTask = Host.BeginTask(L.T("Чтение хранилища драйверов…", "Reading the driver store…"), 1, 8000, cancel: () =>
+            {
+                if (run != loadRun || !loading) return false;
+                loadRun++;
+                loading = false;
+                if (loadTask != null) loadTask.Stopped();
+                Host.EndTask(loadTask);
+                loadTask = null;
+                UpdateButtons();
+                return true;
+            }, quiet: !Visible);
             UpdateButtons();
             var ticked = new HashSet<string>(packages.Where(p => !p.IsChecked).Select(p => p.Oem), StringComparer.OrdinalIgnoreCase);
             var th = new Thread(() =>
@@ -192,7 +208,8 @@ namespace DriveUp
                 try { list = DriverStore.Load(Devices.InfsInUse()); }
                 catch { list = new List<DriverPackage>(); }   // includes a failed device list: show nothing rather than guess
                 foreach (var p in list) if (ticked.Contains(p.Oem)) p.IsChecked = false;
-                Post(() => ApplyData(list));
+                Post(() => { if (run == loadRun) ApplyData(list); });
+                if (run != loadRun) return;
                 foreach (var p in list)
                 {
                     long size = DriverStore.FolderSize(p.Folder);
@@ -207,7 +224,8 @@ namespace DriveUp
         {
             loading = false;
             loaded = true;
-            Host.EndBusy();
+            Host.EndTask(loadTask);
+            loadTask = null;
             foreach (var p in list) Inventory.EnsureClassIcon(p.ClassGuid);
             packages = list;
             Transition.CrossFade(listHost, Render, 260);
@@ -306,17 +324,22 @@ namespace DriveUp
                 return;
             }
             working = true;
+            stopWork = false;
             UpdateButtons();
-            Host.BeginBusy();
+            var task = workTask = Host.BeginTask(string.Format(L.T("Резервная копия: 0 из {0}", "Backup: 0 of {0}"), items.Count), 1, 10000, () => { stopWork = true; return true; });
             var th = new Thread(() =>
             {
                 var errors = new List<string>();
                 int ok = DriverStore.Backup(items, dest, (done, total) =>
-                    Post(() => where.SetText(string.Format(L.T("Копирование: {0} из {1}…", "Copying: {0} of {1}…"), done, total))), errors);
+                {
+                    task.Progress((float)done / Math.Max(1, total), string.Format(L.T("Резервная копия: {0} из {1}", "Backup: {0} of {1}"), done, total));
+                    Post(() => where.SetText(string.Format(L.T("Копирование: {0} из {1}…", "Copying: {0} of {1}…"), done, total)));
+                }, errors, null, () => stopWork);
                 Post(() =>
                 {
                     working = false;
-                    Host.EndBusy();
+                    Host.EndTask(workTask, errors.Count == 0);
+                    workTask = null;
                     lastBackup = dest;
                     UpdateWhere();
                     UpdateButtons();
@@ -364,21 +387,27 @@ namespace DriveUp
                 return;
             }
             working = true;
+            stopWork = false;
             UpdateButtons();
-            Host.BeginBusy();
+            var task = workTask = Host.BeginTask(L.T("Старые версии · шаг 1 из 2: копия", "Old versions · step 1 of 2: backup"), 2, 10000, () => { stopWork = true; return true; });
             var th = new Thread(() =>
             {
                 var errors = new List<string>();
                 var copied = new HashSet<DriverPackage>();
-                DriverStore.Backup(old, dest, (d, t) => { }, errors, copied);
+                DriverStore.Backup(old, dest, (d, t) => task.Progress((float)d / Math.Max(1, t)), errors, copied, () => stopWork);
+                task.Stage(1, L.T("Старые версии · шаг 2 из 2: удаление", "Old versions · step 2 of 2: removing"), 5000);
                 // Without a copy a package stays: removal must always be undoable.
                 var removed = new List<DriverPackage>();
                 var failed = new List<Tuple<DriverPackage, string>>();
                 // The list may be minutes old: ask Windows again which packages devices use right now.
                 HashSet<string> usedNow = null;
                 try { usedNow = Devices.InfsInUse(); } catch { }
+                int step = 0;
                 foreach (var p in old)
                 {
+                    task.Progress((float)step++ / Math.Max(1, old.Count));
+                    // Stopped: the rest stay in the store (nothing half done).
+                    if (stopWork) { failed.Add(Tuple.Create(p, L.T("не удалялся — прервано", "not removed — stopped"))); continue; }
                     if (usedNow == null) { failed.Add(Tuple.Create(p, L.T("не удалось проверить, используется ли пакет", "could not check whether the package is used"))); continue; }
                     if (usedNow.Contains(p.Oem)) { failed.Add(Tuple.Create(p, L.T("теперь используется устройством", "now used by a device"))); continue; }
                     if (!copied.Contains(p)) { failed.Add(Tuple.Create(p, L.T("копия не сохранена", "no backup copy"))); continue; }
@@ -394,7 +423,8 @@ namespace DriveUp
         void CleanupDone(List<DriverPackage> removed, List<Tuple<DriverPackage, string>> failed, string dest)
         {
             working = false;
-            Host.EndBusy();
+            Host.EndTask(workTask, failed.Count == 0);
+            workTask = null;
             long bytes = removed.Where(p => p.Size > 0).Sum(p => p.Size);
             var rows = removed.Select(RowOf).Where(r => r != null).ToList();
             foreach (var p in removed) packages.Remove(p);

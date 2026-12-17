@@ -162,7 +162,7 @@ namespace DriveUp
         /// Takes from half a minute to a few minutes, at most SearchLimit. The agent is called on a worker thread
         /// that is simply left behind at the limit: after RequestAbort even EndSearch and CleanUp can block for good.
         /// </summary>
-        public static List<DriverUpdate> Search()
+        public static List<DriverUpdate> Search(Func<bool> stop = null)
         {
             var run = new SearchRun();
             List<DriverUpdate> list = null;
@@ -174,7 +174,16 @@ namespace DriveUp
             }) { IsBackground = true, Name = "wu-search" };
             th.SetApartmentState(ApartmentState.MTA);
             th.Start();
-            if (!th.Join(SearchLimit))
+            // Stopped by the person: the agent's job is asked to abort and left behind, like at the time limit.
+            var until = DateTime.UtcNow + SearchLimit;
+            bool ended;
+            while (!(ended = th.Join(200)) && DateTime.UtcNow < until)
+                if (stop != null && stop())
+                {
+                    run.GiveUp = true;
+                    throw Cancelled();
+                }
+            if (!ended)
             {
                 run.GiveUp = true;
                 throw new TimeoutException(L.T("Windows Update не ответил за " + (int)SearchLimit.TotalMinutes + " мин — проверьте интернет или попробуйте позже",
@@ -457,12 +466,29 @@ namespace DriveUp
             }
         }
 
+        /// <summary>Windows Update is pointed at a WSUS server (in the local network: it works without the Internet).</summary>
+        public static bool UsesWsus
+        {
+            get
+            {
+                try
+                {
+                    using (var k = Microsoft.Win32.Registry.LocalMachine.OpenSubKey(@"SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate\AU"))
+                    {
+                        object v = k != null ? k.GetValue("UseWUServer") : null;
+                        return v is int && (int)v == 1;
+                    }
+                }
+                catch { return false; }
+            }
+        }
+
         public static string ErrorText(Exception ex)
         {
             var com = ex as COMException;
             if (com != null) return ErrorText(com.ErrorCode);
             var cast = ex as InvalidCastException;
-            return cast != null ? L.T("ответ Windows Update не распознан", "unexpected answer from Windows Update") : ex.Message;
+            return cast != null ? L.T("ответ Windows Update не распознан", "unexpected answer from Windows Update") : NetError.Describe(ex);
         }
     }
 }

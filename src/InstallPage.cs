@@ -42,6 +42,11 @@ namespace DriveUp
             return s != null && double.TryParse(s, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out m) && m > 0 ? m : 10;
         }
         volatile bool stopAsked;
+        /// <summary>Stopped from the footer while nothing hangs: the driver being installed finishes, the rest are not started.</summary>
+        volatile bool stopAfterCurrent;
+        Activity readTask, installTask;
+        /// <summary>A stop makes the reading thread's late answer stale.</summary>
+        int readRun;
         DateTime itemSince = DateTime.UtcNow;
         string itemName = "";
         bool hungShown;
@@ -314,7 +319,8 @@ namespace DriveUp
             reading = true;
             try { lastFolder = Directory.Exists(paths[0]) ? paths[0] : Path.GetDirectoryName(paths[0]); } catch { }
             drop.Busy = true;
-            Host.BeginBusy();
+            int run = ++readRun;
+            var task = readTask = Host.BeginTask(L.T("Чтение драйверов: распаковка…", "Reading drivers: unpacking…"), 2, 8000, () => { ReadCancelled(run); return true; });
             UpdateButtons();
             var known = new HashSet<string>(drivers.Select(d => d.Path), StringComparer.OrdinalIgnoreCase);
             // The same package by another way (a .cab unpacked again, every dated backup of one driver, a catalog driver
@@ -325,6 +331,8 @@ namespace DriveUp
                 var installers = new List<string>();
                 var errors = new List<string>();
                 var infs = InfFiles.Collect(paths, installers, errors);
+                if (run != readRun) return;
+                task.Stage(1, L.T("Чтение драйверов: проверка", "Reading drivers: checking"), 5000);
                 if (!Inventory.DevicesLoaded)
                 {
                     Dictionary<string, Bitmap> icons;
@@ -334,8 +342,11 @@ namespace DriveUp
                 List<Device> devices = null;
                 RunUI(() => devices = Inventory.Devices);
                 var found = new List<InfDriver>();
+                int seen = 0;
                 foreach (var f in infs)
                 {
+                    if (run != readRun) return;
+                    task.Progress((float)seen++ / Math.Max(1, infs.Count), string.Format(L.T("Чтение драйверов: {0} из {1}", "Reading drivers: {0} of {1}"), seen, infs.Count));
                     if (known.Contains(f)) continue;
                     try
                     {
@@ -346,17 +357,33 @@ namespace DriveUp
                     }
                     catch (Exception ex) { errors.Add(Path.GetFileName(f) + ": " + ex.Message); }
                 }
-                Post(() => Added(found, installers, errors, from != null));
+                Post(() => { if (run == readRun) Added(found, installers, errors, from != null); });
             }) { IsBackground = true };
             th.SetApartmentState(ApartmentState.STA);
             th.Start();
+        }
+
+        /// <summary>The footer's stop while reading: the thread's answer is dropped, nothing is added.</summary>
+        void ReadCancelled(int run)
+        {
+            if (run != readRun || !reading) return;
+            readRun++;
+            reading = false;
+            drop.Busy = false;
+            if (readTask != null) readTask.Stopped();
+            Host.EndTask(readTask);
+            readTask = null;
+            UpdateButtons();
+            Host.ShowToast(L.T("Чтение драйверов прервано", "Reading drivers stopped"), ToastKind.Info);
+            TakeWaiting();
         }
 
         void Added(List<InfDriver> found, List<string> installers, List<string> errors, bool quiet)
         {
             reading = false;
             drop.Busy = false;
-            Host.EndBusy();
+            Host.EndTask(readTask, found.Count > 0 || installers.Count > 0 || errors.Count == 0);
+            readTask = null;
             foreach (var d in found) Inventory.EnsureClassIcon(d.ClassGuid);
             drivers.AddRange(found);
             if (drivers.Count > 0)
@@ -403,7 +430,9 @@ namespace DriveUp
         void InstallCancelled(List<InfDriver> queue)
         {
             installing = false;
-            Host.EndBusy();
+            if (installTask != null) installTask.Stopped();
+            Host.EndTask(installTask);
+            installTask = null;
             foreach (var d in queue) { d.State = InfState.Ready; UpdateRow(d); }
             UpdateButtons();
             Host.ShowToast(L.T("Установка отменена — ничего не изменено", "Install cancelled — nothing changed"), ToastKind.Info);
@@ -528,6 +557,7 @@ namespace DriveUp
                 return;
             installing = true;
             stopAsked = false;
+            stopAfterCurrent = false;
             VendorInstall.ResetStop();
             itemSince = DateTime.UtcNow;
             itemName = "";
@@ -540,7 +570,9 @@ namespace DriveUp
             hangTimer.Start();
             foreach (var d in queue) { d.State = InfState.Ready; d.Error = ""; UpdateRow(d); }
             UpdateButtons();
-            Host.BeginBusy();
+            var itask = installTask = Host.BeginTask(Settings.RestorePoint ? L.T("Установка: точка восстановления…", "Installing: restore point…") : L.T("Установка…", "Installing…"),
+                1, 30000, AskStopAny);
+            int count = queue.Count, index = 0;
             IntPtr owner = Host.Window.Handle;
             bool wantPoint = Settings.RestorePoint;
             var th = new Thread(() =>
@@ -563,7 +595,7 @@ namespace DriveUp
                 foreach (var d in queue)
                 {
                     var drv = d;
-                    if (stopAsked)
+                    if (stopAsked || stopAfterCurrent)
                     {
                         // The person stopped a hung install: the rest is not started (stays ticked for another try).
                         RunUI(() =>
@@ -575,6 +607,8 @@ namespace DriveUp
                         });
                         continue;
                     }
+                    itask.Progress((float)index / count, (count > 1 ? string.Format(L.T("Установка {0} из {1}", "Installing {0} of {1}"), index + 1, count) : L.T("Установка", "Installing")) + " · " + drv.Name);
+                    index++;
                     RunUI(() =>
                     {
                         drv.State = InfState.Installing;
@@ -680,7 +714,8 @@ namespace DriveUp
             installing = false;
             if (hangTimer != null) hangTimer.Stop();
             hungShown = false;
-            Host.EndBusy();
+            Host.EndTask(installTask, !hung && queue.All(d => d.State != InfState.Failed));
+            installTask = null;
             if (devs != null) Inventory.SetDevices(devs, icons);
             bool firmware = firmwareQueued && queue.Any(d => Firmware.Is(d) && d.State != InfState.Failed);
             firmwareQueued = false;
@@ -740,6 +775,22 @@ namespace DriveUp
         }
 
         /// <summary>The person asks to stop a hung install (offered only after HangMinutes on one driver).</summary>
+        /// <summary>The footer's stop at any moment (the page's own button only once it hangs). True: stopping.</summary>
+        bool AskStopAny()
+        {
+            if (!installing || stopAsked || stopAfterCurrent) return false;
+            if (Hung) { AskStop(); return stopAsked; }
+            if (!ThemedDialog.Confirm(Host.Window, L.T("Прервать установку?", "Stop the install?"),
+                    L.T("Драйвер, который ставится сейчас, установится до конца. Остальные не будут установлены.",
+                        "The driver being installed now is finished. The rest are not installed."),
+                    L.T("Прервать", "Stop"), "\uE711", true))
+                return false;
+            if (!installing) return false;
+            stopAfterCurrent = true;
+            summary.SetText(L.T("Остановлю после текущего драйвера…", "Stopping after the current driver…"));
+            return true;
+        }
+
         void AskStop()
         {
             if (!Hung) return;

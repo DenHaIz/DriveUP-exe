@@ -28,6 +28,14 @@ namespace DriveUp
         // Link rows for newer drivers on vendors' sites, shown under the installable ones.
         List<CatGroup> vendorCats = new List<CatGroup>();
         bool scanning, working, checkedOnce, failedCheck;
+        /// <summary>The last check found no network or no Internet: it runs again by itself once the network changes.</summary>
+        bool offlineCheck, recheckPending;
+        /// <summary>The footer's jobs: the check, the download queue, the Windows Update install.</summary>
+        Activity checkTask, queueTask, installTask;
+        /// <summary>A newer check (or a stop) makes the results of an older one stale.</summary>
+        int checkRun;
+        /// <summary>Jobs of the current download run, for its bar and "2 of 5".</summary>
+        readonly List<DownloadJob> queueJobs = new List<DownloadJob>();
         // The download queue is running (the footer ring turns); what it brought this time.
         bool queueBusy;
         int queueDone, queueFailed;
@@ -62,6 +70,18 @@ namespace DriveUp
             Downloads.Changed += job => { if (!IsDisposed) DownloadChanged(job); };
             Downloads.Finished += job => { if (!IsDisposed) DownloadFinished(job); };
             Downloads.Idle += () => { if (!IsDisposed) DownloadsIdle(); };
+            // Back on line after a check that found no Internet: check again (a few seconds later, once the
+            // address and DNS have settled; the event fires several times per change).
+            System.Net.NetworkInformation.NetworkChange.NetworkAddressChanged += (s, e) => Post(() =>
+            {
+                if (!offlineCheck || Busy || recheckPending) return;
+                recheckPending = true;
+                Anim.Delay(6000, () =>
+                {
+                    recheckPending = false;
+                    if (offlineCheck && !Busy && !IsDisposed) StartCheck();
+                });
+            });
             listCard.Resize += (s, e) => LayoutListCard();
             Controls.Add(listCard);
 
@@ -388,6 +408,22 @@ namespace DriveUp
                     (int)(DateTime.UtcNow - lastMove).TotalMinutes));
         }
 
+        /// <summary>The stop asked from the footer at any moment (the ring's own button only once it hangs). True: stopping.</summary>
+        bool AskStopAny()
+        {
+            if (!working || stopAsked) return false;
+            if (Hung) { AskStop(); return stopAsked; }
+            if (!ThemedDialog.Confirm(Host.Window, L.T("Прервать установку?", "Stop the install?"),
+                    L.T("DriveUP попросит Windows Update остановиться. Драйвер, который ставится сейчас, Windows доустановит или откатит сама; " +
+                        "уже установленные останутся, остальные не будут установлены.",
+                        "DriveUP asks Windows Update to stop. The driver being installed now is finished or rolled back by Windows; " +
+                        "drivers already installed stay, the rest are not installed."),
+                    L.T("Прервать", "Stop"), "\uE711", true))
+                return false;
+            StopNow();
+            return true;
+        }
+
         void AskStop()
         {
             if (!Hung) return;
@@ -402,6 +438,11 @@ namespace DriveUp
                                       "Restarting the PC afterwards is best."), (int)(DateTime.UtcNow - lastMove).TotalMinutes),
                     L.T("Прервать", "Stop"), "\uE711", true))
                 return;
+            StopNow();
+        }
+
+        void StopNow()
+        {
             if (!working || stopAsked) return;
             stopAsked = true;
             stopAt = DateTime.UtcNow;
@@ -459,6 +500,7 @@ namespace DriveUp
             if (Busy) return;
             scanning = true;
             failedCheck = false;
+            offlineCheck = false;
             retryNote = null;
             error = null;
             stage = 0;
@@ -474,15 +516,39 @@ namespace DriveUp
                 }, 200);
             else list.Loading = true;
             UpdateTexts();
-            Host.BeginBusy();
+            int run = ++checkRun;
+            var task = checkTask = Host.BeginTask(L.T("Поиск обновлений · шаг 1 из 3: устройства", "Update check · step 1 of 3: devices"),
+                3, 6000, () => { CancelCheck(run); return true; });
             Host.UpdateStatus();
 
             var th = new Thread(() =>
             {
                 Dictionary<string, Bitmap> icons;
                 var devs = Inventory.LoadDevices(out icons);
-                Post(() => Inventory.SetDevices(devs, icons));
+                Post(() =>
+                {
+                    if (run == checkRun) Inventory.SetDevices(devs, icons);
+                    else if (icons != null) foreach (var b in icons.Values) if (b != null) b.Dispose();   // a stopped check's icons are nobody's
+                });
+                if (run != checkRun) return;
+                task.Stage(1, L.T("Поиск обновлений · шаг 2 из 3: интернет", "Update check · step 2 of 3: Internet"), 4000);
+                // No network or no Internet: said in a few seconds instead of after every source's time-out
+                // (Windows Update alone waits up to 4 min). With a WSUS server in the local network Windows Update
+                // is still asked.
+                var net = NetError.Probe();
+                if (run != checkRun) return;
+                if (net == NetState.NoNetwork)
+                {
+                    var rt0 = ReadRuntimes();
+                    RunUI(() => { if (run == checkRun) CheckDone(null, NetError.StateText(net), new List<VendorUpdate>(), null, rt0, true); });
+                    return;
+                }
                 // Vendors' sites are asked at the same time as Windows Update.
+                bool online = net == NetState.Ok;
+                bool wuDone = false, vendorsDone = false;
+                task.Stage(2, online
+                    ? L.T("Поиск обновлений · шаг 3 из 3: Windows Update и производители", "Update check · step 3 of 3: Windows Update and vendors")
+                    : L.T("Поиск обновлений · шаг 3 из 3: сервер обновлений сети", "Update check · step 3 of 3: network update server"), 45000);
                 List<VendorUpdate> vendors = null;
                 PcInfo pc = null;
                 var vt = new Thread(() =>
@@ -490,30 +556,61 @@ namespace DriveUp
                     try
                     {
                         pc = PcInfo.Read();
-                        vendors = VendorCheck.CheckAll(devs, pc);
+                        if (online) vendors = VendorCheck.CheckAll(devs, pc);
                     }
                     catch { }
+                    vendorsDone = true;
+                    if (!wuDone && run == checkRun)
+                        task.Say(L.T("Поиск обновлений · шаг 3 из 3: жду Windows Update", "Update check · step 3 of 3: waiting for Windows Update"));
                 }) { IsBackground = true };
                 vt.SetApartmentState(ApartmentState.MTA);
                 vt.Start();
                 List<DriverUpdate> found = null;
                 string err = null;
-                try { found = WinUpdate.Search(); }
+                try { found = WinUpdate.Search(() => run != checkRun); }
                 catch (Exception ex) { err = WinUpdate.ErrorText(ex); }
+                // The quick look found no way out and Windows Update failed too: said as "no Internet", and checked
+                // again once the network changes. (A false alarm of the quick look costs nothing: WU still went.)
+                bool noNet = found == null && net == NetState.NoInternet;
+                if (noNet) err = NetError.StateText(net) + (err != null ? " (" + err + ")" : "");
+                wuDone = true;
+                if (run != checkRun) return;
+                if (!vendorsDone)
+                    task.Say(L.T("Поиск обновлений · шаг 3 из 3: жду сайты производителей", "Update check · step 3 of 3: waiting for vendors' sites"));
                 // A little longer than the vendor check's own limit (40 s): its partial results still arrive.
                 var rts = ReadRuntimes();
                 vt.Join(46000);
-                RunUI(() => CheckDone(found, err, vendors ?? new List<VendorUpdate>(), pc, rts));
+                RunUI(() => { if (run == checkRun) CheckDone(found, err, vendors ?? new List<VendorUpdate>(), pc, rts, noNet); });
             }) { IsBackground = true };
             th.SetApartmentState(ApartmentState.MTA);
             th.Start();
         }
 
-        void CheckDone(List<DriverUpdate> found, string err, List<VendorUpdate> vendors, PcInfo pc, List<KeyValuePair<Runtime, bool>> runtimes)
+        /// <summary>The footer's stop: the running check is dropped (its thread's late answers are ignored) and the page is idle again.</summary>
+        void CancelCheck(int run)
         {
+            if (run != checkRun || !scanning) return;
+            checkRun++;
             scanning = false;
             stageTimer.Stop();
-            Host.EndBusy();
+            if (checkTask != null) checkTask.Stopped();
+            Host.EndTask(checkTask);
+            checkTask = null;
+            list.Loading = false;
+            ring.SetState(RingState.Idle);
+            UpdateEmpty();
+            UpdateTexts();
+            Host.ShowToast(L.T("Поиск обновлений прерван", "Update check stopped"), ToastKind.Info);
+            Host.UpdateStatus();
+        }
+
+        void CheckDone(List<DriverUpdate> found, string err, List<VendorUpdate> vendors, PcInfo pc, List<KeyValuePair<Runtime, bool>> runtimes, bool offline = false)
+        {
+            offlineCheck = offline;
+            scanning = false;
+            stageTimer.Stop();
+            Host.EndTask(checkTask, found != null);
+            checkTask = null;
             checkedOnce = true;
             vendors = NotFromWindowsUpdate(vendors, found);
             vendorCats = VendorGroups(vendors).Concat(RuntimeGroups(runtimes)).ToList();
@@ -527,7 +624,8 @@ namespace DriveUp
                 UpdateEmpty();
                 ring.SetState(RingState.Error);
                 UpdateTexts();
-                Host.ShowToast(L.T("Не удалось проверить обновления: ", "Could not check for updates: ") + err, ToastKind.Error);
+                Host.ShowToast(L.T("Не удалось проверить обновления: ", "Could not check for updates: ") + err +
+                    (offline ? L.T(" · проверю снова, когда подключение появится", " · will check again once connected") : ""), ToastKind.Error);
                 Host.UpdateStatus();
                 return;
             }
@@ -694,14 +792,19 @@ namespace DriveUp
         static void SetBadge(CatItem item)
         {
             var job = Downloads.Of((VendorUpdate)item.Tag);
-            item.Warn = job != null && job.State == DownloadState.Failed;
+            item.Warn = job != null && job.State == DownloadState.Failed && !job.Cancelled;
+            // A queued or running download: the button cancels it (its caption says so under the mouse).
+            item.HoverBadge = job != null && (job.State == DownloadState.Queued || job.State == DownloadState.Downloading)
+                ? L.T("отменить", "cancel") : null;
+            // While it downloads the speed and time change twice a second: the button keeps one width.
+            item.BadgeTemplate = job != null && job.State == DownloadState.Downloading ? L.T("88 % · 88,8 МБ/с · ещё 88 мин", "88 % · 88.8 MB/s · 88 min left") : null;
             if (job == null) { item.Badge = L.T("скачать", "download"); return; }
             switch (job.State)
             {
                 case DownloadState.Queued: item.Badge = L.T("в очереди", "queued"); break;
                 case DownloadState.Downloading: item.Badge = job.ProgressText; break;
                 case DownloadState.Done: item.Badge = L.T("скачан — к установке", "downloaded — install"); break;
-                default: item.Badge = L.T("повторить", "retry"); break;
+                default: item.Badge = job.Cancelled ? L.T("скачать", "download") : L.T("повторить", "retry"); break;
             }
         }
 
@@ -733,7 +836,7 @@ namespace DriveUp
             var job = Downloads.Of(vu);
             if (job != null && job.State != DownloadState.Failed && job.State != DownloadState.Done)
             {
-                Host.ShowToast(L.T("Уже в очереди на скачивание", "Already in the download queue"), ToastKind.Info);
+                if (Downloads.Cancel(job)) Host.ShowToast(L.T("Скачивание отменено: ", "Download cancelled: ") + vu.Title, ToastKind.Info);
                 return;
             }
             Queue(new List<VendorUpdate> { vu });
@@ -749,13 +852,31 @@ namespace DriveUp
                 if (resent == 0 && updates.Count > 0) Host.ShowToast(L.T("Эти драйверы уже в очереди", "These drivers are already queued"), ToastKind.Info);
                 return;
             }
+            // The footer's stop of the last run is still winding down: these start a run of their own.
+            if (queueBusy && queueTask != null && queueTask.CancelAsked)
+            {
+                Host.EndTask(queueTask);
+                queueTask = null;
+                queueBusy = false;
+            }
             if (!queueBusy)
             {
                 queueBusy = true;
                 queueDone = queueFailed = 0;
                 queueError = null;
-                Host.BeginBusy();
+                queueJobs.Clear();
+                queueTask = Host.BeginTask(L.T("Скачивание драйверов…", "Downloading drivers…"), 1, 30000, () =>
+                {
+                    int stopped = Downloads.CancelAll();
+                    return stopped > 0;
+                });
             }
+            foreach (var v in updates)
+            {
+                var j = Downloads.Of(v);
+                if (j != null && !queueJobs.Contains(j)) queueJobs.Add(j);
+            }
+            QueueProgress();
             Host.ShowToast(n == 1 && updates.Count == 1
                 ? L.T("Скачиваю: ", "Downloading: ") + updates[0].Title
                 : L.T("В очереди на скачивание: ", "Queued for download: ") + Downloads.Pending + L.T(" · установка — на вкладке «Установка»", " · install them on the Install tab"), ToastKind.Info);
@@ -767,11 +888,39 @@ namespace DriveUp
             foreach (var item in PickItems())
                 if (Downloads.Same((VendorUpdate)item.Tag, job.Update)) SetBadge(item);
             list.Invalidate();
+            QueueProgress();
+        }
+
+        /// <summary>The footer for the download run: "Скачиваю 2 из 5: … · 45 % · 1,2 МБ/с · ещё 30 с" and the share done.</summary>
+        void QueueProgress()
+        {
+            var task = queueTask;
+            if (task == null || queueJobs.Count == 0) return;
+            float sum = 0;
+            int index = 0;
+            DownloadJob now = null;
+            for (int i = 0; i < queueJobs.Count; i++)
+            {
+                var j = queueJobs[i];
+                if (j.State == DownloadState.Done || j.State == DownloadState.Failed) sum += 1;
+                else if (j.State == DownloadState.Downloading)
+                {
+                    now = j;
+                    index = i;
+                    if (j.Total > 0) sum += Math.Min(1f, (float)j.Done / j.Total);
+                }
+            }
+            // Numbers first, the (long) name last: when the line is cut, the progress stays readable.
+            string text = now == null ? L.T("Скачивание драйверов…", "Downloading drivers…")
+                : (queueJobs.Count > 1 ? string.Format(L.T("Скачивание {0} из {1}", "Downloading {0} of {1}"), index + 1, queueJobs.Count)
+                                       : L.T("Скачивание", "Downloading")) + " · " + now.ProgressText + " · " + now.Update.Title;
+            task.Progress(sum / queueJobs.Count, text);
         }
 
         void DownloadFinished(DownloadJob job)
         {
             if (job.State == DownloadState.Done) queueDone++;
+            else if (job.Cancelled) { }
             else
             {
                 queueFailed++;
@@ -784,8 +933,13 @@ namespace DriveUp
         {
             if (!queueBusy) return;
             queueBusy = false;
-            Host.EndBusy();
+            // Everything was cancelled from its row: no tick for nothing done.
+            if (queueTask != null && queueDone == 0 && queueFailed == 0) queueTask.Stopped();
+            Host.EndTask(queueTask, queueFailed == 0);
+            queueTask = null;
+            queueJobs.Clear();
             Host.UpdateStatus();
+            if (queueDone == 0 && queueFailed == 0) return;   // everything was cancelled: nothing to tell
             if (queueDone == 0)
             {
                 Host.ShowToast(L.T("Не удалось скачать: ", "Download failed: ") + (queueError ?? ""), ToastKind.Error);
@@ -948,7 +1102,10 @@ namespace DriveUp
             ring.Caption = Settings.RestorePoint ? L.T("точка восстановления…", "restore point…") : L.T("подготовка…", "preparing…");
             hint.SetText(L.T("Не выключайте компьютер до конца установки", "Do not turn off the PC until it is done"));
             UpdateTexts();
-            Host.BeginBusy();
+            var itask = installTask = Host.BeginTask(Settings.RestorePoint
+                    ? L.T("Установка: точка восстановления…", "Installing: restore point…")
+                    : L.T("Установка: подготовка…", "Installing: preparing…"),
+                1, 60000, AskStopAny);
             Host.UpdateStatus();
             int total = updates.Count;
             bool wantPoint = Settings.RestorePoint;   // the switch is locked until the end, but read it once
@@ -984,9 +1141,25 @@ namespace DriveUp
                             u.Status = L.T("Не установлено: нет точки восстановления", "Not installed: no restore point");
                             cancelled.Failed.Add(u);
                         }
+                        itask.Stopped();
                         RunUI(() => { if (run == installRun) InstallDone(updates, cancelled, rpOk, rpNote, wantPoint); });
                         return;
                     }
+                }
+                // Stopped (or given up on) while the restore point was being made: nothing is installed. Without this
+                // a late worker installed its old selection after a new install had reset the stop.
+                if (run != installRun || stopAsked)
+                {
+                    itask.Stopped();
+                    var stopped = new UpdateResult { Error = L.T("прервано до начала установки", "stopped before the install began") };
+                    foreach (var u in updates)
+                    {
+                        u.Failed = true;
+                        u.Status = L.T("Не установлено: прервано", "Not installed: stopped");
+                        stopped.Failed.Add(u);
+                    }
+                    RunUI(() => { if (run == installRun) InstallDone(updates, stopped, rpOk, rpNote, wantPoint); });
+                    return;
                 }
                 UpdateResult result;
                 try
@@ -1005,6 +1178,9 @@ namespace DriveUp
                         }
                         ring.SetProgress(overall);
                         int n = Math.Max(0, Math.Min(total - 1, idx));
+                        if (n < updates.Count)
+                            itask.Progress(overall, (phase == 0 ? L.T("Скачивание", "Downloading") : L.T("Установка", "Installing")) +
+                                (total > 1 ? string.Format(L.T(" {0} из {1}", " {0} of {1}"), n + 1, total) : "") + " · " + updates[n].DisplayName);
                         // Fades only when the step changes (preparing → downloading → installing); the counter just changes.
                         ring.SetCaption((phase == 0 ? L.T("скачивание", "downloading") : L.T("установка", "installing")) +
                                         (total > 1 ? " · " + (n + 1) + L.T(" из ", " of ") + total : ""), phase != lastPhase);
@@ -1055,7 +1231,8 @@ namespace DriveUp
             installedCount = result.Installed.Count;
             attemptedCount = updates.Count;
             if (result.Installed.Any(Firmware.Is)) firmwarePending = true;
-            Host.EndBusy();
+            Host.EndTask(installTask, result.Failed.Count == 0 && result.Error == null);
+            installTask = null;
             ring.SetProgress(1);
 
             if (result.Installed.Count > 0)

@@ -360,55 +360,80 @@ namespace DriveUp
             }
         }
 
+        /// <summary>A download error that another connection would not fix (wrong host, too large): no new try.</summary>
+        sealed class Refused : IOException { public Refused(string m) : base(m) { } }
+
+        /// <summary>Where a download stands across its connections.</summary>
+        sealed class Part
+        {
+            public long Done, Length, Best;
+            /// <summary>The file's ETag (strong) or Last-Modified: a resumed part must be of the same file.</summary>
+            public string Tag;
+            public bool NoRange;
+        }
+
+        // Some networks slow one long connection to a trickle (a 20 MB driver at a few KB/s, stuck at "72 %" for
+        // ten minutes); the 60 s read timeout never fired. Under 128 KB in 20 s the connection is dropped and the
+        // file goes on over a new one from where it stopped.
+        const int StallWindowMs = 20000;
+        const long StallMinBytes = 128 << 10;
+        /// <summary>New connections in a row that bring nothing new before the download fails.</summary>
+        const int MaxDeadTries = 4;
+
         /// <summary>
         /// Downloads a file (HTTPS only, up to maxBytes); a partial file is deleted. With allowHost, redirects
-        /// are followed one by one and each address must be HTTPS on an allowed host. progress(done, total or 0).
+        /// are followed one by one and each address must be HTTPS on an allowed host. progress(done, total or 0);
+        /// progress(done, -1): the connection is being replaced. A connection that is cut, stalls or slows to a
+        /// trickle is replaced by a new one that resumes where it stopped (Range; from the start if the server
+        /// cannot resume). The free disk space is checked once the size is known. cancel stops it at once.
         /// </summary>
-        public static void DownloadFile(string url, string path, long maxBytes, Func<Uri, bool> allowHost = null, Action<long, long> progress = null)
+        public static void DownloadFile(string url, string path, long maxBytes, Func<Uri, bool> allowHost = null,
+            Action<long, long> progress = null, CancellationToken cancel = default(CancellationToken))
         {
             try
             {
-                var uri = new Uri(url);
-                for (int hop = 0; ; hop++)
+                using (var f = new FileStream(path, FileMode.CreateNew, FileAccess.Write))
                 {
-                    if (uri.Scheme != Uri.UriSchemeHttps) throw new IOException("https only");
-                    if (allowHost != null && !allowHost(uri))
-                        throw new IOException(L.T("ссылка ведёт не на сервер производителя: ", "the link leads off the vendor's server: ") + uri.Host);
-                    var rq = (HttpWebRequest)WebRequest.Create(uri);
-                    rq.UserAgent = Agent;
-                    rq.Timeout = 30000;
-                    rq.ReadWriteTimeout = 60000;
-                    // Redirects are always followed here, one by one: each hop must be HTTPS too (on its own, .NET
-                    // follows https → http, where anyone on the way could hand over a different signed file).
-                    rq.AllowAutoRedirect = false;
-                    using (var resp = (HttpWebResponse)rq.GetResponse())
+                    var p = new Part();
+                    int dead = 0;
+                    Exception last = null;
+                    while (true)
                     {
-                        int code = (int)resp.StatusCode;
-                        if (code >= 300 && code < 400)
+                        cancel.ThrowIfCancellationRequested();
+                        // The last byte came and then the connection failed: the file is whole.
+                        if (p.Length > 0 && p.Done == p.Length) return;
+                        long before = p.Best;
+                        try
                         {
-                            string next = resp.Headers[HttpResponseHeader.Location];
-                            if (string.IsNullOrEmpty(next) || hop >= 5) throw new IOException(L.T("слишком много перенаправлений", "too many redirects"));
-                            uri = new Uri(uri, next);
-                            continue;
+                            if (DownloadPart(url, f, p, maxBytes, allowHost, progress, cancel)) return;
+                            last = null;
                         }
-                        long length = resp.ContentLength > 0 ? resp.ContentLength : 0;
-                        if (length > maxBytes) throw new IOException(L.T("файл слишком большой", "the file is too large"));
-                        using (var s = resp.GetResponseStream())
-                        using (var f = new FileStream(path, FileMode.CreateNew, FileAccess.Write))
+                        catch (Refused) { throw; }
+                        catch (WebException ex)
                         {
-                            var buf = new byte[1 << 16];
-                            long total = 0;
-                            int n;
-                            while ((n = s.Read(buf, 0, buf.Length)) > 0)
-                            {
-                                f.Write(buf, 0, n);
-                                total += n;
-                                if (total > maxBytes) throw new IOException(L.T("файл слишком большой", "the file is too large"));
-                                if (progress != null) progress(total, length);
-                            }
-                            if (length > 0 && total != length) throw new IOException(L.T("файл скачался не полностью", "the download was cut short"));
+                            cancel.ThrowIfCancellationRequested();
+                            var resp = ex.Response as HttpWebResponse;
+                            int code = resp != null ? (int)resp.StatusCode : 0;
+                            if (resp != null) resp.Close();
+                            // A range the server will not give: the whole file again, over a new connection.
+                            if (code == 416 && p.Done > 0) p.NoRange = true;
+                            else if (code >= 400 && code < 500 && code != 408 && code != 429) throw;
+                            last = ex;
                         }
-                        return;
+                        catch (IOException ex)
+                        {
+                            cancel.ThrowIfCancellationRequested();
+                            last = ex;
+                        }
+                        if (p.Best > before) dead = 0;
+                        else if (++dead >= MaxDeadTries)
+                        {
+                            if (last != null) throw last;
+                            throw new IOException(L.T("сервер перестал отдавать файл", "the server stopped sending the file"));
+                        }
+                        if (progress != null) progress(p.Done, -1);
+                        // A short pause before a try that follows one with nothing new.
+                        if (dead > 0 && cancel.WaitHandle.WaitOne(1000 * dead)) cancel.ThrowIfCancellationRequested();
                     }
                 }
             }
@@ -417,7 +442,142 @@ namespace DriveUp
                 var we = ex as WebException;
                 if (we != null && we.Response != null) we.Response.Close();
                 try { File.Delete(path); } catch { }
+                if (cancel.IsCancellationRequested && !(ex is OperationCanceledException))
+                    throw new OperationCanceledException(L.T("отменено", "cancelled"), ex, cancel);
                 throw;
+            }
+        }
+
+        /// <summary>Kept free on the disk after a download: Windows itself and the install need room too.</summary>
+        const long SpareBytes = 300L << 20;
+
+        /// <summary>
+        /// Enough free space for the rest of the file, and for an archive (.cab, .zip) also for what it unpacks into
+        /// on the same disk (drivers' packages pack about 2:1); otherwise a clear error before anything is fetched.
+        /// </summary>
+        static void CheckSpace(string path, long remaining, long length)
+        {
+            long free;
+            string root;
+            try
+            {
+                root = Path.GetPathRoot(Path.GetFullPath(path));
+                free = new DriveInfo(root).AvailableFreeSpace;
+            }
+            catch { return; }   // a path DriveInfo does not know (a share): the write itself will tell
+            string ext = Path.GetExtension(path).ToLowerInvariant();
+            long need = remaining + (ext == ".cab" || ext == ".zip" ? 2 * length : 0) + SpareBytes;
+            if (free >= need) return;
+            throw new Refused(string.Format(L.T("на диске {0} не хватает места: нужно около {1}, свободно {2} — освободите место и повторите",
+                "not enough space on {0}: about {1} is needed, {2} is free — free some space and try again"),
+                root.TrimEnd(Path.DirectorySeparatorChar), L.Size(need), L.Size(free)));
+        }
+
+        /// <summary>One connection: true when the file is complete, false when it must go on over a new one.</summary>
+        static bool DownloadPart(string url, FileStream f, Part p, long maxBytes, Func<Uri, bool> allowHost,
+            Action<long, long> progress, CancellationToken cancel)
+        {
+            var uri = new Uri(url);
+            for (int hop = 0; ; hop++)
+            {
+                if (uri.Scheme != Uri.UriSchemeHttps) throw new Refused("https only");
+                if (allowHost != null && !allowHost(uri))
+                    throw new Refused(L.T("ссылка ведёт не на сервер производителя: ", "the link leads off the vendor's server: ") + uri.Host);
+                var rq = (HttpWebRequest)WebRequest.Create(uri);
+                rq.UserAgent = Agent;
+                rq.Timeout = 30000;
+                rq.ReadWriteTimeout = StallWindowMs;
+                // Redirects are always followed here, one by one: each hop must be HTTPS too (on its own, .NET
+                // follows https → http, where anyone on the way could hand over a different signed file).
+                rq.AllowAutoRedirect = false;
+                // A connection of its own, closed afterwards: a stalled one is never reused by the next try.
+                rq.ConnectionGroupName = Guid.NewGuid().ToString("N");
+                rq.KeepAlive = false;
+                bool resume = p.Done > 0 && !p.NoRange;
+                if (resume)
+                {
+                    rq.AddRange(p.Done);
+                    if (p.Tag != null) rq.Headers["If-Range"] = p.Tag;
+                }
+                using (cancel.Register(() => rq.Abort()))
+                using (var resp = (HttpWebResponse)rq.GetResponse())
+                {
+                    int code = (int)resp.StatusCode;
+                    if (code >= 300 && code < 400)
+                    {
+                        string next = resp.Headers[HttpResponseHeader.Location];
+                        if (string.IsNullOrEmpty(next) || hop >= 5) throw new Refused(L.T("слишком много перенаправлений", "too many redirects"));
+                        uri = new Uri(uri, next);
+                        continue;
+                    }
+                    long start = 0, length = resp.ContentLength > 0 ? resp.ContentLength : 0;
+                    if (code == 206)
+                    {
+                        var m = Regex.Match(resp.Headers[HttpResponseHeader.ContentRange] ?? "", @"^bytes\s+(\d+)-(\d+)/(\d+)$");
+                        long total;
+                        if (!resume || !m.Success || long.Parse(m.Groups[1].Value) != p.Done ||
+                            !long.TryParse(m.Groups[3].Value, out total) || (p.Length > 0 && total != p.Length))
+                        {
+                            // A part that does not fit what is on disk: the whole file over a new connection.
+                            rq.Abort();
+                            p.NoRange = true;
+                            return false;
+                        }
+                        start = p.Done;
+                        length = total;
+                    }
+                    // 200: the whole file (the server cannot resume, or the file changed): from the start. Asked to resume
+                    // and given the whole file anyway (a proxy dropping If-Range, CDN nodes with different validators):
+                    // slow connections are not dropped any more, or a slow link would start over for ever.
+                    if (resume && code != 206) p.NoRange = true;
+                    if (length > maxBytes) throw new Refused(L.T("файл слишком большой", "the file is too large"));
+                    if (length > 0) CheckSpace(f.Name, length - start, length);
+                    if (start == 0)
+                    {
+                        f.SetLength(0);
+                        p.Done = 0;
+                    }
+                    f.Position = start;
+                    p.Length = length;
+                    string etag = resp.Headers[HttpResponseHeader.ETag];
+                    p.Tag = !string.IsNullOrEmpty(etag) && !etag.StartsWith("W/", StringComparison.Ordinal) ? etag
+                          : resp.Headers[HttpResponseHeader.LastModified];
+                    // Dropping a slow connection only helps where the next one can resume; otherwise wait it out.
+                    bool canResume = !p.NoRange && (code == 206 || string.Equals(resp.Headers[HttpResponseHeader.AcceptRanges], "bytes", StringComparison.OrdinalIgnoreCase));
+                    using (var s = resp.GetResponseStream())
+                    {
+                        // Silence: 20 s where the next connection resumes, the old minute where it would start over.
+                        if (!canResume) try { s.ReadTimeout = 60000; } catch { }
+                        var buf = new byte[1 << 16];
+                        var window = System.Diagnostics.Stopwatch.StartNew();
+                        long windowBytes = 0;
+                        int n;
+                        while ((n = s.Read(buf, 0, buf.Length)) > 0)
+                        {
+                            cancel.ThrowIfCancellationRequested();
+                            f.Write(buf, 0, n);
+                            p.Done += n;
+                            if (p.Done > p.Best) p.Best = p.Done;
+                            if (p.Done > maxBytes) throw new Refused(L.T("файл слишком большой", "the file is too large"));
+                            if (progress != null) progress(p.Done, length);
+                            windowBytes += n;
+                            if (window.ElapsedMilliseconds >= StallWindowMs)
+                            {
+                                if (canResume && length > 0 && windowBytes < StallMinBytes)
+                                {
+                                    rq.Abort();
+                                    return false;
+                                }
+                                window.Restart();
+                                windowBytes = 0;
+                            }
+                        }
+                    }
+                    cancel.ThrowIfCancellationRequested();
+                    if (length > 0 && p.Done > length) throw new Refused(L.T("файл больше, чем сообщил сервер", "the file is larger than the server said"));
+                    // Cut short: the rest over a new connection.
+                    return length == 0 || p.Done == length;
+                }
             }
         }
 

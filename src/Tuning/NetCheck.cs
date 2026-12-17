@@ -623,7 +623,7 @@ namespace DriveUp
             ReadAdapters();
             ReadConnection();
             if (Cancel) return;
-            Say(L.T("Меряю задержку до роутера и до интернета…", "Measuring the delay to the router and to the internet…"));
+            Say(L.T("Задержка до роутера и интернета…", "Delay to the router and the internet…"));
             MeasureLatency();
             if (Cancel) return;
             Say(L.T("Проверяю DNS, IPv6 и MTU…", "Checking DNS, IPv6 and MTU…"));
@@ -637,11 +637,11 @@ namespace DriveUp
             if (Cancel) return;
             if (Long)
             {
-                Say(L.T("Долгий замер: слежу за задержкой 2 минуты…", "Long check: watching the delay for 2 minutes…"));
+                Say(L.T("Долгий замер задержки: 2 минуты…", "Long delay check: 2 minutes…"));
                 MeasureQuiet();
                 if (Cancel) return;
             }
-            Say(L.T("Смотрю настройки Windows и драйвер…", "Looking at Windows settings and the driver…"));
+            Say(L.T("Настройки Windows и драйвер…", "Windows settings and the driver…"));
             ReadSettings();
         }
 
@@ -1648,7 +1648,7 @@ namespace DriveUp
                 return;
             }
             ReadColo();
-            Say(L.T("Скачиваю для замера скорости (до 1 ГБ) и слежу за задержкой…", "Downloading to measure speed (up to 1 GB) and watching the delay…"));
+            Say(L.T("Скорость загрузки (до 1 ГБ)…", "Download speed (up to 1 GB)…"));
             var fd = Add("down", TuneCat.NetSpeed, "\uE896", () => L.T("Скачивание", "Download"));
             var fl = Add("bloat", TuneCat.NetSpeed, "\uE916", () => L.T("Задержка во время скачивания", "Delay while downloading"));
             fl.Chart = true;
@@ -1664,7 +1664,7 @@ namespace DriveUp
             PeakDown = double.IsNaN(DownMbps) ? double.NaN : PeakDelay(LoadDown);
             Report(fd, fl, DownMbps, true);
 
-            Say(L.T("Отправляю для замера отдачи (до 300 МБ)…", "Uploading to measure upload (up to 300 MB)…"));
+            Say(L.T("Скорость отдачи (до 300 МБ)…", "Upload speed (up to 300 MB)…"));
             var fu = Add("up", TuneCat.NetSpeed, "\uE898", () => L.T("Отдача", "Upload"));
             var flu = Add("bloatup", TuneCat.NetSpeed, "\uE916", () => L.T("Задержка во время отдачи", "Delay while uploading"));
             flu.Chart = true;
@@ -2524,7 +2524,7 @@ namespace DriveUp
             double years = (DateTime.Now - p.DriverDate).TotalDays / 365.25;
             bool inbox = p.Provider.IndexOf("Microsoft", StringComparison.OrdinalIgnoreCase) >= 0;
             var fd = Add("driver", TuneCat.NetSystem, "\uE7F8", () => L.T("Драйвер сетевой карты", "Network driver"));
-            Say(L.T("Ищу драйвер новее для сетевой карты…", "Looking for a newer network driver…"));
+            Say(L.T("Ищу драйвер сетевой карты новее…", "Looking for a newer network driver…"));
             string instance;
             NicValues.TryGetValue("DeviceInstanceID", out instance);
             Device dev = null;

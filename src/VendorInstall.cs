@@ -6,6 +6,7 @@ using System.IO;
 using System.Linq;
 using System.Security.Cryptography;
 using System.Text.RegularExpressions;
+using System.Threading;
 using System.Windows.Forms;
 
 namespace DriveUp
@@ -170,7 +171,7 @@ namespace DriveUp
         /// has no signature of its own, so it is kept only with the vendor's hash (the Install tab unpacks it and
         /// Windows checks the drivers' signatures). signer = the O= of an installer's signature.
         /// </summary>
-        public static string Fetch(VendorUpdate v, Action<long, long> progress, out string signer, out string error)
+        public static string Fetch(VendorUpdate v, Action<long, long> progress, out string signer, out string error, CancellationToken cancel = default(CancellationToken))
         {
             signer = null;
             error = null;
@@ -190,7 +191,7 @@ namespace DriveUp
             string file = Path.Combine(dir, name);
             try
             {
-                VendorCheck.DownloadFile(v.FileUrl, file, 3L << 30, u => Allowed(v.Vendor, u), progress);
+                VendorCheck.DownloadFile(v.FileUrl, file, 3L << 30, u => Allowed(v.Vendor, u), progress, cancel);
                 error = CheckHash(v, file);
                 if (error == null && IsZip(file) && v.FileHash.Length == 0)
                     error = L.T("у архива нет хеша в каталоге производителя — не открываю", "the vendor's feed has no hash for the archive — not opening it");
@@ -200,7 +201,7 @@ namespace DriveUp
                     if (error != null) error += L.T(" — не запускаю", " — not running it");
                 }
             }
-            catch (Exception ex) { error = ex.Message; }
+            catch (Exception ex) { error = NetError.Describe(ex); }
             if (error == null) return file;
             try { Directory.Delete(dir, true); } catch { }
             return null;

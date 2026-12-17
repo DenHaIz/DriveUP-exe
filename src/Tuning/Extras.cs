@@ -131,14 +131,25 @@ namespace DriveUp
                 return;
             }
             // For every user of the PC (as administrator); unelevated (the test build) only for this account.
-            string all = SafePath.Elevated ? " -AllUsers" : "";
-            // Removed and checked in one go: exit 2 = Windows still has it installed for someone.
+            bool elevated = SafePath.Elevated;
+            string all = elevated ? " -AllUsers" : "";
+            // An app shipped as a bundle is removed by its bundle: removing only its main package with -AllUsers
+            // fails with 0x80073D19 (Windows' text says "a user was logged off", which is not what happened).
+            // What -AllUsers still leaves (an app being updated by the Store meanwhile, an account Windows will not
+            // touch that way) is removed account by account. Exit 2 = Windows still has it installed for someone.
+            string pick = "function Pk { $b = @(Get-AppxPackage" + all + " -PackageTypeFilter Bundle | Where-Object { $_.PackageFamilyName -eq $f }); " +
+                          "if ($b.Count -gt 0) { $b } else { @(Get-AppxPackage" + all + " | Where-Object { $_.PackageFamilyName -eq $f }) } }; ";
+            string script =
+                "$ErrorActionPreference = 'Stop'; $f = '" + f + "'; $first = $null; " + pick +
+                "foreach ($p in @(Pk)) { try { Remove-AppxPackage -Package $p.PackageFullName" + all + " } catch { if (-not $first) { $first = $_.Exception.Message } } }; " +
+                (elevated
+                    ? "foreach ($p in @(Pk)) { foreach ($u in @($p.PackageUserInformation | Where-Object { $_.InstallState -eq 'Installed' })) { " +
+                      "try { Remove-AppxPackage -Package $p.PackageFullName -User $u.UserSecurityId.Sid } catch { if (-not $first) { $first = $_.Exception.Message } } } }; "
+                    : "") +
+                "if (@(Get-AppxPackage" + all + " | Where-Object { $_.PackageFamilyName -eq $f " + Appx.InstalledFilter(elevated) + " }).Count -gt 0) { " +
+                "if ($first) { [Console]::Error.WriteLine($first); exit 1 }; exit 2 }";
             string err;
-            int code = Appx.PowerShell(
-                "$ErrorActionPreference = 'Stop'; " +
-                "try { @(Get-AppxPackage" + all + " | Where-Object { $_.PackageFamilyName -eq '" + f + "' }) | ForEach-Object { Remove-AppxPackage -Package $_.PackageFullName" + all + " } } " +
-                "catch { [Console]::Error.WriteLine($_.Exception.Message); exit 1 }; " +
-                "if (@(Get-AppxPackage" + all + " | Where-Object { $_.PackageFamilyName -eq '" + f + "' " + Appx.InstalledFilter(all.Length > 0) + " }).Count -gt 0) { exit 2 }", out err);
+            int code = Appx.PowerShell(script, out err);
             Appx.Changed();
             if (code == 0) return;
             throw new InvalidOperationException(Appx.Explain(err, code));
@@ -318,8 +329,10 @@ namespace DriveUp
                 return L.T("приложение сейчас открыто — закройте его и повторите", "the app is open — close it and try again");
             if (e.IndexOf("0x80073CFA", StringComparison.OrdinalIgnoreCase) >= 0 || e.IndexOf("0x80070032", StringComparison.OrdinalIgnoreCase) >= 0)
                 return L.T("это часть Windows, её нельзя удалить", "it is a part of Windows and cannot be removed");
+            // Removal refused for every account (often while the Microsoft Store updates its apps).
             if (e.IndexOf("0x80073D19", StringComparison.OrdinalIgnoreCase) >= 0)
-                return L.T("приложение обновляется — повторите через несколько минут", "the app is being updated — try again in a few minutes");
+                return L.T("Windows не дала удалить: возможно, Microsoft Store сейчас обновляет приложения — повторите позже",
+                           "Windows refused: the Microsoft Store may be updating apps right now — try again later");
             // "Deployment failed with HRESULT: …" first, then the explanation in words, then a NOTE about the event log.
             var lines = e.Split('\n').Select(s => s.Trim()).Where(s => s.Length > 0 && !s.StartsWith("#<") && !s.StartsWith("<")).ToList();
             if (lines.Count == 0) return L.T("не удалось удалить", "could not remove");

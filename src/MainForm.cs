@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Drawing;
 using System.IO;
 using System.Linq;
@@ -15,9 +16,16 @@ namespace DriveUp
         readonly Panel pageHost = new BufferedPanel(), footer = new BufferedPanel();
         readonly TabBar tabBar = new TabBar();
         readonly Segmented themeSwitch;
-        readonly FlatButton btnLang, btnJournal;
+        readonly FlatButton btnLang, btnJournal, btnStop;
         readonly ToolTip tip = new ToolTip();
-        readonly BusyRing busyRing = new BusyRing();
+        readonly TaskBar taskBar = new TaskBar();
+        /// <summary>Running jobs, oldest first: the footer shows the newest.</summary>
+        readonly List<Activity> tasks = new List<Activity>();
+        /// <summary>A job of this run (since the bar last started) failed or was stopped: no tick at the end.</summary>
+        bool runFailed, runStopped;
+        /// <summary>When the bar's run started: a long one that ends in the background flashes the taskbar button.</summary>
+        DateTime runSince;
+        readonly System.Windows.Forms.Timer footerTimer = new System.Windows.Forms.Timer { Interval = 200 };
         readonly StatusText status = new StatusText();
         readonly Toast toast = new Toast();
         readonly UpdatesPage updatesPage;
@@ -26,7 +34,7 @@ namespace DriveUp
         readonly BackupPage backupPage;
         readonly TunePage tunePage;
         readonly Page[] pages;
-        int currentTab, busy;
+        int currentTab;
         int titleWidth;
         string[] themeTexts = { "", "" };
         bool compactTheme, instantTab;
@@ -97,14 +105,31 @@ namespace DriveUp
             footer.Dock = DockStyle.Bottom;
             footer.Height = S(40);
             status.SetBounds(S(18), 0, S(700), footer.Height);
+            // The job line: each step shows at least 0.7 s and drifts into place, never blinks.
+            status.MinShowMs = 700;
+            status.Slide = true;
             btnJournal = new FlatButton("", "\uE81C", ButtonKind.Ghost);
             btnJournal.SetBaseHeight(32);
             btnJournal.Click += (s, e) => JournalForm.ShowFor(this);
             footer.Controls.Add(status);
             footer.Controls.Add(btnJournal);
-            busyRing.Size = new Size(S(18), S(18));
-            footer.Controls.Add(busyRing);
+            taskBar.Size = new Size(S(150), S(24));
+            taskBar.Source = () => Current;
+            footer.Controls.Add(taskBar);
+            // Stops the running job (a hung one too); shown only while that job can be stopped.
+            btnStop = new FlatButton("", "\uE711", ButtonKind.Ghost);
+            btnStop.SetBaseHeight(30);
+            btnStop.Visible = false;
+            btnStop.Click += (s, e) =>
+            {
+                var a = Current;
+                if (a != null) a.AskCancel();
+                UpdateStatus();
+            };
+            footer.Controls.Add(btnStop);
             footer.Resize += (s, e) => LayoutFooter();
+            // The status line follows the running job's stage a few times a second; StatusText smooths the changes.
+            footerTimer.Tick += (s, e) => UpdateStatus();
 
             // Docking: later-added controls are docked first (outermost).
             root.Dock = DockStyle.Fill;
@@ -153,6 +178,8 @@ namespace DriveUp
             SetButton(btnLang, L.T("RU", "EN"));
             tip.SetToolTip(btnLang, L.T("Язык интерфейса: русский. Switch to English", "Interface language: English. Переключить на русский"));
             SetButton(btnJournal, L.T("Журнал", "Journal"));
+            SetButton(btnStop, L.T("Прервать", "Stop"));
+            tip.SetToolTip(btnStop, L.T("Остановить то, что выполняется сейчас (например, если зависло)", "Stop what is running now (for example, if it hangs)"));
             tip.SetToolTip(btnJournal, L.T("Что DriveUP устанавливал, сохранял и удалял", "What DriveUP installed, saved and removed"));
             foreach (var p in pages) p.ApplyLanguage();
             LayoutHeader();
@@ -426,7 +453,7 @@ namespace DriveUp
             Rescale(root);
             header.Height = S(60);
             tabBar.Height = header.Height;
-            busyRing.Size = new Size(S(18), S(18));
+            taskBar.Size = new Size(S(150), S(24));
             footer.Height = S(40);
             root.ResumeLayout(true);
             foreach (var p in pages) p.Bounds = pageHost.ClientRectangle;
@@ -467,9 +494,11 @@ namespace DriveUp
         {
             status.SetBounds(S(18), 0, status.Width, footer.Height);
             btnJournal.Location = new Point(footer.Width - btnJournal.Width - S(16), (footer.Height - btnJournal.Height) / 2);
-            // The busy ring sits just left of the Journal button: nothing else moves when it appears.
-            busyRing.Location = new Point(btnJournal.Left - S(10) - busyRing.Width, (footer.Height - busyRing.Height) / 2);
-            status.Width = Math.Max(S(100), busyRing.Left - status.Left - S(12));
+            // The bar sits just left of the Journal button, the stop button left of it: the status line keeps its
+            // width whether they show or not, so its text never jumps.
+            taskBar.Location = new Point(btnJournal.Left - S(14) - taskBar.Width, (footer.Height - taskBar.Height) / 2);
+            btnStop.Location = new Point(taskBar.Left - S(8) - btnStop.Width, (footer.Height - btnStop.Height) / 2);
+            status.Width = Math.Max(S(100), btnStop.Left - status.Left - S(12));
         }
 
         Point ToastAnchor()
@@ -482,21 +511,87 @@ namespace DriveUp
             toast.Show(text, kind, ToastAnchor());
         }
 
+        /// <summary>The newest running job the person started (quiet ones never show), or null.</summary>
+        Activity Current
+        {
+            get
+            {
+                for (int i = tasks.Count - 1; i >= 0; i--) if (!tasks[i].Quiet) return tasks[i];
+                return null;
+            }
+        }
+
         public void UpdateStatus()
         {
             if (pages == null) return;
-            status.SetText(pages[tabBar.SelectedIndex].Status);
+            // What runs now, whichever tab it belongs to; otherwise the open tab's own line.
+            var cur = Current;
+            string text = cur != null ? cur.Text : null;
+            status.SetText(text ?? pages[tabBar.SelectedIndex].Status);
+            if (cur != null) Taskbar.Progress(this, cur.Value);
+            bool stop = cur != null && cur.CanCancel;
+            if (stop != btnStop.Visible)
+            {
+                btnStop.Visible = stop;
+                if (stop) btnStop.Appear();
+            }
         }
 
-        public void BeginBusy()
+        public Activity BeginTask(string text, int stages = 1, int expectMs = 15000, Func<bool> cancel = null, bool quiet = false)
         {
-            if (busy++ == 0) busyRing.Start();
+            var a = new Activity(text, stages, expectMs, cancel) { Quiet = quiet };
+            if (!quiet && !tasks.Any(t => !t.Quiet))
+            {
+                runFailed = runStopped = false;
+                runSince = DateTime.UtcNow;
+            }
+            if (tasks.Count == 0)
+            {
+                // A download or an install half done must not be cut by sleep.
+                KeepAwake.Set(true);
+                footerTimer.Start();
+            }
+            tasks.Add(a);
+            if (!quiet) taskBar.Begin();
+            UpdateStatus();
+            return a;
         }
 
-        public void EndBusy()
+        public void EndTask(Activity a, bool ok = true)
         {
-            if (busy > 0 && --busy == 0) busyRing.Stop();
+            if (a == null || a.Ended) return;
+            a.Ended = true;
+            tasks.Remove(a);
+            if (!a.Quiet)
+            {
+                // Stopped by the person: not a failure (no red), but no tick either.
+                if (a.CancelAsked) runStopped = true;
+                else if (!ok) runFailed = true;
+            }
+            // The bar ends with the last job the person started; quiet ones may go on behind it.
+            if (!a.Quiet && !tasks.Any(t => !t.Quiet))
+            {
+                taskBar.Finish(!runFailed, runStopped && !runFailed);
+                // The taskbar button: red for a moment after a failure, otherwise cleared.
+                if (runFailed)
+                {
+                    Taskbar.Progress(this, 1, true);
+                    Anim.Delay(2500, () => { if (Current == null) Taskbar.Progress(this, -1); });
+                }
+                else Taskbar.Progress(this, -1);
+                if (!runStopped && DateTime.UtcNow - runSince > TimeSpan.FromSeconds(10)) Taskbar.Flash(this);
+                runFailed = runStopped = false;
+            }
+            if (tasks.Count == 0)
+            {
+                KeepAwake.Set(false);
+                footerTimer.Stop();
+            }
+            UpdateStatus();
         }
+
+        /// <summary>Something is running (a check, a download, an install…).</summary>
+        public bool Busy { get { return tasks.Count > 0; } }
 
         public void ShowDevices(bool attention)
         {

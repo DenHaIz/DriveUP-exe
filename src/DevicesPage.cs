@@ -20,6 +20,9 @@ namespace DriveUp
         readonly ContextMenuStrip menu = new ContextMenuStrip();
         readonly ToolStripMenuItem miProps, miFind, miSite, miCopy, miUpdates;
         bool loading, rescanning;
+        Activity loadTask, findTask;
+        /// <summary>A stop makes a reading thread's late answer stale.</summary>
+        int loadRun, findRun;
 
         public DevicesPage(IHost host) : base(host)
         {
@@ -200,7 +203,8 @@ namespace DriveUp
         {
             if (loading) return;
             loading = true;
-            Host.BeginBusy();
+            int run = ++loadRun;
+            loadTask = Host.BeginTask(L.T("Чтение списка устройств…", "Reading the device list…"), 1, 6000, () => StopLoad(run), !Visible);
             UpdateButtons();
             var th = new Thread(() =>
             {
@@ -208,8 +212,10 @@ namespace DriveUp
                 var devs = Inventory.LoadDevices(out icons);
                 Post(() =>
                 {
+                    if (run != loadRun) { if (icons != null) foreach (var b in icons.Values) if (b != null) b.Dispose(); return; }
                     loading = false;
-                    Host.EndBusy();
+                    Host.EndTask(loadTask);
+                    loadTask = null;
                     Inventory.SetDevices(devs, icons);
                     UpdateButtons();
                 });
@@ -217,11 +223,25 @@ namespace DriveUp
             th.Start();
         }
 
+        /// <summary>The footer's stop while the device list is read: the late answer is dropped.</summary>
+        bool StopLoad(int run)
+        {
+            if (run != loadRun || !(loading || rescanning)) return false;
+            loadRun++;
+            loading = rescanning = false;
+            if (loadTask != null) loadTask.Stopped();
+            Host.EndTask(loadTask);
+            loadTask = null;
+            UpdateButtons();
+            return true;
+        }
+
         void Rescan()
         {
             if (rescanning || loading) return;
             rescanning = true;
-            Host.BeginBusy();
+            int run = ++loadRun;
+            loadTask = Host.BeginTask(L.T("Поиск новых устройств…", "Looking for new devices…"), 1, 8000, () => StopLoad(run));
             UpdateButtons();
             int before = Inventory.Devices.Count;
             var th = new Thread(() =>
@@ -232,8 +252,10 @@ namespace DriveUp
                 var devs = Inventory.LoadDevices(out icons);
                 Post(() =>
                 {
+                    if (run != loadRun) { if (icons != null) foreach (var b in icons.Values) if (b != null) b.Dispose(); return; }
                     rescanning = false;
-                    Host.EndBusy();
+                    Host.EndTask(loadTask);
+                    loadTask = null;
                     Inventory.SetDevices(devs, icons);
                     UpdateButtons();
                     int diff = devs.Count - before;
@@ -342,19 +364,30 @@ namespace DriveUp
             string id = d != null ? BestId(d) : null;
             if (id == null || finding) return;
             finding = true;
-            Host.BeginBusy();
-            Host.ShowToast(L.T("Ищу драйвер в каталоге Microsoft…", "Looking in the Microsoft catalog…"), ToastKind.Info);
+            int frun = ++findRun;
+            findTask = Host.BeginTask(L.T("Поиск в каталоге Microsoft: ", "Microsoft catalog: ") + d.Name, 1, 15000, () =>
+            {
+                if (frun != findRun || !finding) return false;
+                findRun++;
+                finding = false;
+                if (findTask != null) findTask.Stopped();
+                Host.EndTask(findTask);
+                findTask = null;
+                return true;
+            });
             var dev = d;
             new System.Threading.Thread(() =>
             {
                 CatalogHit hit = null;
                 string error = null;
                 try { hit = CatalogSource.Lookup(dev, dev.NeedsAttention, DateTime.UtcNow.AddSeconds(60)); }
-                catch (Exception ex) { error = ex.Message; }
+                catch (Exception ex) { error = NetError.Describe(ex); }
                 Post(() =>
                 {
+                    if (frun != findRun) return;
                     finding = false;
-                    Host.EndBusy();
+                    Host.EndTask(findTask, hit != null || error == null);
+                    findTask = null;
                     if (hit != null)
                     {
                         if (ThemedDialog.Confirm(Host.Window, L.T("Найден драйвер", "Driver found"),

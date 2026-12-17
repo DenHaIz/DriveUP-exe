@@ -374,7 +374,8 @@ namespace DriveUp
             // "Apply" waits for the fresh rows: the ones on screen may be read before the last change.
             planLoading = true;
             UpdateInfo();
-            Host.BeginBusy();
+            // Local and short: no stop (a stopped read would leave Apply on rows read before the last change).
+            var task = Host.BeginTask(L.T("Анализ настроек Windows…", "Reading Windows settings…"), 1, 6000);
             new Thread(() =>
             {
                 Machine m = null;
@@ -391,7 +392,7 @@ namespace DriveUp
                 catch { rows = rows ?? new List<TuneRow>(); }
                 Post(() =>
                 {
-                    Host.EndBusy();
+                    Host.EndTask(task);
                     if (seq != loadSeq) return;
                     planLoading = false;
                     machine = m;
@@ -502,16 +503,28 @@ namespace DriveUp
             if (measuring) return;
             measuring = true;
             btnMeasure.Enabled = false;
-            Host.BeginBusy();
+            int run = ++measureRun;
+            Activity task = null;
+            task = Host.BeginTask(L.T("Замер системы…", "Measuring the system…"), 1, 8000, () =>
+            {
+                if (run != measureRun || !measuring) return false;
+                measureRun++;
+                measuring = false;
+                btnMeasure.Enabled = true;
+                task.Stopped();
+                Host.EndTask(task);
+                return true;
+            });
             new Thread(() =>
             {
                 Measure now = null;
                 try { now = Measure.Take(); } catch { }
                 Post(() =>
                 {
+                    if (run != measureRun) return;
                     measuring = false;
                     btnMeasure.Enabled = true;
-                    Host.EndBusy();
+                    Host.EndTask(task, now != null);
                     if (now == null) return;
                     Measure before;
                     lock (Settings.Sync) before = Measure.Parse(Settings.TuneBaseline);
@@ -585,7 +598,31 @@ namespace DriveUp
             swLong.Enabled = !on;
             btnRecheck.Enabled = !on;
             if (on) { btnApply.Enabled = false; btnReturnAll.Enabled = false; offer.Close(); }
-            if (on) Host.BeginBusy(); else Host.EndBusy();
+            if (on)
+            {
+                stopTune = false;
+                workTask = Host.BeginTask(L.T("Применение настроек…", "Applying settings…"), 1, 4000, () => { stopTune = true; return true; });
+            }
+            else
+            {
+                Host.EndTask(workTask, workOk);
+                workTask = null;
+                workOk = true;
+            }
+        }
+
+        Activity workTask, netTask;
+        int measureRun;
+        /// <summary>Asked from the footer: the run stops after the setting being changed now.</summary>
+        volatile bool stopTune;
+        /// <summary>The run had failures: the footer's bar ends red.</summary>
+        bool workOk = true;
+
+        /// <summary>The footer line of an apply / return run (worker thread).</summary>
+        void TuneStep(string verb, int i, int n, TuneRow r)
+        {
+            var t = workTask;
+            if (t != null) t.Progress((float)i / Math.Max(1, n), verb + " " + (i + 1) + L.T(" из ", " of ") + n + " · " + r.Tweak.Name());
         }
 
         void Apply()
@@ -624,6 +661,7 @@ namespace DriveUp
                 if (noBaseline && Tuner.ChangedCount == 0 && !forNet)
                 {
                     Post(() => info.SetText(L.T("Замеряю систему «до»…", "Measuring the system \"before\"…")));
+                    if (workTask != null) workTask.Say(L.T("Замер «до»…", "Measuring \"before\"…"));
                     try
                     {
                         var before = Measure.Take();
@@ -637,11 +675,13 @@ namespace DriveUp
                 if (Settings.RestorePoint && todo.Any(r => r.Kind == TuneKind.Change))
                 {
                     Post(() => info.SetText(L.T("Создаю точку восстановления…", "Creating a restore point…")));
+                    if (workTask != null) workTask.Say(L.T("Точка восстановления…", "Restore point…"));
                     bool ok;
                     string desc = "DriveUP: " + mode.Name();
                     string why = SysRestore.Create(desc, out ok);
                     if (!SysRestore.Resolve(AskUI, Host.Window, desc, ref why, ref ok))
                     {
+                        if (workTask != null) workTask.Stopped();
                         Post(() =>
                         {
                             SetWorking(false);
@@ -655,10 +695,14 @@ namespace DriveUp
                         Post(() => Host.ShowToast(L.T("Без точки восстановления: ", "No restore point: ") + why, ToastKind.Info));
                 }
                 // Signed-out users' settings stay loaded for the whole run, not once per setting.
+                int step = 0;
                 using (AllUsers.Mount())
                     foreach (var row in Tuner.Order(todo))
                     {
                         var r = row;
+                        // Stopped from the footer: the rest stay as they are (each can be applied later).
+                        if (stopTune) break;
+                        TuneStep(L.T("Применение", "Applying"), step++, todo.Count, r);
                         Post(() => list.SetState(r, TuneState.Working));
                         Thread.Sleep(70);   // long enough to see each one being done
                         try
@@ -676,6 +720,7 @@ namespace DriveUp
                             Post(() => list.SetState(r, TuneState.Failed, msg));
                         }
                     }
+                if (workTask != null && !stopTune) workTask.Progress(1, L.T("Завершаю…", "Finishing…"));
                 RestartAdapters();
                 if (done > 0 && !forNet) Tuner.SetMode(mode.Id);
                 Journal.Add(JournalKind.Tune, done, failed, mode.Name() + ": " + string.Join(", ", names));
@@ -686,6 +731,7 @@ namespace DriveUp
 
         void Applied(TuneMode mode, int done, int failed, bool reboot)
         {
+            workOk = failed == 0;
             SetWorking(false);
             if (mode == NetFix.Mode)
             {
@@ -743,10 +789,13 @@ namespace DriveUp
                 int done = 0, failed = 0;
                 bool reboot = false;
                 var names = new List<string>();
+                int step = 0;
                 using (AllUsers.Mount())
                 foreach (var row in Tuner.Order(rows))
                 {
                     var r = row;
+                    if (stopTune) break;
+                    TuneStep(L.T("Возврат", "Returning"), step++, rows.Count, r);
                     Post(() => list.SetState(r, TuneState.Working));
                     Thread.Sleep(70);
                     try
@@ -773,6 +822,7 @@ namespace DriveUp
                 Thread.Sleep(300);
                 Post(() =>
                 {
+                    workOk = failed == 0;
                     SetWorking(false);
                     foreach (var c in cards) c.Active = c.Mode.Id == Settings.TuneMode && Tuner.ChangedCount > 0;
                     UpdateViewTexts();
@@ -871,7 +921,13 @@ namespace DriveUp
             netRunning = true;
             netProgress = "";
             netCard.Busy = true;
-            Host.BeginBusy();
+            netTask = Host.BeginTask(L.T("Проверка сети…", "Network check…"), 1, 25000, () =>
+            {
+                if (!netRunning || check != net) return false;
+                net.Cancel = true;
+                btnApply.Enabled = false;
+                return true;
+            });
             Host.UpdateStatus();
             if (netView && !showChanged)
             {
@@ -886,6 +942,7 @@ namespace DriveUp
             {
                 if (check != net) return;
                 netProgress = t;
+                if (netTask != null && !string.IsNullOrEmpty(t)) netTask.Say(L.T("Проверка сети · ", "Network check · ") + char.ToLower(t[0]) + t.Substring(1));
                 netCard.Invalidate();
                 UpdateNetButtons();
             });
@@ -949,7 +1006,9 @@ namespace DriveUp
             if (check != net) return;
             netRunning = false;
             netCard.Busy = false;
-            Host.EndBusy();
+            if (check.Cancel && netTask != null) netTask.Stopped();
+            Host.EndTask(netTask);
+            netTask = null;
             // Stopped: whatever was still being measured says so.
             foreach (var f in check.Findings.ToList())
                 if (f.Level == NetLevel.Pending)
@@ -1128,6 +1187,7 @@ namespace DriveUp
                 string msg = ErrorText(ex);
                 Post(() =>
                 {
+                    workOk = false;
                     SetWorking(false);
                     UpdateInfo();
                     Host.ShowToast(L.T("Не удалось закончить: ", "Could not finish: ") + msg, ToastKind.Error);

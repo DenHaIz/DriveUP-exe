@@ -254,31 +254,36 @@ namespace DriveUp
                 host.ShowToast(L.T("Компоненты уже устанавливаются", "Components are already being installed"), ToastKind.Info);
                 return;
             }
-            host.BeginBusy();
+            var stop = new CancellationTokenSource();
+            var task = host.BeginTask(L.T("Компоненты…", "Components…"), 1, 60000, () => { stop.Cancel(); return true; });
             var th = new Thread(() =>
             {
                 int ok = 0;
                 bool reboot = false;
                 var errors = new List<string>();
+                int i = 0;
                 foreach (var r in items)
                 {
                     var rt = r;
-                    Post(ui, () => host.ShowToast(L.T("Устанавливаю: ", "Installing: ") + rt.Name, ToastKind.Info));
+                    // Stopped: the installer running now finishes; the rest are not started.
+                    if (stop.IsCancellationRequested) break;
+                    task.Progress((float)i++ / items.Count, (items.Count > 1 ? string.Format(L.T("Компоненты {0} из {1}", "Components {0} of {1}"), i, items.Count) : L.T("Компонент", "Component")) + " · " + rt.Name);
                     try
                     {
-                        int code = rt.Feature ? EnableNetFx35() : DownloadAndRun(rt);
+                        int code = rt.Feature ? EnableNetFx35() : DownloadAndRun(rt, stop.Token);
                         if (code == 0 || code == 1638 /* a newer one is there */ || code == 3010) ok++;
                         else errors.Add(rt.Name + ": " + L.T("код ", "code ") + code);
                         if (code == 3010) reboot = true;
                     }
-                    catch (Exception ex) { errors.Add(rt.Name + ": " + ex.Message); }
+                    catch (Exception ex) { errors.Add(rt.Name + ": " + NetError.Describe(ex)); }
                 }
                 Journal.Add(JournalKind.Install, ok, errors.Count, string.Join(", ", items.Select(x => x.Name)));
                 if (reboot) errors.Add(L.T("Для части компонентов нужна перезагрузка", "Some components need a restart"));
                 Post(ui, () =>
                 {
                     Interlocked.Exchange(ref busy, 0);
-                    host.EndBusy();
+                    host.EndTask(task, errors.Count == 0 || (errors.Count == 1 && reboot));
+                    stop.Dispose();
                     done(ok, errors);
                 });
             }) { IsBackground = true, Name = "runtimes" };
@@ -291,11 +296,11 @@ namespace DriveUp
             catch (InvalidOperationException) { }
         }
 
-        static int DownloadAndRun(Runtime r)
+        static int DownloadAndRun(Runtime r, CancellationToken cancel)
         {
             string dir = InfFiles.NewDownloadDir();
             string file = Path.Combine(dir, r.Unpack ? "directx_redist.exe" : "setup.exe");
-            VendorCheck.DownloadFile(r.Url, file, 400L << 20, MicrosoftHost);
+            VendorCheck.DownloadFile(r.Url, file, 400L << 20, MicrosoftHost, null, cancel);
             if (!SignedByMicrosoft(file)) throw new IOException(L.T("файл не подписан Microsoft — не запускаю", "the file is not signed by Microsoft — not running it"));
             if (!r.Unpack) return Run(file, r.Args, 900000);
             // DirectX: unpack quietly into the protected folder, then run its own setup (checked as well).

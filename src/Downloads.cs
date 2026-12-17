@@ -14,7 +14,14 @@ namespace DriveUp
         public VendorUpdate Update;
         public DownloadState State;
         public long Done, Total;
+        /// <summary>Bytes a second over the last few seconds (0: not known yet).</summary>
+        public long Speed;
+        /// <summary>The connection is being replaced (it stalled or dropped); the download goes on from where it stopped.</summary>
+        public bool Reconnecting;
         public string Error = "";
+        /// <summary>Cancelled by its button (a Failed job that is not an error: no warning, "download" again).</summary>
+        public bool Cancelled;
+        internal CancellationTokenSource Stop;
         /// <summary>The checked file: a catalog .cab, a vendor's .zip (both unpacked on the Install tab) or a vendor's installer.</summary>
         public string File;
         /// <summary>An installer's signer (O=), checked against the vendor.</summary>
@@ -25,14 +32,27 @@ namespace DriveUp
             get { return File != null && File.EndsWith(".exe", StringComparison.OrdinalIgnoreCase); }
         }
 
-        /// <summary>"скачано 45 %", or the bytes so far when the size is unknown.</summary>
+        /// <summary>"45 % · 1,2 МБ/с · ещё 40 с", "45 % · переподключение…", or the bytes so far when the size is unknown.</summary>
         public string ProgressText
         {
             get
             {
-                if (Total > 0) return L.T("скачано ", "downloaded ") + (int)(Done * 100 / Total) + " %";
-                return Done > 0 ? L.Size(Done) + "…" : L.T("скачивание…", "downloading…");
+                string done = Total > 0 ? (int)(Done * 100 / Total) + " %" : Done > 0 ? L.Size(Done) : "";
+                if (Reconnecting)
+                    return (done.Length > 0 ? done + " · " : "") + L.T("переподключение…", "reconnecting…");
+                if (Speed <= 0)
+                    return Total > 0 ? L.T("скачано ", "downloaded ") + done : done.Length > 0 ? done + "…" : L.T("скачивание…", "downloading…");
+                string text = (done.Length > 0 ? done + " · " : "") + L.Size(Speed) + L.T("/с", "/s");
+                if (Total > Done) text += " · " + Left((Total - Done) / Speed);
+                return text;
             }
+        }
+
+        static string Left(long seconds)
+        {
+            if (seconds < 60) return L.T("ещё ", "") + Math.Max(1, seconds) + L.T(" с", " s left");
+            if (seconds < 3600) return L.T("ещё ", "") + (seconds + 30) / 60 + L.T(" мин", " min left");
+            return L.T("ещё ", "") + (seconds + 1800) / 3600 + L.T(" ч", " h left");
         }
     }
 
@@ -127,6 +147,46 @@ namespace DriveUp
             return added.Count;
         }
 
+        /// <summary>
+        /// Cancels a queued or running download (UI thread): a queued one leaves the queue, a running one is cut
+        /// off and its partial file deleted. False when it had already ended.
+        /// </summary>
+        public static bool Cancel(DownloadJob job)
+        {
+            bool wasQueued;
+            lock (jobs)
+            {
+                if (job.State != DownloadState.Queued && job.State != DownloadState.Downloading) return false;
+                job.Cancelled = true;
+                wasQueued = job.State == DownloadState.Queued;
+                if (wasQueued)
+                {
+                    job.State = DownloadState.Failed;
+                    job.Error = L.T("отменено", "cancelled");
+                }
+                else if (job.Stop != null) job.Stop.Cancel();
+            }
+            // A running one is reported by the worker once its connection is closed.
+            if (wasQueued)
+            {
+                Raise(Changed, job);
+                Raise(Finished, job);
+            }
+            return true;
+        }
+
+        /// <summary>Cancels every queued and running download (UI thread); how many were stopped.</summary>
+        public static int CancelAll()
+        {
+            List<DownloadJob> live;
+            lock (jobs) live = jobs.Where(j => j.State == DownloadState.Queued || j.State == DownloadState.Downloading).ToList();
+            int n = 0;
+            // The running one last: the worker then finds nothing queued and goes idle.
+            foreach (var j in live.OrderBy(j => j.State == DownloadState.Downloading ? 1 : 0))
+                if (Cancel(j)) n++;
+            return n;
+        }
+
         static bool FileThere(DownloadJob j)
         {
             try { return j.File != null && System.IO.File.Exists(j.File); }
@@ -147,32 +207,63 @@ namespace DriveUp
                         break;
                     }
                     job.State = DownloadState.Downloading;
+                    job.Stop = new CancellationTokenSource();
                 }
                 Post(() => Raise(Changed, job));
-                int lastPercent = -1;
-                long lastBytes = 0;
+                var clock = System.Diagnostics.Stopwatch.StartNew();
+                long lastShown = -1000;
+                // (ms, bytes) of the last few seconds: the speed is taken over them.
+                var samples = new Queue<KeyValuePair<long, long>>();
                 Action<long, long> progress = (done, total) =>
                 {
+                    long now = clock.ElapsedMilliseconds;
                     job.Done = done;
+                    if (total < 0)
+                    {
+                        // A new connection is on its way: say so at once, the speed starts over.
+                        job.Reconnecting = true;
+                        job.Speed = 0;
+                        samples.Clear();
+                        lastShown = now;
+                        Post(() => Raise(Changed, job));
+                        return;
+                    }
                     job.Total = total;
-                    // A few updates a second at most: per percent, or per 8 MB when the size is unknown.
-                    int pc = total > 0 ? (int)(done * 100 / total) : -1;
-                    if (total > 0 ? pc == lastPercent : done - lastBytes < (8 << 20)) return;
-                    lastPercent = pc;
-                    lastBytes = done;
+                    bool wasReconnecting = job.Reconnecting;
+                    job.Reconnecting = false;
+                    if (samples.Count > 0 && done < samples.Peek().Value) samples.Clear();   // started over
+                    samples.Enqueue(new KeyValuePair<long, long>(now, done));
+                    while (samples.Count > 2 && now - samples.Peek().Key > 5000) samples.Dequeue();
+                    var first = samples.Peek();
+                    if (now - first.Key >= 1000 && done >= first.Value) job.Speed = (done - first.Value) * 1000 / (now - first.Key);
+                    // Two updates a second at most.
+                    if (!wasReconnecting && now - lastShown < 500) return;
+                    lastShown = now;
                     Post(() => Raise(Changed, job));
                 };
                 string error = null, file = null, signer = null;
                 try
                 {
-                    if (job.Update.CatalogId.Length > 0) file = CatalogSource.Download(job.Update.CatalogId, progress);
-                    else file = VendorInstall.Fetch(job.Update, progress, out signer, out error);
+                    if (job.Update.CatalogId.Length > 0) file = CatalogSource.Download(job.Update.CatalogId, progress, job.Stop.Token);
+                    else file = VendorInstall.Fetch(job.Update, progress, out signer, out error, job.Stop.Token);
                 }
-                catch (Exception ex) { error = ex.Message; }
-                job.File = file;
-                job.Signer = signer ?? "";
-                job.Error = error ?? "";
-                job.State = file != null && error == null ? DownloadState.Done : DownloadState.Failed;
+                catch (Exception ex) { error = NetError.Describe(ex); }
+                lock (jobs)
+                {
+                    if (job.Cancelled)
+                    {
+                        // Cancelled just as it finished: the file goes too, the row offers "download" again.
+                        if (file != null) try { Directory.Delete(Path.GetDirectoryName(file), true); } catch { }
+                        file = null;
+                        error = L.T("отменено", "cancelled");
+                    }
+                    job.Stop.Dispose();
+                    job.Stop = null;
+                    job.File = file;
+                    job.Signer = signer ?? "";
+                    job.Error = error ?? "";
+                    job.State = file != null && error == null ? DownloadState.Done : DownloadState.Failed;
+                }
                 if (job.State == DownloadState.Failed && job.Error.Length == 0) job.Error = L.T("не удалось скачать", "could not download");
                 Post(() =>
                 {

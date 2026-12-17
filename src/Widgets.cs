@@ -69,18 +69,45 @@ namespace DriveUp
             alpha = new Tweened(Invalidate, 1f);
         }
 
+        /// <summary>A new text shows at least this long before the next fade (quick steps would strobe); 0: no wait.</summary>
+        public int MinShowMs;
+        /// <summary>The old text drifts up as it fades and the new one rises into place (the footer's job line).</summary>
+        public bool Slide;
+        double shownAt = -1e9;
+        string pending;
+        bool pendingQueued;
+
         /// <summary>Changes the text: the old one fades out as the new one fades in.</summary>
         public void SetText(string text)
         {
             text = text ?? "";
+            pending = null;
             if (text == Text) return;
-            // Only a number changed (a total, a count): swapped in place; a fade under way carries on to it.
+            // Only a number changed (a total, a count, a speed): swapped in place; a fade under way carries on to it.
             if (Anim.OnlyNumbersDiffer(text, Text)) { Text = text; Invalidate(); return; }
+            // The last text came only a moment ago: this one waits its turn (a later one replaces it), so a run of
+            // quick steps reads as calm changes rather than flicker.
+            double wait = shownAt + MinShowMs - Anim.Now;
+            if (wait > 0)
+            {
+                pending = text;
+                if (!pendingQueued)
+                {
+                    pendingQueued = true;
+                    Anim.Delay((int)wait + 1, () =>
+                    {
+                        pendingQueued = false;
+                        if (pending != null && !IsDisposed) SetText(pending);
+                    });
+                }
+                return;
+            }
             // Mid-fade the line still mostly shows the old text: keep fading that one out.
             if (alpha.Value >= 0.5f) previous = Text;
             Text = text;
+            shownAt = Anim.Now;
             alpha.Set(0);
-            alpha.To(1, 320);
+            alpha.To(1, Slide ? 420 : 320);
         }
 
         protected override void OnPaint(PaintEventArgs e)
@@ -89,11 +116,20 @@ namespace DriveUp
             e.Graphics.Clear(pb);
             Color fg = ForeOverride ?? Theme.Current.TextDim;
             float a = alpha.Value;
+            int lift = Slide ? Theme.S(6) : 0;
             // Out, then in: the two texts never overlap.
             if (a < 0.5f && previous.Length > 0)
-                TextDraw.DrawText(e.Graphics, previous, Font, ClientRectangle, Anim.Blend(pb, fg, 1 - a * 2), Flags);
+            {
+                var r = ClientRectangle;
+                r.Offset(0, -(int)Math.Round(lift * Anim.EaseOut(a * 2)));
+                TextDraw.DrawText(e.Graphics, previous, Font, r, Anim.Blend(pb, fg, 1 - a * 2), Flags);
+            }
             if (a > 0.5f)
-                TextDraw.DrawText(e.Graphics, Text, Font, ClientRectangle, Anim.Blend(pb, fg, (a - 0.5f) * 2), Flags);
+            {
+                var r = ClientRectangle;
+                r.Offset(0, (int)Math.Round(lift * (1 - Anim.EaseOut((a - 0.5f) * 2))));
+                TextDraw.DrawText(e.Graphics, Text, Font, r, Anim.Blend(pb, fg, (a - 0.5f) * 2), Flags);
+            }
         }
     }
 
@@ -273,6 +309,10 @@ namespace DriveUp
         /// of the row still calls Open.
         /// </summary>
         public Action Act;
+        /// <summary>The button's caption while the mouse is over it (e.g. "cancel" on a running download); null: Badge.</summary>
+        public string HoverBadge;
+        /// <summary>The button is at least as wide as this text: a caption whose numbers change keeps its size.</summary>
+        public string BadgeTemplate;
         /// <summary>
         /// A link row that can also be ticked (several drivers downloaded at once): its check box ticks it,
         /// the rest of the row still calls Open. Counted with the group's check box, like a check row.
@@ -508,7 +548,8 @@ namespace DriveUp
         /// <summary>The button of a row with an Act: its caption (Badge) in a pill at the right end of the row.</summary>
         RectangleF ActRect(CatItem item, float y, int w)
         {
-            float bw = MeasureWidth(item.Badge ?? "", Font) + S(24);
+            float bw = Math.Max(Math.Max(MeasureWidth(item.Badge ?? "", Font), item.HoverBadge != null ? MeasureWidth(item.HoverBadge, Font) : 0),
+                                item.BadgeTemplate != null ? MeasureWidth(item.BadgeTemplate, Font) : 0) + S(24);
             return new RectangleF(w - S(32) - bw, y + S(6), bw, ItemH - S(12));
         }
 
@@ -858,7 +899,7 @@ namespace DriveUp
                     using (var pen = new Pen(Anim.Blend(bg, Anim.Blend(p.Border, p.Accent, 0.55f + 0.45f * ha), ex), Math.Max(1f, S(1))))
                         g.DrawPath(pen, path);
                 }
-                TextDraw.DrawText(g, item.Badge ?? "", Font, Rectangle.Round(act), Anim.Blend(bg, Anim.Blend(p.Accent, p.Text, ha * 0.5f), ex),
+                TextDraw.DrawText(g, (item.HoverBadge != null && ha > 0.5f ? item.HoverBadge : item.Badge) ?? "", Font, Rectangle.Round(act), Anim.Blend(bg, Anim.Blend(p.Accent, p.Text, ha * 0.5f), ex),
                     TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPadding | TextFormatFlags.NoPrefix);
             }
             else
