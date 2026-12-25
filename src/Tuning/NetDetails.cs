@@ -11,25 +11,42 @@ namespace DriveUp
     /// The card that rises next to a row the pointer rests on: the row's text in full, in the app's colours, with a
     /// coloured edge for how it looks. The pointer passes through it to the list underneath.
     /// </summary>
-    class HoverCard : SkinControl
+    class HoverCard : SkinControl, IFloating
     {
         readonly Tweened show;
+        Action next;
+        Rectangle forRow;
         string title = "", hint = "";
         readonly List<Tuple<string, Color, Font>> lines = new List<Tuple<string, Color, Font>>();
         Color edge;
-        int targetTop;
         bool hiding;
+        /// <summary>How far in from the row's left edge the card stands (design pixels).</summary>
+        public int Inset = 88;
 
         public HoverCard()
         {
-            show = new Tweened(Step);
+            // Painted once; Windows blends it in and out, and the list under it is not painted again.
+            show = new Tweened(() => Layer.Alpha(this, show.Value));
             Visible = false;
+        }
+
+        protected override CreateParams CreateParams
+        {
+            get { var p = base.CreateParams; p.ExStyle |= Layer.Style; return p; }
+        }
+
+        protected override void OnHandleCreated(EventArgs e)
+        {
+            base.OnHandleCreated(e);
+            Layer.Alpha(this, show.Value);
         }
 
         protected override void WndProc(ref Message m)
         {
             // WM_NCHITTEST → HTTRANSPARENT: the list under the card keeps the pointer (no hover flicker).
             if (m.Msg == 0x84) { m.Result = (IntPtr)(-1); return; }
+            // On its way out: not in the picture of what was there.
+            if (m.Msg == 0x317 /* WM_PRINT */ && (hiding || show.Value < 0.5f)) return;
             base.WndProc(ref m);
         }
 
@@ -47,6 +64,47 @@ namespace DriveUp
         /// </summary>
         public void Open(string title, IEnumerable<Tuple<string, Color, Font>> content, string hint, Color edge, Rectangle row, Rectangle area)
         {
+            var kept = content.ToList();
+            // What is cut under the pointer is told whole in the same card.
+            Rectangle place;
+            string cut = FullText.Under(FindForm(), out place);
+            if (cut != null && !Says(cut, title, kept)) kept.Insert(0, Tuple.Create(cut, Theme.Current.Text, Theme.UiFont));
+            var other = Now;
+            if (other != null && other != this) other.Close();
+            latest = this;
+            if (Visible && !hiding && row == forRow && next == null) { Fill(title, kept, hint, edge, row, area, true); return; }
+            if (!Visible) { show.Set(0); Fill(title, kept, hint, edge, row, area, false); Visible = true; BringToFront(); hiding = false; show.To(1, 160); return; }
+            // From one place to another: it goes out here and comes in there, it never leaps across.
+            bool going = next != null;
+            hiding = false;
+            next = () => Fill(title, kept, hint, edge, row, area, false);
+            if (!going) show.To(0, 120, () => { var n = next; next = null; if (n == null) return; n(); BringToFront(); show.To(1, 150); });
+        }
+
+        static HoverCard latest;
+        /// <summary>The card that is up now, in whatever window; null when there is none.</summary>
+        public static HoverCard Now { get { return latest != null && !latest.IsDisposed && latest.Up ? latest : null; } }
+
+        static bool Says(string text, string title, IEnumerable<Tuple<string, Color, Font>> content)
+        {
+            return (title ?? "").Contains(text) || content.Any(l => l.Item1 != null && l.Item1.Contains(text));
+        }
+
+        /// <summary>One more line in a card that is up already: the whole of a text cut under the pointer.</summary>
+        public void Add(string text)
+        {
+            if (!Up || next != null || Says(text, title, lines)) return;
+            var kept = lines.ToList();
+            kept.Insert(0, Tuple.Create(text, Theme.Current.Text, Theme.UiFont));
+            Fill(title, kept, hint, edge, forRow, forArea, true);
+        }
+
+        Rectangle forArea;
+
+        void Fill(string title, List<Tuple<string, Color, Font>> content, string hint, Color edge, Rectangle row, Rectangle area, bool same)
+        {
+            forRow = row;
+            forArea = area;
             this.title = title ?? "";
             this.hint = hint ?? "";
             this.edge = edge;
@@ -57,52 +115,48 @@ namespace DriveUp
             foreach (var l in lines)
                 foreach (var part in l.Item1.Split('\n')) natural = Math.Max(natural, MeasureWidth(part, l.Item3));
             if (this.hint.Length > 0) natural = Math.Max(natural, Math.Min(MeasureWidth(this.hint, Theme.SmallFont), S(360)));
-            int w = Math.Min(Math.Min(S(460), area.Width - S(24)), Math.Max(S(260), natural + Pad * 2 + S(8)));
+            int w = Math.Min(Math.Min(S(460), area.Width - S(24)), Math.Max(this.lines.Count > 0 && Inset > 0 ? S(260) : 0, natural + Pad * 2 + S(8)));
             int inner = w - Pad * 2 - S(4);
-            int h = Pad + TextHeight(this.title, Theme.UiBold, inner);
+            int h = Pad + TextHeight(this.title, Theme.UiBold, inner) - (this.title.Length == 0 ? S(6) : 0);
             foreach (var l in lines) h += S(6) + TextHeight(l.Item1, l.Item3, inner);
             if (this.hint.Length > 0) h += S(10) + TextHeight(this.hint, Theme.SmallFont, inner);
             h += Pad;
-            int x = Math.Max(area.X + S(12), Math.Min(row.X + S(88), area.Right - w - S(12)));
-            int below = row.Bottom + S(2), above = row.Top - h - S(2);
+            // New numbers in the same card: it may grow, but does not breathe with every digit.
+            if (same) { w = Math.Max(w, Width); h = Math.Max(h, Height); }
+            int x = Math.Max(area.X + S(12), Math.Min(row.X + S(Inset), area.Right - w - S(12)));
+            int gap = S(Inset > 0 ? 2 : 6), below = row.Bottom + gap, above = row.Top - h - gap;
             int y = below + h <= area.Bottom - S(6) || above < area.Top ? below : above;
             y = Math.Max(area.Top + S(4), Math.Min(y, area.Bottom - h - S(4)));
-            bool moved = Visible && !hiding;
-            Bounds = new Rectangle(x, y, w, h);
-            targetTop = y;
-            var old = Region;
-            using (var path = Theme.RoundRect(new RectangleF(0, 0, w, h), S(10))) Region = new Region(path);
-            if (old != null) old.Dispose();
-            hiding = false;
-            if (!moved) show.Set(0);
-            Visible = true;
-            BringToFront();
-            show.To(1, moved ? 90 : 160);
-            Step();
+            var at = new Rectangle(x, y, w, h);
+            if (at.Size != Size || Region == null)
+            {
+                var old = Region;
+                using (var path = Theme.RoundRect(new RectangleF(0, 0, w, h), S(10))) Region = new Region(path);
+                if (old != null) old.Dispose();
+            }
+            if (at != Bounds) Bounds = at;
             Invalidate();
         }
+
+        /// <summary>Up and staying: the next one follows it at once. (One that is going out does not count.)</summary>
+        public bool Up { get { return Visible && !hiding; } }
 
         public void Close()
         {
-            if (!Visible || hiding) return;
+            if (hiding) return;
+            next = null;
+            // (What it stands on has gone already: without this it would come back together with that.)
+            if (!Visible) { Visible = false; return; }
             hiding = true;
-            show.To(0, 110, () => { if (hiding) { Visible = false; hiding = false; } });
-        }
-
-        void Step()
-        {
-            float t = Anim.EaseOut(show.Value);
-            if (Visible) Top = targetTop + (int)Math.Round((1 - t) * S(6));
-            Invalidate();
+            show.To(0, 120, () => { if (hiding) { Visible = false; hiding = false; } });
         }
 
         protected override void OnPaint(PaintEventArgs e)
         {
             var p = Theme.Current;
             var g = e.Graphics;
-            float a = show.Value;
-            Color behind = ParentBg;
-            Color bg = Anim.Blend(behind, Anim.Blend(p.SurfaceAlt, p.Accent, p.IsDark ? 0.05f : 0.025f), a);
+            const float a = 1;
+            Color bg = Anim.Blend(p.SurfaceAlt, p.Accent, p.IsDark ? 0.05f : 0.025f);
             g.Clear(bg);
             g.SmoothingMode = SmoothingMode.AntiAlias;
             using (var path = Theme.RoundRect(new RectangleF(0.5f, 0.5f, Width - 1, Height - 1), S(10)))
@@ -114,7 +168,7 @@ namespace DriveUp
             var wrap = TextFormatFlags.Left | TextFormatFlags.Top | TextFormatFlags.WordBreak | TextFormatFlags.NoPadding | TextFormatFlags.NoPrefix;
             int th = TextHeight(title, Theme.UiBold, w);
             TextDraw.DrawText(g, title, Theme.UiBold, new Rectangle(x, y, w, th), Anim.Blend(bg, p.Text, a), wrap);
-            y += th;
+            y += th - (title.Length == 0 ? S(6) : 0);
             foreach (var l in lines)
             {
                 int lh = TextHeight(l.Item1, l.Item3, w);
@@ -126,7 +180,7 @@ namespace DriveUp
             {
                 y += S(10);
                 int hh = TextHeight(hint, Theme.SmallFont, w);
-                TextDraw.DrawText(g, hint, Theme.SmallFont, new Rectangle(x, y, w, hh), Anim.Blend(bg, Anim.Blend(p.TextDim, p.Accent, 0.55f), a), wrap);
+                TextDraw.DrawText(g, hint, Theme.SmallFont, new Rectangle(x, y, w, hh), Anim.Blend(bg, p.AccentInk, a), wrap);
             }
         }
     }
@@ -135,7 +189,7 @@ namespace DriveUp
     /// A network report row opened in full over the list: what was found, what it means, what to do — each way out with
     /// its command to copy or its page to open, and the ones DriveUP does itself marked — and how it was measured.
     /// </summary>
-    class NetDetails : SkinControl
+    class NetDetails : SkinControl, IAccessParts
     {
         enum Kind { Section, Text, Small, Step }
 
@@ -157,7 +211,7 @@ namespace DriveUp
         readonly object scrollKey = new object();
         readonly Dictionary<string, Tweened> hovers = new Dictionary<string, Tweened>();
         string hoverKey, copiedKey;
-        int laidW = -1;
+        int laidH, laidW = -1;
         static Font mono;
         static float monoScale;
 
@@ -184,14 +238,14 @@ namespace DriveUp
         }
 
         int HeadH { get { return S(84); } }
-        int Margin { get { return S(28); } }
+        int Side { get { return S(28); } }
 
         public void ShowFinding(NetFinding f)
         {
             finding = f;
             scroll = scrollTarget = 0;
             Anim.Cancel(scrollKey);
-            copiedKey = null;
+            copiedKey = keyed = null;
             laidW = -1;
             Build();
             Invalidate();
@@ -237,33 +291,50 @@ namespace DriveUp
             LayoutBlocks();
         }
 
+        /// <summary>How much air there is between the parts: 1 all of it, 0 the least.</summary>
+        float air = 1;
+        int Air(int normal, int least) { return S(least) + (int)Math.Round((S(normal) - S(least)) * air); }
+
+        /// <summary>A little longer than the page: with less air it needs no scrolling.</summary>
         void LayoutBlocks()
         {
-            int w = Width - Margin * 2 - S(10);
+            LayoutBlocks(1);
+            if (MaxScroll <= 0) return;
+            LayoutBlocks(0);
+            if (MaxScroll > 0) { LayoutBlocks(1); return; }
+            for (float a = 0.75f; a > 0; a -= 0.25f) { LayoutBlocks(a); if (MaxScroll <= 0) return; }
+            LayoutBlocks(0);
+        }
+
+        void LayoutBlocks(float with)
+        {
+            air = with;
+            int w = Width - Side * 2 - S(10);
             if (w <= S(80)) return;
             laidW = Width;
+            laidH = Height;
             int y = S(4);
             foreach (var b in blocks)
             {
                 switch (b.Kind)
                 {
                     case Kind.Section:
-                        y += S(18);
-                        b.R = new Rectangle(Margin, y, w, S(22));
-                        y += S(22) + S(6);
+                        y += Air(18, 9);
+                        b.R = new Rectangle(Side, y, w, S(22));
+                        y += S(22) + Air(6, 2);
                         break;
                     case Kind.Text:
                     case Kind.Small:
                     {
                         var font = b.Kind == Kind.Small ? Theme.SmallFont : Font;
                         int h = TextHeight(b.Text, font, w);
-                        b.R = new Rectangle(Margin, y, w, h);
-                        y += h + S(4);
+                        b.R = new Rectangle(Side, y, w, h);
+                        y += h + Air(4, 2);
                         break;
                     }
                     case Kind.Step:
                     {
-                        int x = Margin + S(38), tw = w - S(38);
+                        int x = Side + S(38), tw = w - S(38);
                         int top = y;
                         int th = TextHeight(b.Title, Theme.UiBold, tw - (b.Auto ? Pill.Width("DriveUP") + S(10) : 0));
                         int bh = TextHeight(b.Text, Font, tw);
@@ -273,28 +344,28 @@ namespace DriveUp
                         b.Code = b.Copy = b.Open = Rectangle.Empty;
                         if (b.Command != null)
                         {
-                            int bw = MeasureWidth(L.T("Скопировано", "Copied"), Font) + S(40);
+                            int bw = MeasureWidth(L.T("Скопировано", "Copied"), Font) + S(48);
                             int cw = tw - bw - S(8);
                             int ch = Math.Max(S(32), TextHeight(b.Command, Mono, cw - S(20)) + S(16));
-                            yy += S(8);
+                            yy += Air(8, 5);
                             b.Code = new Rectangle(x, yy, cw, ch);
                             b.Copy = new Rectangle(x + cw + S(8), yy + (ch - S(32)) / 2, bw, S(32));
                             yy += ch;
                         }
                         if (b.Url != null)
                         {
-                            yy += S(8);
-                            int ow = MeasureWidth(L.T("Открыть", "Open"), Font) + S(44);
+                            yy += Air(8, 5);
+                            int ow = MeasureWidth(L.T("Открыть", "Open"), Font) + S(48);
                             b.Open = new Rectangle(x, yy, ow, S(32));
                             yy += S(32);
                         }
-                        b.R = new Rectangle(Margin, top, w, yy - top);
-                        y = yy + S(16);
+                        b.R = new Rectangle(Side, top, w, yy - top);
+                        y = yy + Air(16, 9);
                         break;
                     }
                 }
             }
-            contentH = y + S(16);
+            contentH = y + Air(16, 6);
         }
 
         float MaxScroll { get { return Math.Max(0, contentH - (Height - HeadH)); } }
@@ -308,7 +379,10 @@ namespace DriveUp
         protected override void OnResize(EventArgs e)
         {
             base.OnResize(e);
-            if (finding != null && Width != laidW) { LayoutBlocks(); scrollTarget = Math.Min(scrollTarget, MaxScroll); scroll = Math.Min(scroll, MaxScroll); }
+            if (finding == null) return;
+            if (Width != laidW || Height != laidH) LayoutBlocks();
+            scrollTarget = Math.Min(scrollTarget, MaxScroll);
+            scroll = Math.Min(scroll, MaxScroll);
         }
 
         protected override void OnMouseWheel(MouseEventArgs e)
@@ -339,7 +413,7 @@ namespace DriveUp
             base.OnMouseMove(e);
             string k = HitKey(e.Location);
             if (k == hoverKey) return;
-            if (hoverKey != null) Hover(hoverKey).To(0, 200);
+            if (hoverKey != null) Hover(hoverKey).To(0, 160);
             if (k != null) Hover(k).To(1, 110);
             hoverKey = k;
             Cursor = k != null ? Cursors.Hand : Cursors.Default;
@@ -348,7 +422,7 @@ namespace DriveUp
         protected override void OnMouseLeave(EventArgs e)
         {
             base.OnMouseLeave(e);
-            if (hoverKey != null) Hover(hoverKey).To(0, 200);
+            if (hoverKey != null) Hover(hoverKey).To(0, 160);
             hoverKey = null;
         }
 
@@ -358,7 +432,11 @@ namespace DriveUp
             Focus();
             if (e.Button != MouseButtons.Left) return;
             string k = HitKey(e.Location);
-            if (k == null) return;
+            if (k != null) Do(k);
+        }
+
+        void Do(string k)
+        {
             if (k == "back") { if (BackClicked != null) BackClicked(this, EventArgs.Empty); return; }
             int i;
             if (k.StartsWith("copy") && int.TryParse(k.Substring(4), out i))
@@ -377,12 +455,77 @@ namespace DriveUp
             }
         }
 
-        protected override bool IsInputKey(Keys keyData) { return keyData == Keys.Escape || keyData == Keys.Up || keyData == Keys.Down || base.IsInputKey(keyData); }
+        // ---------- the keyboard and screen readers: "back" and every button ----------
+
+        string keyed;
+
+        List<string> Keyed()
+        {
+            var all = new List<string> { "back" };
+            for (int i = 0; i < blocks.Count; i++)
+            {
+                if (!blocks[i].Copy.IsEmpty) all.Add("copy" + i);
+                if (!blocks[i].Open.IsEmpty) all.Add("open" + i);
+            }
+            return all;
+        }
+
+        Rectangle RectOf(string k)
+        {
+            if (k == "back") return BackRect;
+            var b = blocks[int.Parse(k.Substring(4))];
+            var r = k[0] == 'c' ? b.Copy : b.Open;
+            r.Offset(0, HeadH - (int)Math.Round(scroll));
+            return r;
+        }
+
+        public override AccessibleRole AccessRole { get { return AccessibleRole.Pane; } }
+        public override string AccessName
+        {
+            get
+            {
+                return finding == null ? "" : finding.Title() + ": " + finding.Value() + "\n" +
+                    string.Join("\n", blocks.Select(b => (b.Title.Length > 0 && b.Text.Length > 0 ? b.Title + ". " : b.Title) + b.Text));
+            }
+        }
+        public override void Press() { Do(keyed != null && Keyed().Contains(keyed) ? keyed : "back"); }
+        public int PartCount { get { return finding == null ? 0 : Keyed().Count; } }
+        string Key(int i) { var all = Keyed(); return i >= 0 && i < all.Count ? all[i] : "back"; }
+        public string PartName(int i)
+        {
+            string k = Key(i);
+            if (k == "back") return L.T("Назад", "Back");
+            var b = blocks[int.Parse(k.Substring(4))];
+            return k[0] == 'c' ? L.T("Копировать", "Copy") + ": " + b.Command : L.T("Открыть", "Open") + ": " + b.Title;
+        }
+        public Rectangle PartRect(int i) { string k = Key(i); return Rectangle.Intersect(RectOf(k), k == "back" ? ClientRectangle : new Rectangle(0, HeadH, Width, Math.Max(0, Height - HeadH))); }
+        public AccessibleRole PartRole(int i) { return AccessibleRole.PushButton; }
+        public AccessibleStates PartState(int i) { return AccessibleStates.None; }
+        public void PartDo(int i) { if (i >= 0 && i < PartCount) Do(Key(i)); }
+        public int PartFocused { get { return keyed == null ? -1 : Keyed().IndexOf(keyed); } }
+
+        void MoveKey(int step)
+        {
+            var all = Keyed();
+            int at = keyed == null ? (step > 0 ? -1 : 0) : all.IndexOf(keyed);
+            keyed = all[Math.Max(0, Math.Min(all.Count - 1, at + step))];
+            var r = RectOf(keyed);
+            if (keyed != "back")
+            {
+                if (r.Y < HeadH + S(8)) ScrollTo(scroll + r.Y - HeadH - S(60));
+                else if (r.Bottom > Height - S(8)) ScrollTo(scroll + r.Bottom - Height + S(24));
+            }
+            Invalidate();
+            AccessibilityNotifyClients(AccessibleEvents.Focus, all.IndexOf(keyed));
+        }
+
+        protected override bool IsInputKey(Keys keyData) { return keyData == Keys.Left || keyData == Keys.Right || keyData == Keys.Escape || keyData == Keys.Up || keyData == Keys.Down || base.IsInputKey(keyData); }
 
         protected override void OnKeyDown(KeyEventArgs e)
         {
             base.OnKeyDown(e);
             if (e.KeyCode == Keys.Escape || e.KeyCode == Keys.Back) { if (BackClicked != null) BackClicked(this, EventArgs.Empty); }
+            else if (e.KeyCode == Keys.Left || e.KeyCode == Keys.Right) MoveKey(e.KeyCode == Keys.Right ? 1 : -1);
             else if (e.KeyCode == Keys.Down || e.KeyCode == Keys.PageDown) ScrollTo(scrollTarget + (e.KeyCode == Keys.Down ? S(60) : Height - HeadH - S(40)));
             else if (e.KeyCode == Keys.Up || e.KeyCode == Keys.PageUp) ScrollTo(scrollTarget - (e.KeyCode == Keys.Up ? S(60) : Height - HeadH - S(40)));
         }
@@ -423,7 +566,7 @@ namespace DriveUp
                 switch (b.Kind)
                 {
                     case Kind.Section:
-                        TextDraw.DrawText(g, b.Title.ToUpperInvariant(), Theme.SmallFont, r, Anim.Blend(p.TextDim, p.Accent, 0.55f), TextLeft);
+                        TextDraw.DrawText(g, b.Title.ToUpperInvariant(), Theme.SmallFont, r, p.AccentInk, TextLeft);
                         using (var pen = new Pen(p.Border))
                             g.DrawLine(pen, r.X + MeasureWidth(b.Title.ToUpperInvariant(), Theme.SmallFont) + S(12), r.Y + r.Height / 2, r.Right, r.Y + r.Height / 2);
                         break;
@@ -457,14 +600,15 @@ namespace DriveUp
             var back = BackRect;
             float hb = Hover("back").Value;
             Theme.FillRound(g, Anim.Blend(p.SurfaceAlt, p.Hover, hb), back, S(20));
-            DrawGlyph(g, "\uE72B", back, Anim.Blend(p.TextDim, p.Text, hb), Theme.GlyphSmall);
+            DrawGlyph(g, "@back", back, Anim.Blend(p.TextDim, p.Text, hb));
+            if (FocusRing && (keyed == null || keyed == "back")) DrawFocus(g, new RectangleF(back.X - 2, back.Y - 2, back.Width + 4, back.Height + 4), S(21));
 
             int tile = S(40);
             var tr = new RectangleF(back.Right + S(14), back.Y, tile, tile);
-            Theme.FillRound(g, Anim.Blend(p.SurfaceAlt, f.Problem ? tone : p.Accent, 0.14f), tr, S(10));
-            GlyphShape.Draw(g, f.Glyph, new PointF(tr.X + tile / 2f, tr.Y + tile / 2f), S(19), f.Problem ? tone : Anim.Blend(p.TextDim, p.Accent, 0.6f), Math.Max(0.8f, S(1) * 0.95f));
+            Theme.FillRound(g, Signs.Tile(bg, f.Problem ? tone : p.Accent, 1), tr, S(10));
+            Signs.Draw(g, f.Glyph, new PointF(tr.X + tile / 2f, tr.Y + tile / 2f), S(Signs.InTile), f.Problem ? tone : p.Accent);
 
-            int x = (int)tr.Right + S(14), right = Width - Margin;
+            int x = (int)tr.Right + S(14), right = Width - Side;
             string title = f.Title();
             int tw = Math.Min(right - x, MeasureWidth(title, Theme.HeadFont));
             TextDraw.DrawText(g, title, Theme.HeadFont, new Rectangle(x, back.Y - S(2), right - x, S(24)), p.Text, TextLeft);
@@ -523,13 +667,8 @@ namespace DriveUp
                 Theme.FillRound(g, copied ? Anim.Blend(bg, p.Success, 0.2f) : Anim.Blend(p.SurfaceAlt, p.Hover, hc), cb, S(6));
                 using (var path = Theme.RoundRect(new RectangleF(cb.X + 0.5f, cb.Y + 0.5f, cb.Width - 1, cb.Height - 1), S(6)))
                 using (var pen = new Pen(copied ? Anim.Blend(bg, p.Success, 0.6f) : Anim.Blend(p.Border, p.Hover, hc))) g.DrawPath(pen, path);
-                int gx = cb.X + S(12);
-                if (Theme.HasGlyphs)
-                {
-                    DrawGlyph(g, copied ? "\uE73E" : "\uE8C8", new Rectangle(gx, cb.Y, S(16), cb.Height), copied ? p.Success : Anim.Blend(p.TextDim, p.Accent, hc), Theme.GlyphSmall);
-                    gx += S(22);
-                }
-                TextDraw.DrawText(g, copied ? L.T("Скопировано", "Copied") : L.T("Копировать", "Copy"), Font, new Rectangle(gx, cb.Y, cb.Right - gx - S(6), cb.Height), copied ? p.Success : p.Text, TextLeft);
+                Signs.Caption(g, cb, copied ? "@check" : "@copy", copied ? L.T("Скопировано", "Copied") : L.T("Копировать", "Copy"), Font,
+                    copied ? p.Success : p.Text, copied ? p.Success : Anim.Blend(p.TextDim, p.Accent, hc));
             }
             if (!b.Open.IsEmpty)
             {
@@ -538,13 +677,13 @@ namespace DriveUp
                 Theme.FillRound(g, Anim.Blend(p.SurfaceAlt, p.Hover, ho), ob, S(6));
                 using (var path = Theme.RoundRect(new RectangleF(ob.X + 0.5f, ob.Y + 0.5f, ob.Width - 1, ob.Height - 1), S(6)))
                 using (var pen = new Pen(Anim.Blend(p.Border, p.Accent, ho * 0.6f))) g.DrawPath(pen, path);
-                int gx = ob.X + S(12);
-                if (Theme.HasGlyphs)
-                {
-                    DrawGlyph(g, "\uE8A7", new Rectangle(gx, ob.Y, S(16), ob.Height), Anim.Blend(p.TextDim, p.Accent, 0.4f + 0.6f * ho), Theme.GlyphSmall);
-                    gx += S(24);
-                }
-                TextDraw.DrawText(g, L.T("Открыть", "Open"), Font, new Rectangle(gx, ob.Y, ob.Right - gx - S(6), ob.Height), p.Text, TextLeft);
+                Signs.Caption(g, ob, "@open", L.T("Открыть", "Open"), Font, p.Text, Anim.Blend(p.TextDim, p.Accent, 0.4f + 0.6f * ho));
+            }
+            if (FocusRing && keyed != null && keyed != "back" && keyed.Substring(4) == index.ToString())
+            {
+                var fr = RectOf(keyed);
+                fr.Inflate(S(3), S(3));
+                DrawFocus(g, fr, S(8));
             }
         }
 

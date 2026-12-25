@@ -15,9 +15,10 @@ namespace DriveUp
         readonly Panel root = new BufferedPanel(), header = new BufferedPanel(), content = new BufferedPanel();
         readonly Panel pageHost = new BufferedPanel(), footer = new BufferedPanel();
         readonly TabBar tabBar = new TabBar();
-        readonly Segmented themeSwitch;
-        readonly FlatButton btnLang, btnJournal, btnStop;
-        readonly ToolTip tip = new ToolTip();
+        readonly FlatButton btnStop, btnNotice;
+        readonly MenuButton btnMenu = new MenuButton();
+        readonly MenuPanel menu = new MenuPanel();
+        readonly SoftTip tip = new SoftTip();
         readonly TaskBar taskBar = new TaskBar();
         /// <summary>Running jobs, oldest first: the footer shows the newest.</summary>
         readonly List<Activity> tasks = new List<Activity>();
@@ -26,7 +27,7 @@ namespace DriveUp
         /// <summary>When the bar's run started: a long one that ends in the background flashes the taskbar button.</summary>
         DateTime runSince;
         readonly System.Windows.Forms.Timer footerTimer = new System.Windows.Forms.Timer { Interval = 200 };
-        readonly StatusText status = new StatusText();
+        readonly StatusLine status = new StatusLine();
         readonly Toast toast = new Toast();
         readonly UpdatesPage updatesPage;
         readonly DevicesPage devicesPage;
@@ -36,8 +37,7 @@ namespace DriveUp
         readonly Page[] pages;
         int currentTab;
         int titleWidth;
-        string[] themeTexts = { "", "" };
-        bool compactTheme, instantTab;
+        bool instantTab;
         /// <summary>Closing was asked for while Windows Update installed: the window closes once it has stopped.</summary>
         bool closing;
         DateTime closingAt;
@@ -54,31 +54,39 @@ namespace DriveUp
             Font = Theme.UiFont;
             AutoScaleMode = AutoScaleMode.None;
             StartPosition = FormStartPosition.CenterScreen;
-            ClientSize = new Size(S(1180), S(720));
-            MinimumSize = new Size(S(980), S(620));
+            // Never larger than the screen (1080p at 150 %, a 1366×768 laptop): the footer would be under the taskbar.
+            var room = Screen.FromPoint(MousePosition).WorkingArea.Size;
+            var frame = SizeFromClientSize(Size.Empty);
+            ClientSize = new Size(Math.Min(S(1180), room.Width - frame.Width), Math.Min(S(720), room.Height - frame.Height));
+            MinimumSize = new Size(Math.Min(S(900), room.Width), Math.Min(S(580), room.Height));
             KeyPreview = true;
             DoubleBuffered = true;
+            // One paint buffer for everything, as large as the screen. The default (225 x 96) made every larger control
+            // create and free a picture of its own size on every frame: megabytes sixty times a second.
+            FitBuffer();
             Icon = Logo.AppIcon;
             Opacity = 0;
 
-            // ----- header: brand, tabs, language and theme switches -----
+            // ----- header: brand, tabs, menu -----
             header.Dock = DockStyle.Top;
-            header.Height = S(60);
+            header.Height = S(56);
             header.Paint += PaintHeader;
             tabBar.Height = header.Height;
-            tabBar.AddTab("", "\uE895");
-            tabBar.AddTab("", "\uE7F8");
-            tabBar.AddTab("", "\uE896");
-            tabBar.AddTab("", "\uE74E");
-            tabBar.AddTab("", "\uEC4A");
+            tabBar.AddTab("", "@sync");
+            tabBar.AddTab("", "@laptop");
+            tabBar.AddTab("", "@download");
+            tabBar.AddTab("", "@save");
+            tabBar.AddTab("", "@gauge");
             tabBar.SelectedIndexChanged += (s, e) => OnTabChanged();
-            themeSwitch = new Segmented(new[] { "", "" }, new[] { "\uE708", "\uE706" }, Theme.Current.IsDark ? 0 : 1);
-            themeSwitch.SelectedIndexChanged += (s, e) => OnThemeChanged();
-            btnLang = new FlatButton("", "\uE774");
-            btnLang.Click += (s, e) => OnLanguageClick();
+            // What is fetched, what the computer has, how it is set.
+            tabBar.Arrange(new[] { 0, 2 }, new[] { 1, 3 }, new[] { 4 });
+            btnMenu.Click += (s, e) => ShowMenu();
+            menu.Rows = MenuRows;
+            menu.Button = btnMenu;
+            menu.Room = () => new Rectangle(Side + S(12), header.Bottom + S(2), Math.Max(S(300), header.Width - Side * 2 - S(24)), root.ClientSize.Height - header.Bottom - S(12));
+            menu.Closed += () => btnMenu.Open = false;
             header.Controls.Add(tabBar);
-            header.Controls.Add(btnLang);
-            header.Controls.Add(themeSwitch);
+            header.Controls.Add(btnMenu);
             header.Resize += (s, e) => LayoutHeader();
 
             // ----- pages: not docked (docking skips hidden controls); sized by hand -----
@@ -94,31 +102,31 @@ namespace DriveUp
                 pageHost.Controls.Add(p);
             }
             pageHost.Dock = DockStyle.Fill;
-            pageHost.Resize += (s, e) =>
-            {
-                foreach (var p in pages) p.Bounds = pageHost.ClientRectangle;
-            };
+            pageHost.Resize += (s, e) => PlacePages();
             content.Dock = DockStyle.Fill;
             content.Controls.Add(pageHost);
 
             // ----- footer -----
             footer.Dock = DockStyle.Bottom;
-            footer.Height = S(40);
+            footer.Height = S(FooterH);
             status.SetBounds(S(18), 0, S(700), footer.Height);
-            // The job line: each step shows at least 0.7 s and drifts into place, never blinks.
-            status.MinShowMs = 700;
-            status.Slide = true;
-            btnJournal = new FlatButton("", "\uE81C", ButtonKind.Ghost);
-            btnJournal.SetBaseHeight(32);
-            btnJournal.Click += (s, e) => JournalForm.ShowFor(this);
+            // What waits for the person: a restart, a sign-in to the proxy.
+            btnNotice = new FlatButton("", "@refresh", ButtonKind.Ghost);
+            btnNotice.SetBaseHeight(36);
+            btnNotice.Tint = () => Theme.Current.Warning;
+            btnNotice.Visible = false;
+            btnNotice.Click += (s, e) => NoticeClicked();
             footer.Controls.Add(status);
-            footer.Controls.Add(btnJournal);
-            taskBar.Size = new Size(S(150), S(24));
+            footer.Controls.Add(btnNotice);
+            taskBar.Size = new Size(S(150), S(28));
             taskBar.Source = () => Current;
             footer.Controls.Add(taskBar);
             // Stops the running job (a hung one too); shown only while that job can be stopped.
-            btnStop = new FlatButton("", "\uE711", ButtonKind.Ghost);
-            btnStop.SetBaseHeight(30);
+            taskBar.SeenChanged += LayoutFooter;
+            btnStop = new FlatButton("", "@close", ButtonKind.Danger);
+            btnStop.VisibleChanged += (s, e) => LayoutFooter();
+            btnStop.SetBaseHeight(36);
+            btnStop.Font = Theme.UiBold;
             btnStop.Visible = false;
             btnStop.Click += (s, e) =>
             {
@@ -130,6 +138,7 @@ namespace DriveUp
             footer.Resize += (s, e) => LayoutFooter();
             // The status line follows the running job's stage a few times a second; StatusText smooths the changes.
             footerTimer.Tick += (s, e) => UpdateStatus();
+            noticeTimer.Tick += (s, e) => CheckNotice();
 
             // Docking: later-added controls are docked first (outermost).
             root.Dock = DockStyle.Fill;
@@ -137,7 +146,9 @@ namespace DriveUp
             root.Controls.Add(footer);
             root.Controls.Add(header);
             root.Controls.Add(toast);
-            root.Resize += (s, e) => toast.Reposition(ToastAnchor());
+            root.Controls.Add(menu);
+            root.Resize += (s, e) => { toast.Reposition(ToastAnchor()); menu.Close(); };
+            Deactivate += (s, e) => menu.Close();
             Controls.Add(root);
 
             ApplyTheme();
@@ -146,13 +157,18 @@ namespace DriveUp
 
         public Form Window { get { return this; } }
 
+        static void FitBuffer()
+        {
+            BufferedGraphicsManager.Current.MaximumBuffer = new Size(SystemInformation.VirtualScreen.Width + 1, SystemInformation.VirtualScreen.Height + 1);
+        }
+
         void PaintHeader(object sender, PaintEventArgs e)
         {
             var g = e.Graphics;
-            int size = S(36);
-            Logo.DrawSharp(g, S(18), (header.Height - size) / 2, size);
+            int size = S(30);
+            Logo.DrawSharp(g, Side + S(18), (header.Height - size) / 2, size);
             const TextFormatFlags flags = TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding;
-            TextDraw.DrawText(g, "DriveUP", Theme.TitleFont, new Rectangle(S(64), 0, titleWidth, header.Height), Theme.Current.Text, flags);
+            TextDraw.DrawText(g, "DriveUP", Theme.TitleFont, new Rectangle(Side + S(58), 0, titleWidth, header.Height), Theme.Current.Text, flags);
         }
 
         // ---------- language ----------
@@ -171,16 +187,13 @@ namespace DriveUp
             tabBar.SetTabText(2, L.T("Установка", "Install"));
             tabBar.SetTabText(3, L.T("Резервные копии", "Backups"));
             tabBar.SetTabText(4, L.T("Оптимизация", "Tuning"));
-            themeTexts = new[] { L.T("Тёмная", "Dark"), L.T("Светлая", "Light") };
-            themeSwitch.SetTexts(themeTexts);
-            compactTheme = false;
-            tip.SetToolTip(themeSwitch, L.T("Тема оформления", "Theme"));
-            SetButton(btnLang, L.T("RU", "EN"));
-            tip.SetToolTip(btnLang, L.T("Язык интерфейса: русский. Switch to English", "Interface language: English. Переключить на русский"));
-            SetButton(btnJournal, L.T("Журнал", "Journal"));
+            btnMenu.Text = L.T("Меню", "Menu");
+            tip.SetToolTip(btnMenu, L.T("Язык, тема, журнал, настройки", "Language, theme, journal, settings"));
+            if (menu.IsOpen) menu.Refresh();
+            ShowNotice();
+            CheckNotice();   // (the reason is kept in the language it was read in)
             SetButton(btnStop, L.T("Прервать", "Stop"));
             tip.SetToolTip(btnStop, L.T("Остановить то, что выполняется сейчас (например, если зависло)", "Stop what is running now (for example, if it hangs)"));
-            tip.SetToolTip(btnJournal, L.T("Что DriveUP устанавливал, сохранял и удалял", "What DriveUP installed, saved and removed"));
             foreach (var p in pages) p.ApplyLanguage();
             LayoutHeader();
             LayoutFooter();
@@ -210,15 +223,141 @@ namespace DriveUp
             root.Invalidate(true);
         }
 
-        void OnThemeChanged()
+        void OnThemeClick()
         {
-            // Let the switch finish sliding, then cross-fade the whole window into the new palette.
-            Anim.Delay(280, () => Transition.CrossFade(root, () =>
+            Transition.CrossFade(root, () =>
             {
-                Theme.Current = themeSwitch.SelectedIndex == 0 ? Theme.Dark : Theme.Light;
+                Theme.Current = Theme.Current.IsDark ? Theme.Light : Theme.Dark;
                 Theme.Save();
                 ApplyTheme();
-            }, 380));
+            }, 340);
+        }
+
+        // ---------- the menu ----------
+
+        void SetSize(int size)
+        {
+            Settings.UiSize = size;
+            Settings.Save();
+            float z = ZoomFor(ClientSize);
+            if (Math.Abs(z - Theme.Zoom) > 0.001f)
+            {
+                Transition.FinishAll();
+                Grow(z);
+            }
+            if (size > 0 && z < size / 100f - 0.01f)
+                ShowToast(L.T("Крупнее в этом окне не помещается — увеличьте окно", "Larger does not fit this window — make it bigger"), ToastKind.Info);
+        }
+
+        void ShowData()
+        {
+            if (!DataForm.ShowFor(this)) return;
+            // Reset: everything on screen goes back to a new program's look.
+            L.Init();
+            Theme.Current = Theme.Dark;
+            ApplyTheme();
+            ApplyLanguage();
+            ApplyZoom(ZoomFor(ClientSize));
+            tunePage.SettingsReset();
+        }
+
+        static readonly int[] Sizes = { 0, 85, 100, 115, 130, 150 };
+
+        List<MenuRow> MenuRows()
+        {
+            Action save = () => Settings.Save();
+            var line = new MenuRow { Line = true };
+            return new List<MenuRow>
+            {
+                new MenuRow { Key = "lang", Glyph = "@globe", Text = L.T("Язык", "Language"), Options = new[] { "Русский", "English" }, Picked = () => L.En ? 1 : 0, Pick = i => OnLanguageClick() },
+                new MenuRow { Key = "theme", Glyph = Theme.Current.IsDark ? "@moon" : "@sun", Text = L.T("Тема", "Theme"), Options = new[] { L.T("Тёмная", "Dark"), L.T("Светлая", "Light") }, Picked = () => Theme.Current.IsDark ? 0 : 1, Pick = i => OnThemeClick() },
+                new MenuRow { Key = "size", Glyph = "@text", Text = L.T("Размер интерфейса, %", "Interface size, %"), Below = true, Options = Sizes.Select(z => z == 0 ? L.T("Авто", "Auto") : z.ToString()).ToArray(),
+                    Picked = () => Math.Max(0, Array.IndexOf(Sizes, Settings.UiSize)), Pick = i => SetSize(Sizes[i]) },
+                line,
+                new MenuRow { Key = "start", Glyph = "@sync", Text = L.T("Искать обновления при запуске", "Check for updates at start"), On = () => Settings.CheckOnStart, Do = () => { Settings.CheckOnStart = !Settings.CheckOnStart; save(); } },
+                new MenuRow { Key = "point", Glyph = "@shield", Text = L.T("Точка восстановления перед изменениями", "Restore point before changes"), On = () => Settings.RestorePoint, Do = () => { Settings.RestorePoint = !Settings.RestorePoint; save(); } },
+                new MenuRow { Key = "measure", Glyph = "@chart", Text = L.T("Сравнивать до и после оптимизации", "Compare before and after tuning"), On = () => Settings.TuneMeasure, Do = () => tunePage.SwitchMeasure() },
+                new MenuRow { Key = "track", Glyph = "@pulse", Text = L.T("Постоянное отслеживание датчиков", "Constant sensor tracking"), On = () => Settings.KeepSensors, Do = () => { Settings.KeepSensors = !Settings.KeepSensors; save(); tunePage.TrackingChanged(); } },
+                line,
+                new MenuRow { Key = "pc", Glyph = "@cpu", Text = L.T("Состояние ПК", "PC health"), Do = () => { OpenTab(4); tunePage.ShowPc(); } },
+                new MenuRow { Key = "folder", Glyph = "@folder", Text = L.T("Открыть папку копий", "Open the backup folder"), Do = () => backupPage.OpenBackupFolder() },
+                new MenuRow { Key = "move", Glyph = "@edit", Text = L.T("Изменить папку копий…", "Change the backup folder…"), Do = () => backupPage.ChangeFolder() },
+                new MenuRow { Key = "data", Glyph = "@history", Text = L.T("Журнал и данные", "Journal and data"), Do = ShowData },
+                line,
+                new MenuRow { Key = "news", Glyph = "@info", Text = L.T("Что нового в ", "What's new in ") + "DriveUP " + typeof(MainForm).Assembly.GetName().Version.ToString(3), Do = ShowNews },
+            };
+        }
+
+        /// <summary>What this version added and where to find it (some of it shows only when it is needed).</summary>
+        void ShowNews()
+        {
+            NewsForm.ShowFor(this);
+        }
+
+        void ShowMenu()
+        {
+            menu.Toggle();
+            btnMenu.Open = menu.IsOpen;
+        }
+
+        // ---------- what waits for the person (footer, amber) ----------
+
+        enum Notice { None, Restart, Proxy }
+        Notice notice;
+        string restartWhy;
+        bool noticeReading;
+        readonly System.Windows.Forms.Timer noticeTimer = new System.Windows.Forms.Timer { Interval = 60000 };
+
+        /// <summary>Looks (off the UI thread: a few registry reads) whether Windows waits for a restart.</summary>
+        void CheckNotice()
+        {
+            if (noticeReading || !IsHandleCreated || IsDisposed) return;
+            noticeReading = true;
+            System.Threading.ThreadPool.QueueUserWorkItem(_ =>
+            {
+                string why = PendingRestart.Reason();
+                try
+                {
+                    BeginInvoke((MethodInvoker)delegate
+                    {
+                        noticeReading = false;
+                        restartWhy = why;
+                        ShowNotice();
+                    });
+                }
+                catch (InvalidOperationException) { }
+            });
+        }
+
+        void ShowNotice()
+        {
+            var now = ProxyLogin.Needed ? Notice.Proxy : restartWhy != null ? Notice.Restart : Notice.None;
+            if (now != Notice.None)
+            {
+                btnNotice.Glyph = now == Notice.Proxy ? "@lock" : "@refresh";
+                SetButton(btnNotice, now == Notice.Proxy ? L.T("Войти на прокси", "Sign in to the proxy") : L.T("Нужна перезагрузка", "Restart needed"));
+                tip.SetToolTip(btnNotice, now == Notice.Proxy
+                    ? L.T("Прокси-сервер просит имя и пароль — без них DriveUP не выйдет в интернет", "The proxy asks for a name and password — without them DriveUP has no Internet access")
+                    : L.T("Windows ждёт перезагрузки: ", "Windows is waiting for a restart: ") + restartWhy);
+            }
+            bool show = now != Notice.None;
+            if (show != btnNotice.Visible)
+            {
+                btnNotice.Visible = show;
+                if (show) btnNotice.Appear();
+            }
+            notice = now;
+            LayoutFooter();
+        }
+
+        void NoticeClicked()
+        {
+            if (notice == Notice.Restart) Restart.Ask(this, null);
+            else if (notice == Notice.Proxy && ProxyLogin.Ask(Handle))
+            {
+                ShowNotice();
+                ShowToast(L.T("Имя и пароль запомнены до закрытия DriveUP. Повторите проверку", "Name and password kept until DriveUP closes. Check again"), ToastKind.Success);
+            }
         }
 
         // ---------- window lifetime ----------
@@ -238,6 +377,21 @@ namespace DriveUp
         {
             base.OnHandleCreated(e);
             Theme.ApplyTitleBar(Handle);
+            // How a second start finds this window (its file may have another name).
+            SetProp(Handle, Program.WindowMark, (IntPtr)1);
+        }
+
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+        static extern bool SetProp(IntPtr window, string name, IntPtr value);
+
+        [DllImport("user32.dll")]
+        static extern bool ShowWindow(IntPtr window, int how);
+
+        /// <summary>Brings the window up from the taskbar the way it was: a maximised one stays maximised.</summary>
+        void Unminimise()
+        {
+            if (WindowState == FormWindowState.Minimized) ShowWindow(Handle, 9 /* SW_RESTORE */);
+            Activate();
         }
 
         protected override void OnShown(EventArgs e)
@@ -259,15 +413,37 @@ namespace DriveUp
             // The other tabs load quietly once the window has settled, so they open ready.
             Anim.Delay(1500, () => devicesPage.Preload());
             Anim.Delay(2600, () => backupPage.Preload());
+            Anim.Delay(3700, () => tunePage.Preload());
+            Anim.Delay(1200, CheckNotice);
+            noticeTimer.Start();
+        }
+
+        /// <summary>
+        /// Every tab is built and painted once off-screen before the window shows: on the first visit that work
+        /// (window handles, code compiled on first use) held the switch for a tenth of a second.
+        /// </summary>
+        void Warm()
+        {
+            foreach (var p in pages)
+            {
+                if (p.Visible) continue;
+                Fresh(p);
+                p.SendToBack();
+                p.Visible = true;
+                var picture = GdiBitmap.Snap(p);
+                if (picture != null) picture.Dispose();
+                p.Visible = false;
+            }
         }
 
         void FadeIn(Action done = null)
         {
+            Warm();
             // The first opacity change composes the layered window once, which is slow: pay for it
             // (and for the first paint) before the clock starts.
-            Opacity = 0.01;
+            WindowFx.Fade(this, 0.01);
             WindowFx.PaintNow(this);
-            Anim.Run(this, 280, t => Opacity = 0.01 + 0.99 * t, () =>
+            Anim.Run(this, 230, t => WindowFx.Fade(this, 0.01 + 0.99 * t), () =>
             {
                 WindowFx.EndFade(this);
                 if (done != null) done();
@@ -276,6 +452,8 @@ namespace DriveUp
 
         protected override void OnFormClosing(FormClosingEventArgs e)
         {
+            // The stress test changes nothing: it just ends.
+            tunePage.StopTest();
             if (e.CloseReason == CloseReason.UserClosing && OperationRunning && updatesPage.Installing && !installPage.Installing && !backupPage.Working
                 && !tunePage.Working
                 )
@@ -293,7 +471,7 @@ namespace DriveUp
                 if (ThemedDialog.Confirm(this, L.T("Прервать установку?", "Stop the install?"),
                         L.T("Windows Update ещё скачивает или устанавливает драйверы. Прервать и закрыть окно?\nДрайвер, который ставится прямо сейчас, Windows доустановит или откатит сама.",
                             "Windows Update is still downloading or installing drivers. Stop and close the window?\nThe driver being installed right now is finished or rolled back by Windows."),
-                        L.T("Прервать и закрыть", "Stop and close"), "\uE711", true))
+                        L.T("Прервать и закрыть", "Stop and close"), "@close", true))
                 {
                     closing = true;
                     closingAt = DateTime.UtcNow;
@@ -304,7 +482,8 @@ namespace DriveUp
                     wait.Tick += (s, a) =>
                     {
                         if (IsDisposed) { wait.Dispose(); return; }
-                        if (OperationRunning) return;
+                        // An open dialog would refuse the closing of its owner.
+                        if (OperationRunning || DialogOpen) return;
                         wait.Dispose();
                         Close();
                     };
@@ -329,34 +508,52 @@ namespace DriveUp
         {
             get
             {
-                if (tunePage.Working || Runtimes.Busy) return true;
+                if (tunePage.Working || Runtimes.Busy || SensorDriver.Busy) return true;
                 return updatesPage.Installing || installPage.Installing || backupPage.Working;
             }
         }
 
         public bool CanStartOperation()
         {
-            if (!OperationRunning) return true;
+            if (tunePage.Testing)
+            {
+                ShowToast(L.T("Идёт стресс-тест — остановите его или дождитесь конца", "The stress test is running — stop it or wait for it to end"), ToastKind.Info);
+                return false;
+            }
+            if (!OperationRunning)
+            {
+                if (!Abandoned.Any) return true;
+                // An install DriveUP gave up waiting for still runs in Windows: a second one on top could break both.
+                ShowToast(L.T("Прерванная установка ещё не закончилась в Windows. Подождите или перезагрузите компьютер", "The stopped install has not finished in Windows yet. Wait, or restart the computer"), ToastKind.Info);
+                return false;
+            }
             ShowToast(L.T("Дождитесь окончания текущей операции", "Wait until the current operation finishes"), ToastKind.Info);
             return false;
         }
 
         protected override void OnFormClosed(FormClosedEventArgs e)
         {
+            noticeTimer.Stop();
+            Downloads.CancelAll(1500);
+            installPage.StopReading(3000);
             InfFiles.CleanTemp();
             base.OnFormClosed(e);
         }
 
+        /// <summary>A dialog holds this window: Windows switches it off, and Enabled does not know of it.</summary>
+        bool DialogOpen { get { return IsHandleCreated && !IsWindowEnabled(Handle); } }
+        [DllImport("user32.dll")] static extern bool IsWindowEnabled(IntPtr h);
+
         void TakePaths(string[] given)
         {
             if (IsDisposed) return;
-            if (!Enabled)
+            if (DialogOpen)
             {
                 // A modal dialog is open: try again once it is closed.
                 var later = new System.Windows.Forms.Timer { Interval = 500 };
                 later.Tick += (s, e) =>
                 {
-                    if (!IsDisposed && !Enabled) return;
+                    if (!IsDisposed && DialogOpen) return;
                     later.Dispose();
                     if (!IsDisposed) TakePaths(given);
                 };
@@ -365,14 +562,13 @@ namespace DriveUp
             }
             var th = new System.Threading.Thread(() =>
             {
-                var paths = given.Where(x => { try { return File.Exists(x) || Directory.Exists(x); } catch { return false; } }).ToArray();
+                var paths = given.Select(UserShell.Unmapped).Where(x => { try { return File.Exists(x) || Directory.Exists(x); } catch { return false; } }).ToArray();
                 if (paths.Length == 0) return;
                 try
                 {
                     BeginInvoke((MethodInvoker)delegate
                     {
-                        if (WindowState == FormWindowState.Minimized) WindowState = FormWindowState.Normal;
-                        Activate();
+                        Unminimise();
                         InstallFrom(paths);
                     });
                 }
@@ -405,11 +601,11 @@ namespace DriveUp
                 }
                 catch { }
             }
+            if (m.Msg == 0x7E /* WM_DISPLAYCHANGE */) { FitBuffer(); FitZoom(); }
             if (m.Msg == ShowMessage && ShowMessage != 0)
             {
                 // wParam 1..4 also opens that tab (DriveUP.exe /tab:N on a running instance).
-                if (WindowState == FormWindowState.Minimized) WindowState = FormWindowState.Normal;
-                Activate();
+                Unminimise();
                 int tab = m.WParam.ToInt32();
                 if (tab >= 1 && tab <= pages.Length) tabBar.SelectedIndex = tab - 1;
                 return;
@@ -420,48 +616,174 @@ namespace DriveUp
         // ---------- layout ----------
 
         /// <summary>
-        /// The interface grows with the window: zoom 1 at the default size, up to Theme.MaxZoom
-        /// (a maximized window on a 1080p screen gets about 1.4). Steps of 0.1 with a little
-        /// hysteresis, so dragging the border does not flip back and forth between two steps.
+        /// Free space at either side: on a wide window the content stays a column of a comfortable width in the middle,
+        /// with the header and the footer in line with it.
+        /// </summary>
+        int Side { get { return Math.Max(0, (root.ClientSize.Width - S(2200)) / 2); } }
+
+        void PlacePages()
+        {
+            var r = pageHost.ClientRectangle;
+            r.Inflate(-Side, 0);
+            foreach (var p in pages) if (p.Visible || !Page.Dragged && !Page.Jump) p.Bounds = r;
+        }
+
+        /// <summary>
+        /// The size picked in the menu, as long as the layout fits the window at it. Otherwise it follows the window: a full
+        /// screen decides how large the letters get (Full HD 1.15, 2K 1.35), and a window
+        /// of medium size already has them, as soon as the whole layout fits it at that size. Only a small one goes down
+        /// to 1. In steps of a hundredth: the interface grows with the border that is dragged, there is nothing left to
+        /// change when it is let go.
         /// </summary>
         float ZoomFor(Size client)
         {
-            float raw = Math.Min(client.Width / (1180f * Theme.Dpi), client.Height / (720f * Theme.Dpi));
-            float step = (float)Math.Floor(raw * 10 + 0.0001f) / 10;
-            step = Math.Max(1f, Math.Min(Theme.MaxZoom, step));
-            float now = Theme.Zoom;
-            if (step > now && raw < step + 0.02f && step - now < 0.11f) return now;
-            if (step < now && raw > now - 0.03f) return now;
-            return step;
+            float fit = Math.Min(client.Width / (900f * Theme.Dpi), client.Height / (560f * Theme.Dpi));
+            if (Settings.UiSize > 0) return Math.Max(Theme.MinZoom, Math.Min(Settings.UiSize / 100f, Math.Max(1f, Down(fit))));
+            var screen = Screen.FromControl(this).WorkingArea.Size;
+            float full = 1 + (Math.Min(Math.Max(client.Width, screen.Width) / (1180f * Theme.Dpi), Math.Max(client.Height, screen.Height - 31 * Theme.Dpi) / (720f * Theme.Dpi)) - 1) * 0.42f;
+            // (So wide, 640 high: the columns of every page side by side, nothing folded.)
+            float raw = Math.Min(full, Math.Min(client.Width / (TunePage.Broad * Theme.Dpi), client.Height / (640f * Theme.Dpi)));
+            return Math.Max(1f, Math.Min(1.35f, Down(raw)));
         }
 
+        static float Down(float zoom) { return (float)Math.Floor(zoom * 100 + 0.001f) / 100; }
+
+        protected override void OnResizeBegin(EventArgs e) { base.OnResizeBegin(e); Page.Dragged = true; }
+
+        /// <summary>
+        /// The size of the letters and the places change in one go, and what comes out is put on the screen as one picture:
+        /// while the border is dragged, and when the window goes to the whole screen and back.
+        /// </summary>
         protected override void OnResize(EventArgs e)
         {
-            base.OnResize(e);
+            if (pages == null || !IsHandleCreated || WindowState == FormWindowState.Minimized || ClientSize.Width < 10) { base.OnResize(e); return; }
+            bool jump = !Page.Dragged, seen = Visible && Opacity > 0;
+            if (jump && ClientSize == sized) { base.OnResize(e); return; }
+            sized = ClientSize;
+            Page.Jump = jump;
+            if (seen) Redraw(root, false);
+            try
+            {
+                bool zoomed = BeginZoom(ZoomFor(ClientSize));
+                base.OnResize(e);
+                if (zoomed) EndZoom();
+            }
+            finally { if (seen) Redraw(root, true); }
+            if (seen) Present();
+            Page.Jump = false;
+            if (jump) RestLater();
+        }
+
+        /// <summary>The size laid out last (back from the taskbar there is nothing to do).</summary>
+        Size sized;
+
+        [DllImport("user32.dll")] static extern IntPtr SendMessage(IntPtr h, int m, IntPtr w, IntPtr l);
+        [DllImport("user32.dll")] static extern IntPtr GetDCEx(IntPtr h, IntPtr region, uint flags);
+        [DllImport("user32.dll")] static extern int ReleaseDC(IntPtr h, IntPtr dc);
+        [DllImport("user32.dll")] static extern bool RedrawWindow(IntPtr h, IntPtr rect, IntPtr region, uint flags);
+
+        static void Redraw(Control c, bool on) { SendMessage(c.Handle, 0x0B /* WM_SETREDRAW */, (IntPtr)(on ? 1 : 0), IntPtr.Zero); }
+
+        /// <summary>
+        /// The whole window drawn aside, then shown at once. (Left to themselves some thirty controls paint one after
+        /// another, and between two refreshes of the screen half of them stand where they were.)
+        /// </summary>
+        void Present()
+        {
+            using (var b = GdiBitmap.Snap(root))
+            {
+                IntPtr dc = b == null ? IntPtr.Zero : GetDCEx(root.Handle, IntPtr.Zero, 0x2 /* DCX_CACHE: over the children as well */);
+                if (dc == IntPtr.Zero) { root.Invalidate(true); return; }
+                GdiBitmap.BitBlt(dc, 0, 0, b.Size.Width, b.Size.Height, b.Dc, 0, 0, GdiBitmap.SRCCOPY);
+                ReleaseDC(root.Handle, dc);
+            }
+            RedrawWindow(root.Handle, IntPtr.Zero, IntPtr.Zero, 0x0008 | 0x0020 | 0x0080 /* valid, nothing to erase, all children */);
+        }
+
+        /// <summary>(Moved to another screen without a new size: that one may be larger.)</summary>
+        protected override void OnResizeEnd(EventArgs e)
+        {
+            base.OnResizeEnd(e);
+            Page.Dragged = false;
+            foreach (var p in pages) if (p.Visible) p.Fit();
+            FitZoom(true);
+            RestLater();
+        }
+
+        /// <summary>What is not in sight is laid out once the window stands. (A tab opened earlier: then.)</summary>
+        void RestLater()
+        {
+            Anim.Run(restKey, 320, t => { }, () =>
+            {
+                if (Page.Dragged || IsDisposed) return;
+                foreach (var p in pages) Fresh(p);
+                PlacePages();
+                foreach (var p in pages) { p.Rest(); p.Fit(); }
+            }, t => t);
+        }
+
+        readonly object restKey = new object();
+
+        /// <summary>The size for this window, now. softly: the old size grows or shrinks into it.</summary>
+        void FitZoom(bool softly = false)
+        {
             if (WindowState == FormWindowState.Minimized || ClientSize.Width < 10 || pages == null) return;
             float z = ZoomFor(ClientSize);
-            if (Math.Abs(z - Theme.Zoom) > 0.001f) ApplyZoom(z);
+            if (Math.Abs(z - Theme.Zoom) <= 0.001f) return;
+            if (!softly) { ApplyZoom(z); return; }
+            Transition.FinishAll();
+            Grow(z);
+        }
+
+        /// <summary>The same window with larger or smaller letters: everything grows into it.</summary>
+        void Grow(float zoom)
+        {
+            float was = Theme.Zoom;
+            Transition.Reflow(root, () => ApplyZoom(zoom, true), () => Theme.Zoom / was, () => new Rectangle(header.Left, header.Top, tabBar.Left, header.Height));
         }
 
         /// <summary>Switches every control to the new zoom: fonts, sizes, then the layout.</summary>
-        void ApplyZoom(float zoom)
+        /// <param name="fading">A picture of the whole window is over it: that one is to stay.</param>
+        void ApplyZoom(float zoom, bool fading = false)
         {
-            if (!Theme.SetZoom(zoom)) return;
+            Page.Jump = true;
+            if (BeginZoom(zoom, fading)) { EndZoom(); RestLater(); }
+            Page.Jump = false;
+        }
+
+        /// <summary>Fonts and sizes of what is in sight; nothing is placed yet.</summary>
+        bool BeginZoom(float zoom, bool fading = false)
+        {
+            if (!Theme.SetZoom(zoom)) return false;
             // Running transitions hold pictures of the old layout.
-            Transition.FinishAll();
+            if (!fading) Transition.FinishAll();
             root.SuspendLayout();
-            Rescale(root);
-            header.Height = S(60);
+            foreach (Control c in new Control[] { header, footer, toast, menu }) Rescale(c);
+            foreach (var p in pages) if (p.Visible) Rescale(p);
+            header.Height = S(56);
             tabBar.Height = header.Height;
-            taskBar.Size = new Size(S(150), S(24));
-            footer.Height = S(40);
+            footer.Height = S(FooterH);
+            return true;
+        }
+
+        void EndZoom()
+        {
             root.ResumeLayout(true);
-            foreach (var p in pages) p.Bounds = pageHost.ClientRectangle;
+            PlacePages();
             LayoutHeader();
             LayoutFooter();
-            foreach (var p in pages) p.ApplyScale();
+            foreach (var p in pages) if (p.Visible) { p.ApplyScale(); p.Scaled = Theme.Zoom; }
             toast.Reposition(ToastAnchor());
             root.Invalidate(true);
+        }
+
+        /// <summary>A page that was out of sight while the size changed gets it now.</summary>
+        static void Fresh(Page p)
+        {
+            if (p.Scaled == Theme.Zoom) return;
+            p.Scaled = Theme.Zoom;
+            Rescale(p);
+            p.ApplyScale();
         }
 
         static void Rescale(Control c)
@@ -476,34 +798,46 @@ namespace DriveUp
         void LayoutHeader()
         {
             titleWidth = TextDraw.MeasureText("DriveUP", Theme.TitleFont, Size.Empty, TextFormatFlags.NoPadding).Width + S(4);
-            tabBar.Location = new Point(S(64) + titleWidth + S(28), 0);
-            // Narrow window: the theme switch keeps only its icons so nothing overlaps the tabs.
-            bool compact = header.Width < tabBar.Right + S(24) + btnLang.Width + S(8) + themeSwitch.Width + S(16) + (compactTheme ? S(200) : 0);
-            if (compact != compactTheme)
+            tabBar.Location = new Point(Side + S(58) + titleWidth + S(20), 0);
+            // The tabs are written like the modes in "Tuning". A narrow window: first the menu's word goes, then the
+            // names get smaller, then they become icons. Nothing overlaps.
+            int right = header.Width - Side - S(16), room = 0;
+            foreach (var letters in new[] { Theme.LeadBold, Theme.UiBold })
             {
-                compactTheme = compact;
-                themeSwitch.SetTexts(compact ? new[] { "", "" } : themeTexts);
+                tabBar.Write(letters);
+                btnMenu.Write(letters);
+                btnMenu.Compact = tabBar.Left + tabBar.FullWidth + S(24) > right - btnMenu.FullWidth;
+                btnMenu.Location = new Point(right - btnMenu.Width, (header.Height - btnMenu.Height) / 2);
+                room = btnMenu.Left - S(24) - tabBar.Left;
+                if (tabBar.FullWidth <= room) break;
             }
-            int y = (header.Height - themeSwitch.Height) / 2;
-            themeSwitch.Location = new Point(header.Width - themeSwitch.Width - S(16), y);
-            btnLang.Location = new Point(themeSwitch.Left - btnLang.Width - S(8), y);
+            tabBar.Compact = tabBar.FullWidth > room;
+            tabBar.Span = room;
             header.Invalidate();
         }
 
         void LayoutFooter()
         {
-            status.SetBounds(S(18), 0, status.Width, footer.Height);
-            btnJournal.Location = new Point(footer.Width - btnJournal.Width - S(16), (footer.Height - btnJournal.Height) / 2);
-            // The bar sits just left of the Journal button, the stop button left of it: the status line keeps its
-            // width whether they show or not, so its text never jumps.
-            taskBar.Location = new Point(btnJournal.Left - S(14) - taskBar.Width, (footer.Height - taskBar.Height) / 2);
-            btnStop.Location = new Point(taskBar.Left - S(8) - btnStop.Width, (footer.Height - btnStop.Height) / 2);
-            status.Width = Math.Max(S(100), btnStop.Left - status.Left - S(12));
+            status.SetBounds(Side + S(18), 0, status.Width, footer.Height);
+            int right = footer.Width - Side - S(18);
+            if (btnNotice.Visible)
+            {
+                btnNotice.Location = new Point(footer.Width - Side - btnNotice.Width - S(10), (footer.Height - btnNotice.Height) / 2);
+                right = btnNotice.Left - S(10);
+            }
+            // The bar at the right, the stop button left of it: the status line keeps its width whether they show
+            // or not, so its text never jumps.
+            // Long enough to see it move, short enough to leave the words their half.
+            taskBar.Size = new Size(Math.Max(S(150), Math.Min(S(420), (right - status.Left) * 3 / 10)), S(28));
+            taskBar.Location = new Point(right - taskBar.Width, (footer.Height - taskBar.Height) / 2);
+            btnStop.Location = new Point(taskBar.Left - S(16) - btnStop.Width, (footer.Height - btnStop.Height) / 2);
+            // Nothing runs: the line has the whole footer (a change of its width moves no word, it starts at the left).
+            status.Width = Math.Max(S(100), (taskBar.Seen || btnStop.Visible ? btnStop.Left - S(12) : right) - status.Left);
         }
 
         Point ToastAnchor()
         {
-            return new Point(root.ClientSize.Width - S(28), footer.Top - S(14));
+            return new Point(root.ClientSize.Width - Side - S(28), footer.Top - S(14));
         }
 
         public void ShowToast(string text, ToastKind kind)
@@ -521,20 +855,28 @@ namespace DriveUp
             }
         }
 
+        const int FooterH = 52;
+        string lastJob;
+        double jobSeen;
+        int statusTab = -1;
+
         public void UpdateStatus()
         {
             if (pages == null) return;
             // What runs now, whichever tab it belongs to; otherwise the open tab's own line.
             var cur = Current;
-            string text = cur != null ? cur.Text : null;
-            status.SetText(text ?? pages[tabBar.SelectedIndex].Status);
+            // A job of a moment (the settings are read again) is not announced, and between two steps the last one's words stay.
+            bool worth = cur != null && (cur.CancelAsked || Anim.Now - cur.Began > TaskBar.Short);
+            if (worth && cur.Text != null) { lastJob = cur.Text; jobSeen = Anim.Now; }
+            bool after = lastJob != null && Anim.Now - jobSeen < 900;
+            bool other = statusTab != tabBar.SelectedIndex;
+            statusTab = tabBar.SelectedIndex;
+            status.SetText(after ? lastJob : pages[tabBar.SelectedIndex].Status, other && !after);
             if (cur != null) Taskbar.Progress(this, cur.Value);
-            bool stop = cur != null && cur.CanCancel;
-            if (stop != btnStop.Visible)
-            {
-                btnStop.Visible = stop;
-                if (stop) btnStop.Appear();
-            }
+            if (ProxyLogin.Needed != (notice == Notice.Proxy)) ShowNotice();
+            bool stop = worth && cur.CanCancel;
+            if (stop && (!btnStop.Visible || btnStop.Leaving)) btnStop.Appear();
+            else if (!stop) btnStop.Vanish();
         }
 
         public Activity BeginTask(string text, int stages = 1, int expectMs = 15000, Func<bool> cancel = null, bool quiet = false)
@@ -581,17 +923,16 @@ namespace DriveUp
                 else Taskbar.Progress(this, -1);
                 if (!runStopped && DateTime.UtcNow - runSince > TimeSpan.FromSeconds(10)) Taskbar.Flash(this);
                 runFailed = runStopped = false;
+                CheckNotice();
             }
             if (tasks.Count == 0)
             {
                 KeepAwake.Set(false);
                 footerTimer.Stop();
+                Anim.Delay(950, () => { if (!IsDisposed) UpdateStatus(); });
             }
             UpdateStatus();
         }
-
-        /// <summary>Something is running (a check, a download, an install…).</summary>
-        public bool Busy { get { return tasks.Count > 0; } }
 
         public void ShowDevices(bool attention)
         {
@@ -607,6 +948,7 @@ namespace DriveUp
 
         public void OpenTab(int index)
         {
+            menu.Close();
             if (tabBar.SelectedIndex != index) tabBar.SelectedIndex = index;
         }
 
@@ -615,16 +957,16 @@ namespace DriveUp
         void OnTabChanged()
         {
             int idx = tabBar.SelectedIndex;
-            int dir = idx > currentTab ? 1 : -1;
             currentTab = idx;
             Action show = () =>
             {
+                Fresh(pages[idx]);
+                PlacePages();
                 for (int i = 0; i < pages.Length; i++) pages[i].Visible = i == idx;
             };
             if (instantTab) show();
-            // A little longer and a shorter slide, settling gently (quartic ease-out): calmer than before.
-            // The tab underline (TabBar) slides for the same 320 ms.
-            else Transition.CrossFade(pageHost, show, 320, dir * S(28), t => { float u = 1 - t; return 1 - u * u * u * u; });
+            // (The tab underline slides for as long.)
+            else Transition.Through(pageHost, show, tabBar.Side, true);
             pages[idx].Activate();
             UpdateStatus();
         }
@@ -637,7 +979,7 @@ namespace DriveUp
             else if (e.KeyCode == Keys.O && e.Control) { OpenTab(2); e.Handled = true; }
             else if (e.Control && e.KeyCode >= Keys.D1 && e.KeyCode < Keys.D1 + pages.Length)
             {
-                tabBar.SelectedIndex = e.KeyCode - Keys.D1;
+                OpenTab(tabBar.At(e.KeyCode - Keys.D1));
                 e.Handled = true;
             }
         }

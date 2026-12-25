@@ -16,6 +16,8 @@ namespace DriveUp
         public long Size = -1;
         public Device Device;
         public bool Checked = true;
+        /// <summary>Older by date than what the device runs on: shown, but not ticked by itself.</summary>
+        public bool Older;
         /// <summary>Text shown while installing ("downloading…", "installed", an error).</summary>
         public string Status = "";
         public bool Installed, Failed;
@@ -90,7 +92,24 @@ namespace DriveUp
         public static void RequestAbort() { abort = true; }
 
         /// <summary>Called on the UI thread before an install starts: a stop asked for after this point is kept.</summary>
-        public static void ResetAbort() { abort = false; }
+        public static void ResetAbort() { abort = LeftInstalling = false; }
+
+        /// <summary>The last install was left (stopped, or past its time) while Windows Update was still putting drivers in place.</summary>
+        public static volatile bool LeftInstalling;
+
+        /// <summary>Nobody waits for this job any more, but as long as it runs no other install or removal may start.</summary>
+        static void LeaveBehind(dynamic job)
+        {
+            LeftInstalling = true;
+            var th = new Thread(() =>
+            {
+                // (A call that never returns keeps the thread alive: right, the agent is stuck then.)
+                try { while (!(bool)job.IsCompleted) Thread.Sleep(1000); } catch { }
+            }) { IsBackground = true, Name = "wu-left" };
+            th.SetApartmentState(ApartmentState.MTA);
+            th.Start();
+            Abandoned.Add(th);
+        }
 
         static Exception Cancelled() { return new OperationCanceledException(L.T("операция отменена", "the operation was cancelled")); }
 
@@ -200,6 +219,7 @@ namespace DriveUp
             searcher.Online = true;
             var cb = new WuCallbacks();
             dynamic job;
+            bool direct = true;
             try
             {
                 searcher.ServerSelection = 2;   // ssWindowsUpdate
@@ -210,11 +230,22 @@ namespace DriveUp
                 // Policy may forbid going to Windows Update directly: use whatever this PC is set up for. Only the
                 // setting-up falls back — a network or agent error during the search itself is reported as such
                 // (searching again on a WSUS server, which has no drivers, said "all up to date").
+                direct = false;
                 searcher = session.CreateUpdateSearcher();
                 searcher.Online = true;
                 job = searcher.BeginSearch(Criteria, cb, null);
             }
-            dynamic result = SearchAsync(searcher, job, run);
+            dynamic result;
+            try { result = SearchAsync(searcher, job, run); }
+            catch (COMException ex)
+            {
+                // The same refusal may come only with the answer: these codes mean policy and nothing else.
+                if (!direct || run.GiveUp || !RefusedByPolicy(ex.ErrorCode)) throw;
+                searcher = session.CreateUpdateSearcher();
+                searcher.Online = true;
+                job = searcher.BeginSearch(Criteria, cb, null);
+                result = SearchAsync(searcher, job, run);
+            }
             if (result == null) return null;   // given up: nobody waits for it any more
 
             // 4 = failed, 5 = aborted: not the same as "nothing found".
@@ -244,6 +275,33 @@ namespace DriveUp
             return list;
         }
 
+        /// <summary>Policy keeps this PC from going to Windows Update directly.</summary>
+        static bool RefusedByPolicy(int hr)
+        {
+            return (uint)hr == 0x8024500C /* WU_E_REDIRECTOR_CONNECT_POLICY */ || (uint)hr == 0x8024002E /* WU_E_WU_DISABLED */;
+        }
+
+        /// <summary>
+        /// Windows Update itself waits for a restart: it may refuse to install until then. Asked on a thread of its own
+        /// and for at most 3 seconds (a stuck agent must not freeze the window); no answer counts as "no".
+        /// </summary>
+        public static bool RestartPending()
+        {
+            bool pending = false;
+            var th = new Thread(() =>
+            {
+                try
+                {
+                    dynamic info = Activator.CreateInstance(Type.GetTypeFromProgID("Microsoft.Update.SystemInfo"));
+                    pending = (bool)info.RebootRequired;
+                }
+                catch { }
+            }) { IsBackground = true, Name = "wu-restart" };
+            th.SetApartmentState(ApartmentState.MTA);
+            th.Start();
+            return th.Join(3000) && pending;
+        }
+
         /// <summary>The search as a job, so that it can be aborted when the caller gives up (null then).</summary>
         static dynamic SearchAsync(dynamic searcher, dynamic job, SearchRun run)
         {
@@ -270,11 +328,11 @@ namespace DriveUp
             catch { return ""; }
         }
 
-        /// <summary>Titles look like "Intel - Display - 31.0.101.4502": the version is the last dotted number.</summary>
-        static string VersionFromTitle(string title)
+        /// <summary>Titles look like "Intel - Display - 31.0.101.4502": the version is the dotted number at the end ("802.11ac" is none).</summary>
+        public static string VersionFromTitle(string title)
         {
-            var m = Regex.Matches(title ?? "", @"\d+(\.\d+){1,3}");
-            return m.Count > 0 ? m[m.Count - 1].Value : "";
+            var m = Regex.Match(title ?? "", @"(?<![\d.])(\d+(?:\.\d+){1,3})\)?\s*$");
+            return m.Success && m.Groups[1].Value != "802.11" ? m.Groups[1].Value : "";
         }
 
         /// <summary>
@@ -374,11 +432,18 @@ namespace DriveUp
                     {
                         // Stopped or stuck: what the agent already installed stays installed (and may need a restart).
                         Finished(ijob, installing, result);
+                        LeaveBehind(ijob);
                         throw;
                     }
                     Thread.Sleep(150);
                 }
-                ires = installer.EndInstall(ijob);
+                try { ires = installer.EndInstall(ijob); }
+                catch
+                {
+                    // The agent died at the very end: what it already installed is still told (and may need a restart).
+                    Finished(ijob, installing, result);
+                    throw;
+                }
             }
             progress(1, 1, updates.Count - 1);
 
@@ -455,31 +520,16 @@ namespace DriveUp
                 case 0x8024401C:
                 case 0x80072EE2: return L.T("нет связи с Windows Update — проверьте интернет", "cannot reach Windows Update — check the Internet connection");
                 case 0x8024001E: return L.T("служба Windows Update останавливается — попробуйте ещё раз", "Windows Update is stopping — try again");
-                case 0x80240016: return L.T("Windows уже устанавливает другие обновления", "Windows is already installing other updates");
+                case 0x80240016: return L.T("Windows уже устанавливает другие обновления или ждёт перезагрузки — перезагрузите компьютер и попробуйте снова",
+                                           "Windows is already installing other updates or waits for a restart — restart the PC and try again");
                 case 0x8024000B: return L.T("операция отменена", "the operation was cancelled");
                 case 0x80070422: return L.T("служба Windows Update отключена", "the Windows Update service is disabled");
                 case 0x80244022:
                 case 0x8024401F: return L.T("сервер Windows Update недоступен — попробуйте позже", "the Windows Update server is unavailable — try later");
+                case 0x8024002E:
                 case 0x80240438:
                 case 0x8024500C: return L.T("доступ к Windows Update закрыт политикой", "access to Windows Update is blocked by policy");
                 default: return L.T("код ", "code ") + "0x" + ((uint)hr).ToString("X8", CultureInfo.InvariantCulture);
-            }
-        }
-
-        /// <summary>Windows Update is pointed at a WSUS server (in the local network: it works without the Internet).</summary>
-        public static bool UsesWsus
-        {
-            get
-            {
-                try
-                {
-                    using (var k = Microsoft.Win32.Registry.LocalMachine.OpenSubKey(@"SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate\AU"))
-                    {
-                        object v = k != null ? k.GetValue("UseWUServer") : null;
-                        return v is int && (int)v == 1;
-                    }
-                }
-                catch { return false; }
             }
         }
 

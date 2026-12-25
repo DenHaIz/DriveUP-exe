@@ -23,12 +23,19 @@ namespace DriveUp
             string board = pc.BoardProduct.Trim().ToLowerInvariant();
             if (!System.Text.RegularExpressions.Regex.IsMatch(board, "^[0-9a-f]{4}$")) return result;
             XmlDocument doc = null;
-            foreach (string release in Releases(board))
+            Exception failed = null;
+            foreach (string release in Releases(board, ex => failed = failed ?? ex))
             {
                 // A broken file (an error page with 200, a cut cab) must not end the whole check: try the next release.
                 try { doc = VendorCheck.CabXml(VendorCheck.GetBytes(Root + board + "/" + board + "_64_" + release + ".cab", null, 30000)); break; }
-                catch (Exception) { doc = null; }
+                catch (Exception ex)
+                {
+                    // No file for this board and release is an answer; anything else (a proxy, a time-out) is a failed check.
+                    int code = VendorCheck.HttpCode(ex);
+                    if (code != 404 && code != 403 && failed == null) failed = ex;
+                }
             }
+            if (doc == null && failed != null) throw failed;
             return doc == null ? result : Match(doc, devices);
         }
 
@@ -95,7 +102,7 @@ namespace DriveUp
         }
 
         /// <summary>This Windows release first, then the ones HP lists for the board (newest first).</summary>
-        static IEnumerable<string> Releases(string board)
+        static IEnumerable<string> Releases(string board, Action<Exception> failed)
         {
             string major = WindowsRelease.Is11 ? "11.0" : "10.0";
             string now = WindowsRelease.Name;
@@ -115,7 +122,7 @@ namespace DriveUp
                     }
                 }
             }
-            catch { }
+            catch (Exception ex) { failed(ex); }
             foreach (var rel in listed.Distinct().OrderByDescending(WindowsRelease.Key))
                 if (rel != now) yield return major + "." + rel;
         }
@@ -145,7 +152,7 @@ namespace DriveUp
             var index = VendorCheck.CabXml(VendorCheck.GetBytes(Host + "catalog/CatalogIndexPC.cab", null, 40000));
             string path = ModelPath(index, sku);
             if (string.IsNullOrEmpty(path) || path.Contains("..")) return result;
-            return Match(VendorCheck.CabXml(VendorCheck.GetBytes(Host + path.TrimStart('/'), null, 40000)), devices);
+            return Match(VendorCheck.CabXml(VendorCheck.GetBytes(Host + path.TrimStart('/'), null, 40000)), devices, pc);
         }
 
         /// <summary>The model catalog's path in the index for a system ID (SystemSKUNumber), or null.</summary>
@@ -162,8 +169,8 @@ namespace DriveUp
             return null;
         }
 
-        /// <summary>Newer drivers in a Dell model catalog for these devices (by PCI / USB ID only).</summary>
-        public static List<VendorUpdate> Match(XmlDocument cat, IList<Device> devices)
+        /// <summary>Newer drivers for this Windows in a Dell model catalog for these devices (by PCI / USB ID only).</summary>
+        public static List<VendorUpdate> Match(XmlDocument cat, IList<Device> devices, PcInfo pc)
         {
             var result = new List<VendorUpdate>();
             var best = new Dictionary<Device, Tuple<XmlElement, string>>();
@@ -171,9 +178,11 @@ namespace DriveUp
             {
                 bool driver = false;
                 foreach (XmlElement ct in sc.GetElementsByTagName("ComponentType")) driver = ct.GetAttribute("value") == "DRVR";
-                if (!driver) continue;
+                if (!driver || !ForThisWindows(sc, pc)) continue;
+                var others = OtherWindows(sc, pc);
                 foreach (XmlElement dev in sc.GetElementsByTagName("Device"))
                 {
+                    if (others.Contains(dev.GetAttribute("guid"))) continue;
                     string version = dev.GetAttribute("version");
                     // Without a driver version of its own the entry only has the package's; Dell packages also list
                     // unrelated hardware (a USB audio package names NVIDIA GPUs). Then only a version of the same
@@ -209,6 +218,50 @@ namespace DriveUp
                 result.Add(v);
             }
             return result;
+        }
+
+        /// <summary>
+        /// The package lists this Windows (10 or 11) and architecture. Both have majorVersion 10, so the code tells
+        /// them apart (W10H4 / W10P4, W21H4 / W21P4), or the name for the other editions (IoT, LTSC).
+        /// </summary>
+        static bool ForThisWindows(XmlElement sc, PcInfo pc)
+        {
+            string code = pc.IsWindows11 ? "^W21[HP]4$" : "^W10[HP]4$", name = pc.IsWindows11 ? @"^Windows 11\b" : @"^Windows 10\b";
+            foreach (XmlElement list in sc.GetElementsByTagName("SupportedOperatingSystems"))
+                foreach (XmlElement os in list.GetElementsByTagName("OperatingSystem"))
+                    if (OurArch(os) && (System.Text.RegularExpressions.Regex.IsMatch(os.GetAttribute("osCode"), code) ||
+                                        System.Text.RegularExpressions.Regex.IsMatch(os.InnerText.Trim(), name))) return true;
+            return false;
+        }
+
+        static bool OurArch(XmlElement os)
+        {
+            return os.GetAttribute("osArch").Equals(OsInfo.X64 ? "x64" : OsInfo.Native, StringComparison.OrdinalIgnoreCase);
+        }
+
+        /// <summary>
+        /// The device entries (guid) of a package that are not for this Windows. One package may hold a driver for
+        /// Windows 10 and a newer one for 11: DeviceGroup gives the architecture and the lowest build of each.
+        /// </summary>
+        static HashSet<string> OtherWindows(XmlElement sc, PcInfo pc)
+        {
+            var other = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var ours = new List<string>();
+            foreach (XmlElement g in sc.GetElementsByTagName("DeviceGroup"))
+            {
+                bool fits = false;
+                foreach (XmlElement os in g.GetElementsByTagName("OperatingSystem"))
+                {
+                    int build;
+                    int.TryParse(os.GetAttribute("buildNumber"), out build);
+                    if (OurArch(os) && build <= pc.WindowsBuild) fits = true;
+                }
+                foreach (XmlElement dev in g.GetElementsByTagName("Device"))
+                    if (fits) ours.Add(dev.InnerText.Trim());
+                    else other.Add(dev.InnerText.Trim());
+            }
+            other.ExceptWith(ours);
+            return other;
         }
 
         static bool DellPage(string page)

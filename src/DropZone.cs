@@ -54,7 +54,7 @@ namespace DriveUp
             {
                 if (busy == value) return;
                 busy = value;
-                busyT.To(value ? 1 : 0, 260);
+                busyT.To(value ? 1 : 0, 210);
                 Animate();
             }
         }
@@ -120,7 +120,7 @@ namespace DriveUp
                     files[i] = sb.ToString();
                 }
                 DragFinish(hDrop);
-                drag.To(0, 200);
+                drag.To(0, 160);
                 Pulse();
                 if (files.Length > 0 && FilesDropped != null) FilesDropped(files);
                 return;
@@ -137,7 +137,7 @@ namespace DriveUp
             bool over = RectangleToScreen(ClientRectangle).Contains(Cursor.Position);
             bool dragging = down && over && Form.ActiveForm != form;
             float target = dragging ? 1 : 0;
-            if (Math.Abs(drag.Value - target) > 0.01f && !busy) { drag.To(target, dragging ? 160 : 260); Animate(); }
+            if (Math.Abs(drag.Value - target) > 0.01f && !busy) { drag.To(target, dragging ? 130 : 210); Animate(); }
             else if (target == 0 && Form.ActiveForm == form) SyncWatch();
         }
 
@@ -154,8 +154,8 @@ namespace DriveUp
             });
         }
 
-        protected override void OnMouseEnter(EventArgs e) { base.OnMouseEnter(e); hover.To(1, 160); }
-        protected override void OnMouseLeave(EventArgs e) { base.OnMouseLeave(e); hover.To(0, 260); }
+        protected override void OnMouseEnter(EventArgs e) { base.OnMouseEnter(e); hover.To(1, 130); }
+        protected override void OnMouseLeave(EventArgs e) { base.OnMouseLeave(e); hover.To(0, 210); }
 
         protected override void OnPaint(PaintEventArgs e)
         {
@@ -204,7 +204,7 @@ namespace DriveUp
             float lw = Math.Max(S(2), tile * 0.075f);
             if (bt > 0.01f)
             {
-                using (var pen = new Pen(Color.FromArgb((int)(255 * bt), Logo.Mark), lw) { StartCap = LineCap.Round, EndCap = LineCap.Round })
+                using (var pen = new Pen(Color.FromArgb((int)(255 * bt), Logo.Mark), lw))
                 {
                     float rr = tile * 0.26f;
                     g.DrawArc(pen, c.X - rr, c.Y - rr, rr * 2, rr * 2, (float)((Anim.FrameNow - born) / 1000 * 320 % 360), 250);

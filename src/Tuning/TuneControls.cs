@@ -28,10 +28,70 @@ namespace DriveUp
             g.SmoothingMode = old;
             return w;
         }
+
+        /// <summary>The mark in the upper right corner of a card: a label in a frame.</summary>
+        public static void Corner(Graphics g, string text, float right, float top, Color color, Color bg, float alpha)
+        {
+            int w = Width(text), h = Theme.S(20);
+            var r = new RectangleF(right - w - 0.5f, top + 0.5f, w, h);
+            var old = g.SmoothingMode;
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            Color fill = Anim.Blend(bg, color, alpha * (Theme.Current.IsDark ? 0.16f : 0.09f));
+            Theme.FillRound(g, fill, r, h / 2f);
+            Theme.DrawRound(g, Anim.Blend(bg, color, alpha), r, h / 2f);
+            // (On the dark cards the accent itself is too dim for small letters.)
+            TextDraw.DrawText(g, text, Theme.SmallFont, r, Anim.Blend(fill, Theme.Current.IsDark ? Anim.Blend(color, Color.White, 0.35f) : color, alpha),
+                TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPadding | TextFormatFlags.NoPrefix);
+            g.SmoothingMode = old;
+        }
+    }
+
+    /// <summary>A word with a small "i" after it: the rest is in its note, under the pointer or at a press.</summary>
+    class HintWord : SkinControl
+    {
+        readonly Tweened hover;
+        bool more;
+        /// <summary>The whole of it, for a screen reader.</summary>
+        public string Full = "";
+
+        public HintWord()
+        {
+            UseKeyboard();
+            hover = new Tweened(Invalidate);
+        }
+
+        public override string AccessName { get { return Full.Length > 0 ? Full : Text; } }
+
+        /// <param name="note">There is more to tell than the word.</param>
+        public void Say(string word, bool note)
+        {
+            if (word == Text && note == more) return;
+            Text = word;
+            more = note;
+            Cursor = note ? Cursors.Hand : Cursors.Default;
+            Invalidate();
+        }
+
+        public int Wanted { get { return MeasureWidth(Text, Theme.UiFont) + S(28); } }
+
+        protected override void OnMouseEnter(EventArgs e) { base.OnMouseEnter(e); hover.To(1, 120); }
+        protected override void OnMouseLeave(EventArgs e) { base.OnMouseLeave(e); hover.To(0, 200); }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            var p = Theme.Current;
+            Color bg = ParentBg, ink = Anim.Blend(bg, Anim.Blend(p.TextDim, p.Text, more ? hover.Value : 0), 1);
+            e.Graphics.Clear(bg);
+            e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
+            int w = MeasureWidth(Text, Theme.UiFont);
+            TextDraw.DrawText(e.Graphics, Text, Theme.UiFont, new Rectangle(0, 0, w + S(2), Height), ink, TextLeft);
+            if (more) Signs.Draw(e.Graphics, "@info", new PointF(w + S(15), Height / 2f + 0.5f), S(Signs.Small), ink);
+            if (FocusRing) DrawFocus(e.Graphics, new RectangleF(0, 0, Width - 1, Height - 1), S(4));
+        }
     }
 
     /// <summary>One mode to pick (Games / Work / Quiet): selection, hover and badges all animate.</summary>
-    class ModeCard : SkinControl
+    class ModeCard : SkinControl, ISettles
     {
         public readonly TuneMode Mode;
         readonly Tweened hover, sel, active, rec, enabledT;
@@ -40,6 +100,7 @@ namespace DriveUp
         public ModeCard(TuneMode mode)
         {
             Mode = mode;
+            UseKeyboard();
             hover = new Tweened(Invalidate);
             sel = new Tweened(Invalidate);
             active = new Tweened(Invalidate);
@@ -48,33 +109,50 @@ namespace DriveUp
             Cursor = Cursors.Hand;
         }
 
+        public void Settle() { foreach (var t in new[] { sel, active, rec, enabledT }) t.Set(t.Goal); }
+
+        /// <summary>How far the column is open: 0 narrow, 1 wide.</summary>
+        public float Open { get { return open; } set { if (open != value) { open = value; Invalidate(); } } }
+        float open = 1;
+
+        static string Best { get { return L.T("советуем", "suggested"); } }
+
+        static string On { get { return L.T("включён", "on"); } }
+
+        /// <summary>The width its name with either mark after it (a low card has them side by side), and the words under it, take.</summary>
+        public int Wanted { get { return Math.Max(LeadCard.Wide(Mode.Name(), Mode.Desc()), LeadCard.Wide(Mode.Name(), "") + Math.Max(Pill.Width(Best), Pill.Width(On))); } }
+
         public bool Selected
         {
             get { return selected; }
-            set { if (selected != value) { selected = value; sel.To(value ? 1 : 0, value ? 260 : 220); } }
+            set { if (selected != value) { selected = value; sel.To(value ? 1 : 0, value ? 210 : 180); } }
         }
 
         /// <summary>This mode is the one applied now.</summary>
         public bool Active
         {
             get { return isActive; }
-            set { if (isActive != value) { isActive = value; active.To(value ? 1 : 0, 320); } }
+            set { if (isActive != value) { isActive = value; active.To(value ? 1 : 0, 260); } }
         }
 
         /// <summary>The smart pick suggests this mode for this computer.</summary>
         public bool Recommended
         {
             get { return recommended; }
-            set { if (recommended != value) { recommended = value; rec.To(value ? 1 : 0, 360); } }
+            set { if (recommended != value) { recommended = value; rec.To(value ? 1 : 0, 300); } }
         }
 
+        public override AccessibleRole AccessRole { get { return AccessibleRole.RadioButton; } }
+        public override string AccessName { get { return Mode.Name() + ". " + Mode.Desc() + (isActive ? ". " + L.T("Включён", "On") : "") + (recommended ? ". " + L.T("Советуем", "Suggested") : ""); } }
+        public override AccessibleStates AccessState { get { return selected ? AccessibleStates.Checked : AccessibleStates.None; } }
+
         protected override void OnMouseEnter(EventArgs e) { base.OnMouseEnter(e); if (Enabled) hover.To(1, 120); }
-        protected override void OnMouseLeave(EventArgs e) { base.OnMouseLeave(e); hover.To(0, 240); }
+        protected override void OnMouseLeave(EventArgs e) { base.OnMouseLeave(e); hover.To(0, 200); }
 
         protected override void OnEnabledChanged(EventArgs e)
         {
             base.OnEnabledChanged(e);
-            enabledT.To(Enabled ? 1 : 0, 200);
+            enabledT.To(Enabled ? 1 : 0, 160);
             if (!Enabled) hover.To(0, 120);
             Cursor = Enabled ? Cursors.Hand : Cursors.Default;
         }
@@ -86,44 +164,264 @@ namespace DriveUp
             Color pb = ParentBg;
             g.Clear(pb);
             g.SmoothingMode = SmoothingMode.AntiAlias;
-            float h = hover.Value, s = sel.Value, en = 0.55f + 0.45f * enabledT.Value;
+            float h = hover.Value, s = sel.Value, en = 0.75f + 0.25f * enabledT.Value;
 
             var r = new RectangleF(0.5f, 0.5f, Width - 1, Height - 1);
             Color fill = Anim.Blend(Anim.Blend(p.Surface, p.Hover, h * 0.45f), p.Accent, s * (p.IsDark ? 0.1f : 0.035f));
             Theme.FillRoundFast(g, fill, r, S(10));
-            using (var pen = new Pen(Anim.Blend(Anim.Blend(p.Border, p.TextDim, h * 0.35f), p.Accent, s), 1 + s * Math.Max(1, S(1))))
-            using (var path = Theme.RoundRect(new RectangleF(r.X + s * 0.5f, r.Y + s * 0.5f, r.Width - s, r.Height - s), S(10)))
-                g.DrawPath(pen, path);
+            // Only the picked one has an outline.
+            if (s > 0.01f)
+                using (var pen = new Pen(Anim.Blend(fill, p.Accent, s), 1 + s * Math.Max(0.5f, S(1) * 0.6f)))
+                using (var path = Theme.RoundRect(new RectangleF(r.X + s * 0.5f, r.Y + s * 0.5f, r.Width - s, r.Height - s), S(10)))
+                    g.DrawPath(pen, path);
+            if (FocusRing) DrawFocus(g, new RectangleF(S(3), S(3), Width - S(6), Height - S(6)), S(8));
 
-            int tile = S(44);
-            var tr = new RectangleF(S(16), (Height - tile) / 2f, tile, tile);
-            Theme.FillRound(g, Anim.Blend(p.SurfaceAlt, p.Accent, 0.12f + 0.16f * s + 0.05f * h), tr, S(12));
-            GlyphShape.Draw(g, Mode.Glyph, new PointF(tr.X + tile / 2f, tr.Y + tile / 2f), S(22),
-                Anim.Blend(fill, Anim.Blend(p.TextDim, p.Accent, 0.35f + 0.65f * Math.Max(s, h * 0.5f)), en), Math.Max(0.8f, S(1) * 1.1f));
-
-            int x = S(76), right = Width - S(14);
-            string title = Mode.Name();
-            int tw = MeasureWidth(title, Theme.UiBold);
-            int ty = Height / 2 - S(21);
-            TextDraw.DrawText(g, title, Theme.UiBold, new Rectangle(x, ty, right - x, S(22)), Anim.Blend(fill, p.Text, en), TextLeft);
-            int bx = x + tw + S(10);
-            float cy = ty + S(11);
-            if (active.Value > 0.01f && bx < right - S(60))
-                bx += Pill.Draw(g, L.T("включён", "on"), bx, cy, p.Success, fill, active.Value * en) + S(6);
-            if (rec.Value > 0.01f && bx < right - S(60))
-                Pill.Draw(g, L.T("подходит этому ПК", "suits this PC"), bx, cy, p.Accent, fill, rec.Value * en);
-            TextDraw.DrawText(g, Mode.Desc(), Theme.SmallFont, new Rectangle(x, ty + S(24), right - x, S(36)), Anim.Blend(fill, p.TextDim, en),
-                TextFormatFlags.Left | TextFormatFlags.Top | TextFormatFlags.WordBreak | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPadding | TextFormatFlags.NoPrefix);
+            Color ink = Anim.Blend(fill, Anim.Blend(p.TextDim, p.Accent, Math.Max(s, h * 0.5f)), en);
+            LeadCard.Draw(g, this, open, Mode.Glyph, Mode.Name(), Mode.Name(), Mode.Desc(), fill, ink, Anim.Blend(fill, Anim.Blend(p.TextDim, p.Text, Math.Max(s, h)), en),
+                Anim.Blend(fill, p.Text, en), Anim.Blend(fill, p.TextDim, en));
+            if (open < 0.5f)
+            {
+                // A dot says that this mode is on, or suggested.
+                float dot = en * (1 - open * 2);
+                if (active.Value > 0.01f) LeadCard.Dot(g, this, Anim.Blend(fill, p.Success, active.Value * dot));
+                else if (rec.Value > 0.01f) LeadCard.Dot(g, this, Anim.Blend(fill, p.Accent, rec.Value * dot));
+                return;
+            }
+            en *= open * 2 - 1;
+            // One mark in the corner: a mode that is on needs no suggesting any more. (One leaves before the other comes.)
+            float mt = Math.Min(S(10), Math.Max(S(5), Height * 0.1f)), on = Math.Max(0, active.Value * 2 - 1), best = rec.Value * Math.Max(0, 1 - active.Value * 2);
+            if (on > 0.01f) Pill.Corner(g, On, Width - S(10), mt, p.Success, fill, on * en);
+            else if (best > 0.01f) Pill.Corner(g, Best, Width - S(10), mt, p.Accent, fill, best * en);
         }
     }
 
     /// <summary>
     /// The settings a mode changes (now → new value, why) or the ones already changed (was → now,
-    /// with a Return button each). Rows slide in, ticks draw on, a spinner turns while a setting
+    /// with a Return button each), in groups under their titles. Rows slide in, ticks draw on, a spinner turns while a setting
     /// is applied and a tick or a warning replaces it; returned rows fold away.
     /// </summary>
-    class TuneList : SkinControl
+    class TuneList : SkinControl, IAccessParts, ISectionList
     {
+        // ---------- sections (the table of contents beside the list) ----------
+
+        /// <summary>The groups on the list now, in order.</summary>
+        public List<TuneCat> Sections { get { return rows.Where(r => r.Kind == TuneKind.Header).Select(r => r.Category).ToList(); } }
+        /// <summary>The list moved, or its groups or picks changed: the table of contents looks again.</summary>
+        public event Action Moved;
+
+        /// <summary>A section jumped to stays the current one until the person scrolls: the last ones cannot reach the top.</summary>
+        TuneCat? pinned;
+
+        void OnMoved() { if (Moved != null) Moved(); }
+
+        /// <summary>The section being read: the last one whose title has come up to the top.</summary>
+        public TuneCat? Section
+        {
+            get
+            {
+                if (pinned != null) return pinned;
+                TuneCat? at = null;
+                bool bottom = MaxScroll > 1 && scroll >= MaxScroll - 1;
+                Place();
+                foreach (var c in cells)
+                    if (c.Row.Kind == TuneKind.Header && (at == null || bottom || c.R.Y - scroll <= S(90))) at = c.Row.Category;
+                return at;
+            }
+        }
+
+        public void GoTo(TuneCat c)
+        {
+            var head = rows.FirstOrDefault(r => r.Kind == TuneKind.Header && r.Category == c);
+            if (head == null) return;
+            // The title comes to where the first one stands when the list is at its top.
+            ScrollTo(CellOf(head).Y + 1);
+            pinned = c;
+            if (rows.Contains(head)) keyRow = head;
+            OnMoved();
+        }
+
+        /// <summary>One group in a few characters ("4/5", "3", a tick: nothing to change) and whether something failed there.</summary>
+        public string SectionNote(TuneCat c, out bool failed)
+        {
+            var items = rows.Where(r => r.Category == c && r.Kind != TuneKind.Header).ToList();
+            failed = items.Any(i => i.State == TuneState.Failed);
+            if (failed) return "!";
+            if (items.Any(i => i.Kind == TuneKind.Changed)) return items.Count.ToString();
+            int all = items.Count(i => i.Actionable);
+            return all == 0 ? "" : items.Count(i => i.Actionable && i.Checked) + "/" + all;
+        }
+
+        List<string> ISectionList.Sections { get { return Sections.Select(c => c.ToString()).ToList(); } }
+        static TuneCat Cat(string id) { return (TuneCat)Enum.Parse(typeof(TuneCat), id); }
+        string ISectionList.Current { get { var s = Section; return s == null ? null : s.Value.ToString(); } }
+        void ISectionList.GoTo(string id) { GoTo(Cat(id)); }
+        string ISectionList.Note(string id, out bool bad) { return SectionNote(Cat(id), out bad); }
+        string ISectionList.Title(string id) { return Tuner.CategoryName(Cat(id)); }
+
+        string ISectionList.Icon(string id)
+        {
+            switch (Cat(id))
+            {
+                case TuneCat.Power: return "@bolt";
+                case TuneCat.Gaming: return "@gamepad";
+                case TuneCat.Interface: return "@layout";
+                case TuneCat.Services: return "@wrench";
+                case TuneCat.Background: return "@layers";
+                case TuneCat.Apps: return "@apps";
+                case TuneCat.Tasks: return "@clock";
+                case TuneCat.Startup: return "@power";
+                case TuneCat.Privacy: return "@megaphone";
+                case TuneCat.System: return "@shield";
+                case TuneCat.Updates: return "@sync";
+                default: return "@network";
+            }
+        }
+
+        /// <summary>One or two words: the full name is the group's title in the list.</summary>
+        string ISectionList.Short(string id)
+        {
+            var c = Cat(id);
+            switch (c)
+            {
+                case TuneCat.Power: return L.T("Питание", "Power");
+                case TuneCat.Gaming: return L.T("Игры", "Games");
+                case TuneCat.Background: return L.T("Процессы", "Processes");
+                case TuneCat.Apps: return L.T("Приложения", "Apps");
+                case TuneCat.Tasks: return L.T("Задачи", "Tasks");
+                case TuneCat.Privacy: return L.T("Реклама", "Ads");
+                case TuneCat.System: return L.T("Система", "System");
+                default: return Tuner.CategoryName(c);
+            }
+        }
+
+        // ---------- keyboard and screen readers ----------
+
+        TuneRow keyRow;
+        public override AccessibleRole AccessRole { get { return AccessibleRole.Outline; } }
+        public override void Press() { }
+        public int PartCount { get { return rows.Count; } }
+        TuneRow Part(int i) { return i >= 0 && i < rows.Count ? rows[i] : null; }
+
+        public string PartName(int i)
+        {
+            var r = Part(i);
+            if (r == null) return "";
+            if (r.Kind == TuneKind.Header) return Tuner.CategoryName(r.Category) + ", " + HeaderNote(r, Group(r).ToList());
+            if (r.Kind == TuneKind.Info) return r.Finding == null ? "" : r.Finding.Title() + ": " + r.Finding.Value();
+            return r.Tweak.Name() + ". " + string.Join(". ", TipLines(r));
+        }
+
+        public Rectangle PartRect(int i)
+        {
+            var r = Part(i);
+            if (r == null) return Rectangle.Empty;
+            return Rectangle.Intersect(RowBounds(r), ClientRectangle);
+        }
+
+        public AccessibleRole PartRole(int i)
+        {
+            var r = Part(i);
+            return r != null && r.Actionable ? AccessibleRole.CheckButton : AccessibleRole.OutlineItem;
+        }
+
+        public AccessibleStates PartState(int i)
+        {
+            var r = Part(i);
+            if (r == null) return AccessibleStates.None;
+            if (r.Kind == TuneKind.Header)
+            {
+                var act = Group(r).Where(x => x.Actionable).ToList();
+                return act.Count > 0 && act.All(x => x.Checked) ? AccessibleStates.Checked : AccessibleStates.None;
+            }
+            return r.Actionable && r.Checked ? AccessibleStates.Checked : AccessibleStates.None;
+        }
+
+        public void PartDo(int i) { var r = Part(i); if (r != null) Act(r, r.Kind == TuneKind.Header && !IsChanged(r) ? Spot.Row : r.Kind == TuneKind.Header || r.Kind == TuneKind.Changed || HasAction(r) ? Spot.Button : Spot.Row); }
+        public int PartFocused { get { return keyRow == null ? -1 : rows.IndexOf(keyRow); } }
+
+        /// <summary>A group of the "Changed" list: its title returns the group instead of ticking it.</summary>
+        bool IsChanged(TuneRow header) { return Group(header).Any(x => x.Kind == TuneKind.Changed); }
+
+        static bool HasAction(TuneRow r) { return r.Kind == TuneKind.Info && r.Finding != null && r.Finding.ActionText != null && r.Finding.More == null; }
+
+        public TuneList()
+        {
+            UseKeyboard();
+            moveT = new Tweened(Invalidate, 1f);
+            air = new Tweened(() => { ClampScroll(); Invalidate(); }, 1f);
+        }
+
+        protected override void OnResize(EventArgs e)
+        {
+            base.OnResize(e);
+            bool turn = placed > 0 && Columns != placed && cells.Count > 0 && Anim.Shown(this) && !loading;
+            if (!turn) { Fit(false); ClampScroll(); return; }
+            // One column more or less: the rows glide to their new places, the one being read stays where it is.
+            var was = cells.ToList();
+            var first = was.FirstOrDefault(c => c.R.Bottom > scroll + 1);
+            float into = scroll - first.R.Y, old = scroll;
+            Anim.Cancel(scrollKey);
+            moveT.Set(1);
+            Fit(false);
+            Place();
+            if (first.Row != null && old > 0.5f) scroll = scrollTarget = cells.First(c => c.Row == first.Row).R.Y + into;
+            ClampScroll();
+            movedFrom.Clear();
+            foreach (var c in was) { var r = c.R; r.Y += scroll - old; movedFrom[c.Row] = r; }
+            moveT.Set(0);
+            moveT.To(1, 260);
+        }
+
+        protected override bool IsInputKey(Keys key)
+        {
+            return key == Keys.Up || key == Keys.Down || key == Keys.Left || key == Keys.Right || base.IsInputKey(key);
+        }
+
+        protected override void OnGotFocus(EventArgs e)
+        {
+            base.OnGotFocus(e);
+            if (keyRow == null || !rows.Contains(keyRow)) keyRow = rows.FirstOrDefault();
+        }
+
+        /// <summary>Up and Down move; Right and Left go from group to group; Space ticks (on a title: the group); Enter opens or presses the row's button.</summary>
+        protected override void OnKeyDown(KeyEventArgs e)
+        {
+            var all = rows;
+            if (all.Count == 0 || e.Modifiers != Keys.None) { base.OnKeyDown(e); return; }
+            int at = Math.Max(0, all.IndexOf(keyRow));
+            var r = all[at];
+            bool head = r.Kind == TuneKind.Header;
+            int to = -1;
+            switch (e.KeyCode)
+            {
+                case Keys.Down: to = at + 1; break;
+                case Keys.Up: to = at - 1; break;
+                case Keys.PageDown: to = at + 6; break;
+                case Keys.PageUp: to = at - 6; break;
+                case Keys.Home: to = 0; break;
+                case Keys.End: to = all.Count - 1; break;
+                case Keys.Right:
+                    to = all.FindIndex(at + 1, x => x.Kind == TuneKind.Header);
+                    break;
+                case Keys.Left:
+                    to = at == 0 ? 0 : all.FindLastIndex(at - 1, x => x.Kind == TuneKind.Header);
+                    break;
+                case Keys.Space: if (!KeyRepeats) Act(r, head ? (IsChanged(r) ? Spot.Button : Spot.Row) : r.Kind == TuneKind.Changed ? Spot.Button : Spot.Row); break;
+                case Keys.Enter: if (!KeyRepeats) Act(r, head ? (IsChanged(r) ? Spot.Button : Spot.Row) : r.Kind == TuneKind.Changed || HasAction(r) ? Spot.Button : Spot.Row); break;
+                default: base.OnKeyDown(e); return;
+            }
+            e.Handled = e.SuppressKeyPress = true;
+            if (to != -1)
+            {
+                keyRow = all[Math.Max(0, Math.Min(all.Count - 1, to))];
+                pinned = null;
+                newest = null;
+                EnsureVisible(keyRow);
+                AccessibilityNotifyClients(AccessibleEvents.Focus, all.IndexOf(keyRow));
+            }
+            Invalidate();
+        }
+
         readonly List<TuneRow> rows = new List<TuneRow>();
         readonly Dictionary<TuneRow, float> appear = new Dictionary<TuneRow, float>();
         readonly Dictionary<TuneRow, float> check = new Dictionary<TuneRow, float>();
@@ -148,10 +446,17 @@ namespace DriveUp
         public event Action<TuneRow, Rectangle> RowHover;
         TuneRow tipRow;
         public string EmptyText = "", EmptyGlyph = "";
+
+        /// <summary>How much air the rows have: 1 all of it, 0 the least (<see cref="Fit"/>).</summary>
+        readonly Tweened air;
+        int Air(int normal, int least) { return S(least) + (int)Math.Round((S(normal) - S(least)) * air.Value); }
+
         /// <summary>While true, clicks change nothing (settings are being applied).</summary>
         public bool Locked;
 
-        int RowH { get { return S(76); } }
+        int RowH { get { return Air(76, 66); } }
+        int InfoH { get { return Air(84, 78); } }
+        int HeadH { get { return Air(46, 38); } }
 
         public List<TuneRow> Rows { get { return rows; } }
 
@@ -173,8 +478,12 @@ namespace DriveUp
             rows.AddRange(list);
             foreach (var d in new[] { appear, check, hover, btnHover, stateT, fold }) d.Clear();
             hoverRow = hoverBtn = null;
+            keyRow = null;
+            newest = null;
             scroll = scrollTarget = 0;
             loading = false;
+            pinned = null;
+            Fit(false);
             for (int i = 0; i < rows.Count; i++)
             {
                 var r = rows[i];
@@ -188,13 +497,52 @@ namespace DriveUp
             }
             if (rows.Any(r => r.State == TuneState.Working)) Spin();
             Invalidate();
+            OnMoved();
+        }
+
+        /// <summary>The same rows read anew: their values change where they stand. False: these are other rows.</summary>
+        public bool Renew(List<TuneRow> now)
+        {
+            if (now.Count != rows.Count) return false;
+            for (int i = 0; i < now.Count; i++)
+            {
+                TuneRow a = rows[i], b = now[i];
+                if (a.Kind != b.Kind || a.Category != b.Category || (a.Tweak == null) != (b.Tweak == null) || (a.Tweak != null && a.Tweak.Id != b.Tweak.Id)) return false;
+                if (a.Target != b.Target || a.Risky != b.Risky || a.State != b.State) return false;
+            }
+            bool other = false;
+            for (int i = 0; i < now.Count; i++)
+            {
+                TuneRow a = rows[i], b = now[i];
+                other |= a.Now != b.Now || a.To != b.To || a.Was != b.Was || a.Procs != b.Procs || a.ProcMemory != b.ProcMemory;
+                a.Tweak = b.Tweak;
+                a.Now = b.Now;
+                a.To = b.To;
+                a.Was = b.Was;
+                a.Reason = b.Reason;
+                a.Warn = b.Warn;
+                a.Procs = b.Procs;
+                a.ProcMemory = b.ProcMemory;
+                a.ModeId = b.ModeId;
+                a.When = b.When;
+            }
+            if (other) Invalidate();
+            return true;
         }
 
         void Animate(Dictionary<TuneRow, float> map, TuneRow key, string tag, float to, int ms, Action done = null)
         {
             float from;
             if (!map.TryGetValue(key, out from)) from = 0;
-            if (Math.Abs(from - to) < 0.001f) { if (done != null) done(); return; }
+            if (Math.Abs(from - to) < 0.001f)
+            {
+                // Already there, but perhaps about to leave: a pointer crossing a row between two frames left its
+                // highlight coming in with nothing to take it out again.
+                Anim.Cancel(Tuple.Create(this, key, tag));
+                map[key] = to;
+                if (done != null) done();
+                return;
+            }
             // Hover and button hover change one row: only that row is painted again (the whole list cost
             // ~8 ms a frame at 150 %).
             bool oneRow = tag == "h" || tag == "b" || tag == "s";
@@ -206,19 +554,10 @@ namespace DriveUp
         /// <summary>Repaints one row (where it is drawn now), or everything when it is not on screen.</summary>
         void InvalidateRow(TuneRow row)
         {
-            float y = -(float)Math.Round(scroll);
-            foreach (var r in rows)
-            {
-                float h = H(r);
-                if (r == row)
-                {
-                    // A little margin: rows rise into place as they appear, and the separator lines sit on the edges.
-                    Invalidate(new Rectangle(0, (int)y - S(2), Width, (int)Math.Ceiling(h) + S(16)));
-                    return;
-                }
-                y += h;
-            }
-            Invalidate();
+            var c = CellOf(row);
+            if (c.IsEmpty) { Invalidate(); return; }
+            // A little margin: rows rise into place as they appear, and the separator lines sit on the edges.
+            Invalidate(new Rectangle((int)c.X, (int)(c.Y - (float)Math.Round(scroll)) - S(2), (int)Math.Ceiling(c.Width) + 1, (int)Math.Ceiling(c.Height) + S(16)));
         }
 
         static float Get(Dictionary<TuneRow, float> map, TuneRow key)
@@ -230,26 +569,24 @@ namespace DriveUp
         /// <summary>Scrolls so the row is in view (the one being applied follows the work down the list).</summary>
         public void EnsureVisible(TuneRow row)
         {
-            float y = 0;
-            foreach (var r in rows)
-            {
-                if (r == row) break;
-                y += H(r);
-            }
+            float y = CellOf(row).Y;
             if (y < scrollTarget) ScrollTo(y - S(44));
             else if (y + BaseH(row) > scrollTarget + Height) ScrollTo(y + BaseH(row) - Height + S(8));
         }
 
         public void SetState(TuneRow row, TuneState state, string error = "")
         {
-            if (state == TuneState.Working) EnsureVisible(row);
+            if (state == TuneState.Working) { pinned = null; EnsureVisible(row); }
             row.State = state;
             row.Error = error ?? "";
             stateT[row] = 0;
             Animate(stateT, row, "s", 1, state == TuneState.Done ? 420 : 260);
             if (state == TuneState.Working) Spin();
             // Only this row changes (the whole list cost up to ~30 ms a frame on software rendering).
-            InvalidateRow(row);
+            if (state == TuneState.Failed) Invalidate(); else InvalidateRow(row);
+            var title = rows.FirstOrDefault(r => r.Kind == TuneKind.Header && r.Category == row.Category);
+            if (title != null) InvalidateRow(title);
+            OnMoved();
         }
 
         /// <summary>Repaints the rows being worked on every frame (spinners, live charts) while there are any.</summary>
@@ -263,21 +600,31 @@ namespace DriveUp
             });
         }
 
+        /// <summary>Where the keyboard goes when this row is dropped: the next setting, or the one before it.</summary>
+        TuneRow Beside(TuneRow row)
+        {
+            int i = rows.IndexOf(row);
+            return rows.Skip(i + 1).FirstOrDefault(r => r.Kind != TuneKind.Header) ?? rows.Take(Math.Max(0, i)).LastOrDefault();
+        }
+
         /// <summary>Folds the row away, then drops it.</summary>
         public void Remove(TuneRow row, Action done = null)
         {
             Animate(fold, row, "f", 0, 300, () =>
             {
-                rows.Remove(row);
+                if (keyRow == row) keyRow = Beside(row);
+                Regroup(() => rows.Remove(row));
                 // A group title left with nothing under it folds away too.
                 for (int i = 0; i < rows.Count; i++)
                 {
                     var hr = rows[i];
                     if (hr.Kind != TuneKind.Header || (i + 1 < rows.Count && rows[i + 1].Kind != TuneKind.Header)) continue;
-                    if (Get(fold, hr) > 0.99f) Animate(fold, hr, "f", 0, 260, () => { rows.Remove(hr); ClampScroll(); Invalidate(); });
+                    if (Get(fold, hr) > 0.99f) Animate(fold, hr, "f", 0, 260, () => { if (keyRow == hr) keyRow = Beside(hr); rows.Remove(hr); Fit(true); ClampScroll(); Invalidate(); OnMoved(); });
                 }
+                Fit(true);
                 ClampScroll();
                 Invalidate();
+                OnMoved();
                 if (done != null) done();
             });
         }
@@ -295,7 +642,7 @@ namespace DriveUp
         /// </summary>
         public void Append(TuneRow row)
         {
-            bool follow = scrollTarget >= MaxScroll - S(8);
+            bool follow = newest != null || scrollTarget >= MaxScroll - S(8);
             int at = -1;
             for (int i = 0; i < rows.Count; i++) if (rows[i].Category == row.Category) at = i;
             if (at < 0)
@@ -306,8 +653,18 @@ namespace DriveUp
             }
             Insert(at + 1, row);
             // Once it has unfolded (the content is that much taller only then).
-            if (follow) Anim.Delay(330, () => { if (rows.Contains(row)) EnsureVisible(row); });
+            // Rows that come faster than they unfold are followed too, until the person scrolls.
+            if (!follow) return;
+            newest = row;
+            Anim.Delay(330, () =>
+            {
+                bool still = newest != null;
+                if (newest == row) newest = null;
+                if (still && rows.Contains(row)) EnsureVisible(row);
+            });
         }
+
+        TuneRow newest;
 
         /// <summary>Adds a row at the very end, as it is (a title of its own, or rows under the last title).</summary>
         public void AppendRow(TuneRow row)
@@ -318,18 +675,12 @@ namespace DriveUp
         /// <summary>Scrolls so the row is near the top (the fixes after a network check).</summary>
         public void ScrollToRow(TuneRow row)
         {
-            float y = 0;
-            foreach (var r in rows)
-            {
-                if (r == row) break;
-                y += H(r);
-            }
-            ScrollTo(y - S(4));
+            ScrollTo(CellOf(row).Y - S(4));
         }
 
         void Insert(int index, TuneRow r)
         {
-            rows.Insert(index, r);
+            Regroup(() => rows.Insert(index, r));
             loading = false;
             check[r] = r.Checked ? 1 : 0;
             stateT[r] = r.State == TuneState.Idle ? 0 : 1;
@@ -354,11 +705,114 @@ namespace DriveUp
 
         // ---------- geometry ----------
 
-        int BaseH(TuneRow r) { return r.Kind == TuneKind.Header ? S(44) : r.Kind == TuneKind.Info ? S(88) : RowH; }
+        int BaseH(TuneRow r) { return r.Kind == TuneKind.Header ? HeadH : r.Kind == TuneKind.Info ? InfoH : RowH; }
 
-        float H(TuneRow r) { return BaseH(r) * (fold.ContainsKey(r) ? Anim.EaseInOut(fold[r]) : 1); }
+        float Fold(TuneRow r) { float f; return fold.TryGetValue(r, out f) ? Anim.EaseInOut(f) : 1; }
+        float H(TuneRow r) { return BaseH(r) * Fold(r); }
 
-        float ContentHeight { get { return rows.Sum(r => H(r)) + S(4); } }
+        /// <summary>Where a row is (content coordinates, before scrolling).</summary>
+        struct Cell { public TuneRow Row; public RectangleF R; }
+        readonly List<Cell> cells = new List<Cell>();
+        float contentHeight;
+
+        /// <summary>A wide list shows its rows in two or three columns instead of stretching them.</summary>
+        int Columns { get { return Math.Max(1, Math.Min(3, (Width - S(10)) / S(500))); } }
+
+        /// <summary>A result too long for one column takes the whole line.</summary>
+        static bool Wide(TuneRow r) { return r.Finding != null && r.Finding.Wide; }
+
+        /// <summary>
+        /// Puts every row in its cell. Titles take the whole width; under them the rows go left to right. In several
+        /// columns a line is as tall as its tallest row, so a row that folds away leaves together with its neighbour's line.
+        /// </summary>
+        void Place()
+        {
+            cells.Clear();
+            int cols = placed = Columns, gap = cols > 1 ? S(10) : 0;
+            float w = Width - S(10), cw = (w - gap * (cols - 1)) / cols, y = 0, line = 0;
+            int col = 0;
+            foreach (var r in rows)
+            {
+                float h = H(r);
+                if (r.Kind == TuneKind.Header)
+                {
+                    y += line;
+                    line = 0;
+                    col = 0;
+                    cells.Add(new Cell { Row = r, R = new RectangleF(0, y, w, h) });
+                    y += h;
+                    continue;
+                }
+                bool wide = Wide(r);
+                if (col >= cols || (wide && col > 0)) { y += line; line = 0; col = 0; }
+                cells.Add(new Cell { Row = r, R = new RectangleF((float)Math.Round(col * (cw + gap)), y, wide ? w : cw, h) });
+                line = Math.Max(line, h);
+                col += wide ? cols : 1;
+            }
+            contentHeight = y + line + S(4);
+            if (moveT.Value < 1)
+                for (int i = 0; i < cells.Count; i++)
+                {
+                    RectangleF from;
+                    var c = cells[i];
+                    if (!movedFrom.TryGetValue(c.Row, out from)) continue;
+                    c.R.X = Anim.Lerp(from.X, c.R.X, moveT.Value);
+                    c.R.Y = Anim.Lerp(from.Y, c.R.Y, moveT.Value);
+                    cells[i] = c;
+                }
+        }
+
+        readonly Dictionary<TuneRow, RectangleF> movedFrom = new Dictionary<TuneRow, RectangleF>();
+        readonly Tweened moveT;
+        /// <summary>In how many columns the rows stand.</summary>
+        int placed;
+
+        /// <summary>Several columns: rows that change their cells glide there from where they were.</summary>
+        void Regroup(Action change)
+        {
+            if (Columns == 1) { change(); return; }
+            Place();
+            movedFrom.Clear();
+            foreach (var c in cells) movedFrom[c.Row] = c.R;
+            change();
+            moveT.Set(0);
+            moveT.To(1, 210);
+        }
+
+        /// <summary>How tall everything is with that much air, every row unfolded.</summary>
+        float Tall(int head, int info, int row)
+        {
+            int cols = Columns, col = 0;
+            float y = 0, line = 0;
+            foreach (var r in rows)
+            {
+                bool title = r.Kind == TuneKind.Header;
+                bool wide = Wide(r);
+                if (title || col >= cols || (wide && col > 0)) { y += line; line = 0; col = 0; }
+                if (title) { y += head; continue; }
+                line = Math.Max(line, r.Kind == TuneKind.Info ? info : row);
+                col += wide ? cols : 1;
+            }
+            return y + line + S(4);
+        }
+
+        /// <summary>A list only a little longer than its place gives up some air, and needs no scrolling.</summary>
+        public void Fit(bool glide)
+        {
+            float to = 1, all = Tall(S(46), S(84), S(76)), least = Tall(S(38), S(78), S(66));
+            // (A pixel or two of every row is lost to rounding: they are kept in hand.)
+            if (rows.Count > 0 && Height > S(80) && all > Height && least <= Height) to = Math.Max(0, (Height - least) / Math.Max(1, all - least) - 0.05f);
+            if (glide && IsHandleCreated && Visible) air.To(to, 200); else air.Set(to);
+        }
+
+        RectangleF CellOf(TuneRow row)
+        {
+            Place();
+            foreach (var c in cells) if (c.Row == row) return c.R;
+            return RectangleF.Empty;
+        }
+
+        float ContentHeight { get { Place(); return contentHeight; } }
         float MaxScroll { get { return Math.Max(0, ContentHeight - Height); } }
 
         void ClampScroll()
@@ -372,32 +826,97 @@ namespace DriveUp
         {
             SetTip(null);
             scrollTarget = Math.Max(0, Math.Min(MaxScroll, target));
-            Anim.Follow(scrollKey, () => scroll, v => { scroll = v; Invalidate(); }, () => scrollTarget);
+            if (Math.Abs(scrollTarget - scroll) < 0.5f) return;
+            // Rows slide away from under a resting pointer: none is lit on the way, the one it ends on is.
+            SetHover(null, null);
+            Anim.Follow(scrollKey, () => scroll, v =>
+            {
+                scroll = v;
+                Invalidate();
+                OnMoved();
+                if (Math.Abs(v - scrollTarget) < 0.01f) HoverAgain();
+            }, () => scrollTarget);
+        }
+
+        /// <summary>The rows moved, not the pointer: lights what is under it now.</summary>
+        void HoverAgain()
+        {
+            if (!IsHandleCreated || !Visible) return;
+            var pt = PointToClient(Cursor.Position);
+            if (pointerIn && ClientRectangle.Contains(pt)) Hover(pt, false);
         }
 
         protected override void OnMouseWheel(MouseEventArgs e)
         {
             base.OnMouseWheel(e);
-            ScrollTo(scrollTarget - e.Delta / 120f * RowH * 1.5f);
+            if (!dragging) Wheel(e.Delta);
         }
 
-        Rectangle ButtonRect(float y)
+        /// <summary>One long list: its sections go by as it is scrolled.</summary>
+        public void Step(int delta) { Wheel(delta); }
+
+        public void Wheel(int delta)
         {
-            int w = Math.Max(S(96), MeasureWidth(L.T("Вернуть", "Return"), Font) + S(44)), h = S(30);
-            return new Rectangle(Width - S(10) - S(14) - w, (int)(y + (RowH - h) / 2f), w, h);
+            pinned = null;
+            newest = null;
+            ScrollTo(scrollTarget - delta / 120f * RowH * 1.25f);
+        }
+
+        // ---------- the scroll bar is a handle too ----------
+
+        bool dragging;
+        int dragY;
+        float dragScroll;
+
+        Rectangle Thumb()
+        {
+            float content = ContentHeight;
+            if (content <= Height + 1) return Rectangle.Empty;
+            int th = Math.Max(S(32), (int)(Height * Height / content));
+            return new Rectangle(Width - S(6), (int)((Height - th) * (scroll / Math.Max(1, content - Height))), S(4), th);
+        }
+
+        void Drag(int y)
+        {
+            float range = Height - Thumb().Height;
+            if (range <= 0) return;
+            Anim.Cancel(scrollKey);
+            pinned = null;
+            newest = null;
+            scroll = scrollTarget = Math.Max(0, Math.Min(MaxScroll, dragScroll + (y - dragY) * MaxScroll / range));
+            Invalidate();
+            OnMoved();
+        }
+
+        protected override void OnMouseUp(MouseEventArgs e)
+        {
+            base.OnMouseUp(e);
+            if (!dragging) return;
+            dragging = false;
+            HoverAgain();
+        }
+
+        /// <summary>A dialog came up in the middle of a drag: there will be no button-up.</summary>
+        protected override void OnMouseCaptureChanged(EventArgs e)
+        {
+            base.OnMouseCaptureChanged(e);
+            if (!dragging || Capture) return;
+            dragging = false;
+            Invalidate();
+        }
+
+        /// <summary>right: the right edge of the row's cell.</summary>
+        Rectangle ButtonRect(float y, int right)
+        {
+            int w = Math.Max(S(96), MeasureWidth(L.T("Вернуть", "Return"), Font) + S(48)), h = S(30);
+            return new Rectangle(right - S(10) - w, (int)(y + (RowH - h) / 2f), w, h);
         }
 
         /// <summary>Where a row is drawn now (list coordinates), or empty.</summary>
         public Rectangle RowBounds(TuneRow row)
         {
-            float y = -(float)Math.Round(scroll);
-            foreach (var r in rows)
-            {
-                float h = H(r);
-                if (r == row) return new Rectangle(0, (int)y, Width - S(10), (int)Math.Ceiling(h));
-                y += h;
-            }
-            return Rectangle.Empty;
+            var c = CellOf(row);
+            return c.IsEmpty ? Rectangle.Empty : new Rectangle((int)c.X, (int)(c.Y - (float)Math.Round(scroll)), (int)c.Width, (int)Math.Ceiling(c.Height));
         }
 
         void SetTip(TuneRow r)
@@ -407,55 +926,107 @@ namespace DriveUp
             if (RowHover != null) RowHover(r, r == null ? Rectangle.Empty : RowBounds(r));
         }
 
-        TuneRow HitTest(Point pt, out bool onButton)
+        /// <summary>What part of a row the pointer is on.</summary>
+        enum Spot { None, Row, Button }
+
+        /// <summary>"Return group", on a title of the "Changed" list.</summary>
+        Rectangle GroupButton(float y)
         {
-            onButton = false;
-            float y = -scroll;
-            foreach (var r in rows)
+            int w = MeasureWidth(L.T("Вернуть группу", "Return group"), Font) + S(24), h = S(28);
+            return new Rectangle(Width - S(10) - S(10) - w, (int)y + (HeadH - h) / 2, w, h);
+        }
+
+        Spot SpotAt(TuneRow r, Point pt, float y, int right)
+        {
+            if (r.Kind == TuneKind.Header)
             {
-                float h = H(r);
-                if (pt.Y >= y && pt.Y < y + h)
-                {
-                    onButton = (r.Kind == TuneKind.Changed && r.Ready && ButtonRect(y).Contains(pt)) ||
-                               (r.Kind == TuneKind.Info && r.Finding != null && r.Finding.ActionText != null && ActionRect(r, y).Contains(pt));
-                    return r;
-                }
-                y += h;
+                return Group(r).Any(x => x.Kind == TuneKind.Changed && x.Ready) && GroupButton(y).Contains(pt) ? Spot.Button : Spot.Row;
             }
+            if ((r.Kind == TuneKind.Changed && r.Ready && ButtonRect(y, right).Contains(pt)) ||
+                (r.Kind == TuneKind.Info && r.Finding != null && r.Finding.ActionText != null && ActionRect(r, y, right).Contains(pt))) return Spot.Button;
+            return Spot.Row;
+        }
+
+        TuneRow HitTest(Point pt, out Spot spot)
+        {
+            spot = Spot.None;
+            Place();
+            float s = (float)Math.Round(scroll);
+            foreach (var c in cells)
+                if (pt.Y >= c.R.Y - s && pt.Y < c.R.Bottom - s && pt.X >= c.R.X && pt.X < c.R.Right)
+                {
+                    spot = SpotAt(c.Row, pt, c.R.Y - s, (int)c.R.Right);
+                    return c.Row;
+                }
             return null;
         }
 
-        bool Clickable(TuneRow r, bool onButton)
+        bool Clickable(TuneRow r, Spot spot)
         {
-            if (r == null || Locked) return false;
+            if (r == null) return false;
+            if (Locked) return false;
+            bool onButton = spot == Spot.Button;
+            if (r.Kind == TuneKind.Header) return onButton || Group(r).Any(x => x.Actionable && x.Ready);
             if (r.Kind == TuneKind.Info) return onButton || (r.Finding != null && r.Finding.Level != NetLevel.Pending && r.Finding.More != null);
             if (r.Kind == TuneKind.Changed) return onButton;
-            if (r.Kind == TuneKind.Header) return Group(r).Any(x => (x.Actionable || x.Kind == TuneKind.Changed) && x.Ready);
             return r.Actionable && r.Ready;
         }
 
         protected override void OnMouseMove(MouseEventArgs e)
         {
             base.OnMouseMove(e);
-            bool onButton;
-            var r = HitTest(e.Location, out onButton);
-            var hr = r != null && r.Kind != TuneKind.Changed && Clickable(r, false) ? r : null;
-            if (hr != hoverRow)
+            pointerIn = true;
+            if (dragging) { Drag(e.Y); return; }
+            Hover(e.Location, true);
+        }
+
+        bool pointerIn;
+
+        void SetHover(TuneRow row, TuneRow button)
+        {
+            if (row != hoverRow)
             {
                 if (hoverRow != null) Animate(hover, hoverRow, "h", 0, 220);
-                if (hr != null) Animate(hover, hr, "h", 1, 110);
-                hoverRow = hr;
+                if (row != null) Animate(hover, row, "h", 1, 110);
+                hoverRow = row;
             }
-            var hb = onButton && !Locked ? r : null;
-            if (hb != hoverBtn)
+            if (button != hoverBtn)
             {
                 if (hoverBtn != null) Animate(btnHover, hoverBtn, "b", 0, 220);
-                if (hb != null) Animate(btnHover, hb, "b", 1, 110);
-                hoverBtn = hb;
+                if (button != null) Animate(btnHover, button, "b", 1, 110);
+                hoverBtn = button;
             }
+        }
+
+        void Hover(Point at, bool card)
+        {
+            Spot spot;
+            var r = HitTest(at, out spot);
+            var hr = r != null && r.Kind != TuneKind.Changed && Clickable(r, Spot.Row) ? r : null;
+            var hb = spot == Spot.Button && !Locked ? r : null;
+            SetHover(hr, hb);
             Cursor = hr != null || hb != null ? Cursors.Hand : Cursors.Default;
+            if (!card) return;
             // The card waits for the pointer to rest; not over a header, a row still measuring or a button.
-            SetTip(r != null && r.Kind != TuneKind.Header && hb == null && !(r.Finding != null && r.Finding.Level == NetLevel.Pending) ? r : null);
+            SetTip(r != null && r.Kind != TuneKind.Header && hb == null && HasMore(r) && !(r.Finding != null && r.Finding.Level == NetLevel.Pending) ? r : null);
+        }
+
+        int TextRight(TuneRow r, int w)
+        {
+            return w - (r.Kind == TuneKind.Changed && r.Ready ? ButtonRect(0, 0).Width + S(24) : r.State != TuneState.Idle ? S(52) : S(14));
+        }
+
+        /// <summary>The row leaves something out (a cut text, a catch in place of the reason): only then the card is worth covering a neighbour.</summary>
+        bool HasMore(TuneRow r)
+        {
+            if (r.Kind == TuneKind.Info || r.Warn != null || r.State == TuneState.Failed) return true;
+            var cell = CellOf(r);
+            int room = TextRight(r, (int)cell.Width) - S(96);
+            if (MeasureWidth(r.Tweak.Name(), Theme.UiBold) + (r.Tweak.NeedsReboot ? S(110) : 0) > room) return true;
+            string values = r.Kind == TuneKind.Same ? L.T("уже ", "already ") + Show(r, r.Now)
+                : r.Kind == TuneKind.Changed ? L.T("было: ", "was: ") + Show(r, r.Was) + L.T("сейчас: ", "now: ") + Show(r, r.Now) : Show(r, r.Now) + Show(r, r.To);
+            if (MeasureWidth(values, Theme.UiBold) + S(34) > room) return true;
+            return r.Kind != TuneKind.Changed && MeasureWidth(r.Reason(), Theme.SmallFont) > room;
         }
 
         /// <summary>Everything about a setting row in full, line by line (the list cuts long texts short).</summary>
@@ -469,6 +1040,15 @@ namespace DriveUp
             else lines.Add(L.T("Сейчас: ", "Now: ") + Show(r, r.Now) + L.T("   Станет: ", "   Becomes: ") + Show(r, r.To));
             string reason = r.Reason != null ? r.Reason() : "";
             if (reason.Length > 0 && r.Kind != TuneKind.Changed) lines.Add(reason);
+            if (r.Kind == TuneKind.Changed)
+            {
+                var mode = Tuner.Mode(r.ModeId);
+                string by = (mode == NetFix.Mode ? L.T("Проверка сети", "Network check") : mode != null ? L.T("Режим «", "") + mode.Name() + L.T("»", " mode") : "") +
+                            (r.When != DateTime.MinValue ? (mode != null ? " · " : "") + L.When(r.When) : "");
+                if (by.Length > 0) lines.Add(by);
+            }
+            if (r.Procs > 0 && r.Kind != TuneKind.Changed)
+                lines.Add(L.T("Сейчас в фоне: ", "Running now: ") + L.Count(r.Procs, "процесс", "процесса", "процессов", "process", "processes") + (r.ProcMemory > 0 ? " · " + L.Size(r.ProcMemory) : ""));
             if (r.Warn != null) lines.Add(L.T("Внимание: ", "Note: ") + r.Warn());
             if (r.Tweak.NeedsReboot) lines.Add(L.T("Заработает после перезагрузки.", "Takes effect after a restart."));
             if (r.State == TuneState.Failed && r.Error.Length > 0) lines.Add(L.T("Ошибка: ", "Error: ") + r.Error);
@@ -478,9 +1058,8 @@ namespace DriveUp
         protected override void OnMouseLeave(EventArgs e)
         {
             base.OnMouseLeave(e);
-            if (hoverRow != null) Animate(hover, hoverRow, "h", 0, 220);
-            if (hoverBtn != null) Animate(btnHover, hoverBtn, "b", 0, 220);
-            hoverRow = hoverBtn = null;
+            pointerIn = false;
+            SetHover(null, null);
             SetTip(null);
         }
 
@@ -488,9 +1067,38 @@ namespace DriveUp
         {
             base.OnMouseDown(e);
             if (e.Button != MouseButtons.Left) return;
-            bool onButton;
-            var r = HitTest(e.Location, out onButton);
-            if (!Clickable(r, onButton)) return;
+            var bar = Thumb();
+            if (!bar.IsEmpty && e.X >= Width - S(9))
+            {
+                // Beside the handle: the handle comes to the pointer first.
+                if (e.Y < bar.Top || e.Y > bar.Bottom)
+                {
+                    float range = Height - bar.Height;
+                    scroll = scrollTarget = Math.Max(0, Math.Min(MaxScroll, (e.Y - bar.Height / 2f) * MaxScroll / Math.Max(1, range)));
+                }
+                dragging = true;
+                newest = null;
+                dragY = e.Y;
+                dragScroll = scroll;
+                SetHover(null, null);
+                SetTip(null);
+                Drag(e.Y);
+                return;
+            }
+            // Still moving: what is under the pointer is not what was aimed at.
+            if (Math.Abs(scroll - scrollTarget) > S(24)) return;
+            Spot spot;
+            var r = HitTest(e.Location, out spot);
+            if (r != null) keyRow = r;
+            if (CanSelect && !Focused) Focus();
+            Act(r, spot);
+        }
+
+        /// <summary>A click (or a key) on a part of a row.</summary>
+        void Act(TuneRow r, Spot spot)
+        {
+            if (!Clickable(r, spot)) return;
+            bool onButton = spot == Spot.Button;
             if (r.Kind == TuneKind.Changed)
             {
                 if (ReturnClicked != null) ReturnClicked(r);
@@ -505,15 +1113,16 @@ namespace DriveUp
             }
             if (r.Kind == TuneKind.Header)
             {
-                // The group title ticks the whole group, or unticks it when all are ticked.
-                if (Group(r).Any(x => x.Kind == TuneKind.Changed))
+                if (onButton)
                 {
-                    // In the "Changed" list a group title returns its whole group.
                     var back = Group(r).Where(x => x.Kind == TuneKind.Changed && x.Ready).ToList();
                     if (back.Count > 0 && ReturnGroup != null) ReturnGroup(back);
                     return;
                 }
                 var items = Group(r).Where(x => x.Actionable && x.Ready).ToList();
+                if (items.Count == 0) return;
+                // A title ticks the whole group, or unticks it when all are ticked. Settings with a catch are ticked one by one.
+                if (items.Any(x => !x.Risky)) items = items.Where(x => !x.Risky || x.Checked).ToList();
                 bool all = items.All(x => x.Checked);
                 foreach (var x in items)
                 {
@@ -527,9 +1136,20 @@ namespace DriveUp
                 Animate(check, r, "c", r.Checked ? 1 : 0, r.Checked ? 260 : 160);
             }
             if (CheckedChanged != null) CheckedChanged(this, EventArgs.Empty);
+            Invalidate();
+            OnMoved();
         }
 
         // ---------- painting ----------
+
+        /// <summary>Paints once into nothing: the pictures and texts are ready before the tab is first opened (40 ms saved there).</summary>
+        public void Warm()
+        {
+            if (Width < 2 || Height < 2) return;
+            using (var b = new Bitmap(Width, Height))
+            using (var g = Graphics.FromImage(b))
+                OnPaint(new PaintEventArgs(g, ClientRectangle));
+        }
 
         protected override void OnPaint(PaintEventArgs e)
         {
@@ -544,29 +1164,37 @@ namespace DriveUp
                 else PaintEmpty(g, bg);
                 return;
             }
-            float y = -(float)Math.Round(scroll);
+            Place();
+            float sy = (float)Math.Round(scroll);
             int w = Width - S(10);
             // Only the rows in the area being repainted (a hover repaints one row).
             var clip = e.ClipRectangle;
-            for (int i = 0; i < rows.Count; i++)
+            for (int i = 0; i < cells.Count; i++)
             {
-                var r = rows[i];
-                float h = H(r);
-                if (y + h + S(12) > Math.Max(0, clip.Top) && y < Math.Min(Height, clip.Bottom) && h > 0.5f)
+                var r = cells[i].Row;
+                var cell = cells[i].R;
+                float y = cell.Y - sy, h = cell.Height;
+                int left = (int)cell.X, right = (int)cell.Right;
+                if (y + h + S(12) > Math.Max(0, clip.Top) && y < Math.Min(Height, clip.Bottom) && h > 0.5f && cell.X < clip.Right && cell.Right >= clip.Left)
                 {
                     var state = g.Save();
-                    g.SetClip(new RectangleF(0, y, Width, h));
+                    g.SetClip(new RectangleF(cell.X, y, cell.Width + S(10), h), CombineMode.Intersect);
                     float a = Anim.EaseOut(Get(appear, r)) * Math.Min(1, Get(fold, r) * 1.6f);
                     // Rows rise into place as they appear.
                     float ry = (float)Math.Round(y + (1 - a) * S(12));
-                    if (r.Kind == TuneKind.Header) PaintHeader(g, r, ry, w, bg, a);
-                    else if (r.Kind == TuneKind.Info) PaintInfo(g, r, ry, w, bg, a);
-                    else PaintRow(g, r, ry, w, bg, a);
+                    TextDraw.Clipped = Get(fold, r) < 1;
+                    try
+                    {
+                        if (r.Kind == TuneKind.Header) PaintHeader(g, r, ry, w, bg, a);
+                        else if (r.Kind == TuneKind.Info) PaintInfo(g, r, ry, left, right, bg, a);
+                        else PaintRow(g, r, ry, left, right, bg, a);
+                    }
+                    finally { TextDraw.Clipped = false; }
                     g.Restore(state);
                 }
-                y += h;
-                if (i < rows.Count - 1 && h > 0.5f && r.Kind != TuneKind.Header && rows[i + 1].Kind != TuneKind.Header)
-                    using (var pen = new Pen(Anim.Blend(bg, p.Border, Get(appear, rows[i + 1]))))
+                // One quiet line above each group; the rows need none.
+                if (i > 0 && r.Kind == TuneKind.Header)
+                    using (var pen = new Pen(Anim.Blend(bg, p.Border, 0.6f * Get(appear, r))))
                         g.DrawLine(pen, S(16), (int)y, w - S(6), (int)y);
             }
 
@@ -574,9 +1202,7 @@ namespace DriveUp
             if (content > Height + 1)
             {
                 g.SmoothingMode = SmoothingMode.AntiAlias;
-                int th = Math.Max(S(32), (int)(Height * Height / content));
-                int ty = (int)((Height - th) * (scroll / Math.Max(1, content - Height)));
-                Theme.FillRound(g, p.Border, new RectangleF(Width - S(6), ty, S(4), th), S(2));
+                Theme.FillRound(g, dragging ? p.TextDim : p.Border, Thumb(), S(2));
             }
             if (Anim.FrameLog != null)
                 Anim.Log(string.Format(System.Globalization.CultureInfo.InvariantCulture, "P\tTuneList\t{0:F1}\t{1}", Anim.Now - painted, clip.Height));
@@ -586,14 +1212,10 @@ namespace DriveUp
         {
             var p = Theme.Current;
             if (EmptyText.Length == 0) return;
-            int tile = S(64), top = (Height - tile - S(16) - S(60)) / 2;
+            int tile = S(48), top = (Height - tile - S(16) - S(60)) / 2;
             g.SmoothingMode = SmoothingMode.AntiAlias;
-            if (EmptyGlyph.Length > 0 && Theme.HasGlyphs)
-            {
-                var box = new RectangleF((Width - tile) / 2f, top, tile, tile);
-                Theme.FillRound(g, Anim.Blend(p.SurfaceAlt, p.Accent, 0.16f), box, S(16));
-                GlyphShape.Draw(g, EmptyGlyph, new PointF(box.X + tile / 2f, box.Y + tile / 2f), S(28), p.Accent, Math.Max(0.8f, S(1) * 1.1f));
-            }
+            if (EmptyGlyph.Length > 0)
+                Signs.Draw(g, EmptyGlyph, new PointF(Width / 2f, top + tile / 2f), S(Signs.Empty), p.TextDim);
             TextDraw.DrawText(g, EmptyText, Font, new Rectangle(S(24), top + tile + S(16), Width - S(48), S(66)), p.TextDim,
                 TextFormatFlags.HorizontalCenter | TextFormatFlags.Top | TextFormatFlags.WordBreak | TextFormatFlags.NoPrefix);
         }
@@ -604,23 +1226,42 @@ namespace DriveUp
             g.SmoothingMode = SmoothingMode.AntiAlias;
             int w = Width - S(10);
             using (var b = Shimmer.Make(Width, bg))
-            using (var pen = new Pen(p.Border))
             {
-                int y = 0;
-                for (int i = 0; y < Height; i++)
+                Shimmer.Bar(g, b, new RectangleF(S(48), S(18), S(180), S(12)));
+                for (int i = 0; HeadH + i * RowH < Height; i++)
                 {
-                    float cy = y + RowH / 2f;
-                    Shimmer.Tile(g, b, new RectangleF(S(18), cy - S(9), S(18), S(18)), S(4));
-                    Shimmer.Tile(g, b, new RectangleF(S(48), cy - S(18), S(36), S(36)), S(9));
-                    float room = Math.Max(S(60), w - S(96) - S(150));
-                    Shimmer.Bar(g, b, new RectangleF(S(96), y + S(14), room * (0.3f + 0.25f * Shimmer.Vary(i, 0)), S(12)));
-                    Shimmer.Bar(g, b, new RectangleF(S(96), y + S(35), room * (0.5f + 0.35f * Shimmer.Vary(i, 1)), S(10)));
-                    Shimmer.Bar(g, b, new RectangleF(S(96), y + S(54), room * (0.4f + 0.4f * Shimmer.Vary(i, 2)), S(8)));
-                    y += RowH;
-                    if (y < Height) g.DrawLine(pen, S(16), y, w - S(6), y);
+                    float y = HeadH + i * RowH, room = Math.Max(S(60), w - S(180));
+                    Shimmer.Tile(g, b, new RectangleF(S(18), y + (RowH - S(18)) / 2f, S(18), S(18)), S(4));
+                    Shimmer.Tile(g, b, new RectangleF(S(48), y + (RowH - S(36)) / 2f, S(36), S(36)), S(9));
+                    Shimmer.Bar(g, b, new RectangleF(S(96), y + S(15), room * (0.35f + 0.3f * Shimmer.Vary(i, 0)), S(12)));
+                    Shimmer.Bar(g, b, new RectangleF(S(96), y + S(37), room * (0.25f + 0.3f * Shimmer.Vary(i, 1)), S(10)));
+                    Shimmer.Bar(g, b, new RectangleF(S(96), y + S(56), room * (0.55f + 0.35f * Shimmer.Vary(i, 2)), S(9)));
                 }
             }
             g.SmoothingMode = SmoothingMode.None;
+        }
+
+        /// <summary>The right end of a group's title: what is picked, how far the run is, what came of it.</summary>
+        string HeaderNote(TuneRow r, List<TuneRow> items)
+        {
+            var act = items.Where(i => i.Actionable).ToList();
+            if (items.Count > 0 && items.All(i => i.Kind == TuneKind.Info))
+            {
+                int bad = items.Count(i => i.Finding != null && i.Finding.Problem);
+                bool busy = items.Any(i => i.Finding != null && i.Finding.Level == NetLevel.Pending);
+                return busy ? L.T("измеряю…", "measuring…") : bad > 0 ? L.Count(bad, "замечание", "замечания", "замечаний", "issue", "issues") : L.T("в порядке", "fine");
+            }
+            int failed = items.Count(i => i.State == TuneState.Failed), done = items.Count(i => i.State == TuneState.Done);
+            if (items.Any(i => i.State == TuneState.Working))
+                return done + failed + 1 + L.T(" из ", " of ") + Math.Max(done + failed + 1, items.Count(i => i.Checked && (i.Actionable || i.Kind == TuneKind.Changed)));
+            if (failed > 0) return L.T("не удалось: ", "failed: ") + failed;
+            if (done > 0) return L.T("готово", "done");
+            if (items.Any(i => i.Kind == TuneKind.Changed)) return items.Count.ToString();
+            int on = act.Count(i => i.Checked);
+            // Settings with a catch waiting for the person's own decision are mentioned even in a closed group.
+            int risky = act.Count(i => i.Risky && !i.Checked);
+            return act.Count == 0 ? L.T("уже настроено", "already set")
+                : on + L.T(" из ", " of ") + act.Count + (risky > 0 && on < act.Count ? L.T(" · по желанию: ", " · optional: ") + risky : "");
         }
 
         void PaintHeader(Graphics g, TuneRow r, float y, int w, Color bg, float a)
@@ -630,42 +1271,34 @@ namespace DriveUp
             var items = Group(r).ToList();
             var act = items.Where(i => i.Actionable).ToList();
             g.SmoothingMode = SmoothingMode.AntiAlias;
-            float top = y + S(8);
-            if (h > 0.01f)
-                Theme.FillRound(g, Anim.Blend(bg, p.Hover, h * 0.45f * a), new RectangleF(S(6), top, w - S(6), S(32)), S(8));
+            float rh = S(36), top = y + (HeadH - rh) / 2f;
             Color rowBg = Anim.Blend(bg, p.Hover, h * 0.45f);
-            int x = S(18);
+            if (h > 0.01f) Theme.FillRound(g, Anim.Blend(bg, rowBg, a), new RectangleF(S(6), top, w - S(6), rh), S(8));
+            if (r == keyRow && FocusRing) DrawFocus(g, new RectangleF(S(6), top, w - S(6), rh), S(8));
+            bool info = items.Count > 0 && items.All(i => i.Kind == TuneKind.Info);
             if (act.Count > 0)
             {
                 int on = act.Count(i => i.Checked);
                 float value = act.Sum(i => Get(check, i)) / act.Count;
                 bool partial = on > 0 && on < act.Count;
-                CheckMark.Draw(g, new RectangleF(x, top + (S(32) - S(18)) / 2f, S(18), S(18)), (partial ? 1 : value) * a, partial, h,
+                CheckMark.Draw(g, new RectangleF(S(18), top + (rh - S(18)) / 2f, S(18), S(18)), (partial ? 1 : value) * a, partial, h,
                     !Locked && act.Any(i => i.Ready), rowBg);
             }
-            string title = Tuner.CategoryName(r.Category);
-            TextDraw.DrawText(g, title, Theme.HeadFont, new RectangleF(S(48), top, w - S(220), S(32)), Anim.Blend(bg, p.Text, a), TextLeft);
-            string count;
-            if (items.Count > 0 && items.All(i => i.Kind == TuneKind.Info))
+            int x = act.Count > 0 ? S(48) : S(18);
+            int right = w - S(12);
+            if (items.Any(i => i.Kind == TuneKind.Changed && i.Ready))
             {
-                int bad = items.Count(i => i.Finding != null && i.Finding.Problem);
-                bool busy = items.Any(i => i.Finding != null && i.Finding.Level == NetLevel.Pending);
-                count = busy ? L.T("измеряю…", "measuring…") : bad > 0 ? L.Count(bad, "замечание", "замечания", "замечаний", "issue", "issues") : L.T("в порядке", "fine");
+                var br = GroupButton(y);
+                float bh = Get(btnHover, r);
+                if (bh > 0.01f) Theme.FillRound(g, Anim.Blend(rowBg, p.Pressed, bh * a), br, S(6));
+                TextDraw.DrawText(g, L.T("Вернуть группу", "Return group"), Font, br, Anim.Blend(rowBg, Anim.Blend(p.TextDim, p.Text, Locked ? 0 : Math.Max(bh, h * 0.5f)), a * (Locked ? 0.75f : 1)), TextCenter);
+                right = br.X - S(8);
             }
-            else if (items.Any(i => i.Kind == TuneKind.Changed))
-            {
-                count = L.Count(items.Count, "параметр", "параметра", "параметров", "setting", "settings") +
-                        (items.Any(i => i.Ready) && !Locked ? L.T(" · вернуть группу", " · return group") : "");
-            }
-            else
-            {
-                int on = act.Count(i => i.Checked), same = items.Count(i => i.Kind == TuneKind.Same);
-                count = act.Count > 0 ? L.T("выбрано ", "") + on + L.T(" из ", " of ") + act.Count + L.T("", " picked") : "";
-                if (same > 0) count += (count.Length > 0 ? " · " : "") + L.T("уже так: ", "already set: ") + same;
-            }
-            TextDraw.DrawText(g, count, Theme.SmallFont, new RectangleF(w - S(260), top, S(246), S(32)),
-                Anim.Blend(bg, Anim.Blend(p.TextDim, p.Accent, items.Any(i => i.Kind == TuneKind.Changed) ? h : 0), a),
-                TextFormatFlags.Right | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPadding);
+            string note = HeaderNote(r, items);
+            bool bad = !info && items.Any(i => i.State == TuneState.Failed);
+            int nw = MeasureWidth(note, Font);
+            TextDraw.DrawText(g, note, Font, new RectangleF(right - nw, top, nw + 1, rh), Anim.Blend(rowBg, bad ? p.Danger : p.TextDim, a), TextLeft);
+            TextDraw.DrawText(g, Tuner.CategoryName(r.Category), Theme.HeadFont, new RectangleF(x, top, right - nw - S(12) - x, rh), Anim.Blend(rowBg, p.Text, a), TextLeft);
             g.SmoothingMode = SmoothingMode.None;
         }
 
@@ -674,42 +1307,47 @@ namespace DriveUp
             return string.IsNullOrEmpty(value) ? "?" : r.Tweak.Describe(value);
         }
 
-        void PaintRow(Graphics g, TuneRow r, float y, int w, Color bg, float a)
+        void PaintRow(Graphics g, TuneRow r, float y, int x0, int w, Color bg, float a)
         {
             var p = Theme.Current;
-            float h = Get(hover, r);
+            float h = Get(hover, r), ty = y - (S(76) - RowH) / 2f;   // (the lines of text stay together in the middle)
             g.SmoothingMode = SmoothingMode.AntiAlias;
             if (h > 0.01f)
-                Theme.FillRound(g, Anim.Blend(bg, p.Hover, h * 0.5f * a), new RectangleF(S(6), y + S(4), w - S(6), RowH - S(8)), S(8));
+                Theme.FillRound(g, Anim.Blend(bg, p.Hover, h * 0.5f * a), new RectangleF(x0 + S(6), y + S(4), w - x0 - S(6), RowH - S(8)), S(8));
             Color rowBg = Anim.Blend(bg, p.Hover, h * 0.5f);
+            if (r == keyRow && FocusRing) DrawFocus(g, new RectangleF(x0 + S(6), y + S(4), w - x0 - S(6), RowH - S(8)), S(8));
             float on = r.Kind == TuneKind.Changed ? 1 : (r.Actionable ? Get(check, r) : 0.25f);
             // Unticked rows step back a little: they will be left as they are.
-            float ink = a * (r.Actionable ? 0.62f + 0.38f * on : (r.Kind == TuneKind.Same ? 0.75f : 1));
+            float ink = a * (r.Actionable ? 0.9f + 0.1f * on : (r.Kind == TuneKind.Same ? 0.92f : 1));
 
             if (r.Actionable)
-                CheckMark.Draw(g, new RectangleF(S(18), y + (RowH - S(18)) / 2f, S(18), S(18)), Get(check, r) * a, false, h, !Locked && r.Ready, rowBg);
+                CheckMark.Draw(g, new RectangleF(x0 + S(18), y + (RowH - S(18)) / 2f, S(18), S(18)), Get(check, r) * a, false, h, !Locked && r.Ready, rowBg);
             else if (r.Kind == TuneKind.Same)
                 using (var pen = new Pen(Anim.Blend(bg, p.Success, a * 0.9f), Math.Max(1.6f, S(2) * 0.9f)) { StartCap = LineCap.Round, EndCap = LineCap.Round, LineJoin = LineJoin.Round })
                 {
-                    float cx = S(27), cy = y + RowH / 2f, k = S(5);
+                    float cx = x0 + S(27), cy = y + RowH / 2f, k = S(5);
                     g.DrawLines(pen, new[] { new PointF(cx - k, cy), new PointF(cx - k * 0.3f, cy + k * 0.7f), new PointF(cx + k, cy - k * 0.8f) });
                 }
 
-            var tile = new RectangleF(S(48), y + (RowH - S(36)) / 2f, S(36), S(36));
-            Theme.FillRound(g, Anim.Blend(bg, Anim.Blend(p.SurfaceAlt, p.Accent, 0.1f + 0.12f * on), a), tile, S(9));
-            GlyphShape.Draw(g, r.Tweak.Glyph, new PointF(tile.X + tile.Width / 2, tile.Y + tile.Height / 2), S(17),
-                Anim.Blend(bg, Anim.Blend(p.TextDim, p.Accent, 0.3f + 0.7f * on), a), Math.Max(0.8f, S(1) * 0.95f));
+            var tile = new RectangleF(x0 + S(48), y + (RowH - S(36)) / 2f, S(36), S(36));
+            Theme.FillRound(g, Anim.Blend(bg, Signs.Tile(bg, p.Accent, on), a), tile, S(9));
+            Signs.Draw(g, r.Tweak.Glyph, new PointF(tile.X + tile.Width / 2, tile.Y + tile.Height / 2), S(Signs.InTile), Anim.Blend(bg, Anim.Blend(p.TextDim, p.Accent, 0.3f + 0.7f * on), a));
 
-            int x = S(96);
-            int rightW = r.Kind == TuneKind.Changed ? ButtonRect(y).Width + S(24) : (r.Kind == TuneKind.Same ? S(130) : S(64));
-            int textR = w - rightW;
+            int x = x0 + S(96);
+            int textR = TextRight(r, w);
             string title = r.Tweak.Name();
-            int tw = Math.Min(textR - x, MeasureWidth(title, Theme.UiBold));
-            TextDraw.DrawText(g, title, Theme.UiBold, new RectangleF(x, y + S(10), textR - x, S(22)), Anim.Blend(bg, p.Text, ink), TextLeft);
+            // The label stays whole; a long name gives way to it.
+            string late = "";
+            if (r.Tweak.NeedsReboot && r.Kind != TuneKind.Same)
+            {
+                late = L.T("после перезагрузки", "after a restart");
+                if (Pill.Width(late) > (textR - x) * 0.4f) late = L.T("перезагрузка", "restart");
+            }
+            int tw = Math.Min(textR - x - (late.Length > 0 ? Pill.Width(late) + S(10) : 0), MeasureWidth(title, Theme.UiBold));
+            TextDraw.DrawText(g, title, Theme.UiBold, new RectangleF(x, ty + S(10), tw + 1, S(22)), Anim.Blend(rowBg, p.Text, ink), TextLeft);
             int px = x + tw + S(10);
-            float pcy = y + S(21);
-            if (r.Tweak.NeedsReboot && r.Kind != TuneKind.Same && px < textR - S(80))
-                px += Pill.Draw(g, L.T("после перезагрузки", "after a restart"), px, pcy, p.Warning, rowBg, ink) + S(6);
+            float pcy = ty + S(21);
+            if (late.Length > 0) px += Pill.Draw(g, late, px, pcy, p.Warning, rowBg, ink) + S(6);
             if (r.Procs > 0 && r.Kind != TuneKind.Changed)
             {
                 string run = L.T("в фоне: ", "running: ") + L.Count(r.Procs, "процесс", "процесса", "процессов", "process", "processes") +
@@ -718,13 +1356,18 @@ namespace DriveUp
             }
 
             // Values: now → new (or was → now).
-            var vr = new RectangleF(x, y + S(32), textR - x, S(20));
+            var vr = new RectangleF(x, ty + S(32), textR - x, S(20));
             if (r.Kind == TuneKind.Same)
-                DrawValueLine(g, vr, L.T("уже ", "already ") + Show(r, r.Now), null, bg, ink);
+                DrawValueLine(g, vr, L.T("уже ", "already ") + Show(r, r.Now), null, rowBg, ink);
             else if (r.Kind == TuneKind.Changed)
-                DrawValueLine(g, vr, L.T("было: ", "was: ") + Show(r, r.Was), L.T("сейчас: ", "now: ") + Show(r, r.Now), bg, ink);
+                DrawValueLine(g, vr, L.T("было: ", "was: ") + Show(r, r.Was), L.T("сейчас: ", "now: ") + Show(r, r.Now), rowBg, ink);
             else
-                DrawValueLine(g, vr, Show(r, r.Now), Show(r, r.To), bg, ink);
+            {
+                // The same words on both sides: the value is written into the new power plan, nothing to see change.
+                string now = Show(r, r.Now), to = Show(r, r.To);
+                if (now == to) DrawValueLine(g, vr, to + L.T(" — и в новой схеме питания", " — in the new power plan too"), null, rowBg, ink);
+                else DrawValueLine(g, vr, now, to, rowBg, ink);
+            }
 
             string sub;
             Color subColor = p.TextDim;
@@ -735,13 +1378,12 @@ namespace DriveUp
                 sub = (mode == NetFix.Mode ? L.T("проверка сети", "network check") : mode != null ? L.T("режим «", "") + mode.Name() + L.T("»", " mode") : "") +
                       (r.When != DateTime.MinValue ? (mode != null ? " · " : "") + L.When(r.When) : "");
             }
+            // A catch comes before the reason (the card over a resting pointer has both, in full).
+            else if (r.Warn != null && r.Kind != TuneKind.Same) { sub = r.Warn(); subColor = p.Warning; }
             else sub = r.Reason();
-            int sx = x;
-            if (r.Warn != null && r.State != TuneState.Failed && sx < textR - S(80))
-                sx += Pill.Draw(g, r.Warn(), sx, y + S(61), p.Warning, rowBg, ink) + S(8);
-            TextDraw.DrawText(g, sub, Theme.SmallFont, new RectangleF(sx, y + S(52), textR - sx, S(18)), Anim.Blend(bg, subColor, ink * 0.95f), TextLeft);
+            TextDraw.DrawText(g, sub, Theme.SmallFont, new RectangleF(x, ty + S(53), textR - x, S(18)), Anim.Blend(rowBg, subColor, ink), TextLeft);
 
-            PaintRight(g, r, y, w, bg, rowBg, a);
+            PaintRight(g, r, y, w, rowBg, a);
             g.SmoothingMode = SmoothingMode.None;
         }
 
@@ -749,48 +1391,52 @@ namespace DriveUp
         void DrawValueLine(Graphics g, RectangleF r, string first, string second, Color bg, float ink)
         {
             var p = Theme.Current;
-            TextDraw.DrawText(g, first, Font, r, Anim.Blend(bg, p.TextDim, ink), TextLeft);
+            var f = Font;
+            // A long "before" leaves at least half of the line to the new value.
+            float fw = second == null ? r.Width : Math.Min(MeasureWidth(first, f), Math.Max(r.Width / 2 - S(30), r.Width - S(30) - MeasureWidth(second, f)));
+            TextDraw.DrawText(g, first, f, new RectangleF(r.X, r.Y, fw + 1, r.Height), Anim.Blend(bg, p.TextDim, ink), TextLeft);
             if (second == null) return;
-            float x = r.X + MeasureWidth(first, Font) + S(10);
+            float x = r.X + fw + S(8);
             if (x > r.Right - S(40)) return;
-            using (var pen = new Pen(Anim.Blend(bg, p.Accent, ink), Math.Max(1.4f, S(2) * 0.75f)) { StartCap = LineCap.Round, EndCap = LineCap.Round, LineJoin = LineJoin.Round })
+            using (var pen = new Pen(Anim.Blend(bg, p.TextDim, ink), Math.Max(1.2f, S(2) * 0.6f)) { StartCap = LineCap.Round, EndCap = LineCap.Round, LineJoin = LineJoin.Round })
             {
-                float cy = r.Y + r.Height / 2f, len = S(14);
+                float cy = r.Y + r.Height / 2f + 1, len = S(10);
                 g.DrawLine(pen, x, cy, x + len, cy);
-                g.DrawLines(pen, new[] { new PointF(x + len - S(4), cy - S(4)), new PointF(x + len, cy), new PointF(x + len - S(4), cy + S(4)) });
+                g.DrawLines(pen, new[] { new PointF(x + len - S(3), cy - S(3)), new PointF(x + len, cy), new PointF(x + len - S(3), cy + S(3)) });
             }
-            x += S(14) + S(10);
-            TextDraw.DrawText(g, second, Theme.UiBold, new RectangleF(x, r.Y, r.Right - x, r.Height), Anim.Blend(bg, p.Text, ink), TextLeft);
+            x += S(10) + S(8);
+            TextDraw.DrawText(g, second, f, new RectangleF(x, r.Y, r.Right - x, r.Height), Anim.Blend(bg, p.Text, ink), TextLeft);
         }
 
         // ---------- network report rows ----------
 
         const int ChartW = 168;
 
-        Rectangle ActionRect(TuneRow r, float y)
+        Rectangle ActionRect(TuneRow r, float y, int right)
         {
             string t = r.Finding != null && r.Finding.ActionText != null ? r.Finding.ActionText() : "";
-            int w = Math.Max(S(96), MeasureWidth(t, Font) + S(44)), h = S(30);
-            return new Rectangle(Width - S(10) - S(14) - w, (int)(y + (S(88) - h) / 2f), w, h);
+            int w = Math.Max(S(96), MeasureWidth(t, Font) + S(48)), h = S(30);
+            return new Rectangle(right - S(10) - w, (int)(y + (InfoH - h) / 2f), w, h);
         }
 
         /// <summary>
         /// What was measured: a status mark on the left (a spinner while measuring), the value, what it means, and on
         /// the right the round trips as a live chart, or a button.
         /// </summary>
-        void PaintInfo(Graphics g, TuneRow r, float y, int w, Color bg, float a)
+        void PaintInfo(Graphics g, TuneRow r, float y, int x0, int w, Color bg, float a)
         {
             var p = Theme.Current;
             var f = r.Finding;
             if (f == null) return;
-            int rh = S(88);
+            int rh = InfoH;
             g.SmoothingMode = SmoothingMode.AntiAlias;
             float hv = Get(hover, r);
             if (hv > 0.01f)
-                Theme.FillRound(g, Anim.Blend(bg, p.Hover, hv * 0.45f * a), new RectangleF(S(6), y + S(4), w - S(6), rh - S(8)), S(8));
+                Theme.FillRound(g, Anim.Blend(bg, p.Hover, hv * 0.45f * a), new RectangleF(x0 + S(6), y + S(4), w - x0 - S(6), rh - S(8)), S(8));
             if (hv > 0.01f) bg = Anim.Blend(bg, p.Hover, hv * 0.45f);
             float st = Get(stateT, r);
-            float cx = S(27), cy = y + S(32);
+            float ty = y - (S(84) - rh) / 2f, cx = x0 + S(27), cy = ty + S(32);
+            if (r == keyRow && FocusRing) DrawFocus(g, new RectangleF(x0 + S(6), y + S(2), w - x0 - S(6), rh - S(4)), S(8));
             if (f.Level == NetLevel.Pending)
             {
                 float rad = S(8);
@@ -804,37 +1450,28 @@ namespace DriveUp
                 LevelMark(g, f.Level, cx, cy, bg, a, r.State == TuneState.Done ? st : 1);
 
             Color tone = LevelColor(f.Level);
-            var tile = new RectangleF(S(48), y + S(14), S(36), S(36));
-            Theme.FillRound(g, Anim.Blend(bg, Anim.Blend(p.SurfaceAlt, f.Problem ? tone : p.Accent, 0.12f), a), tile, S(9));
-            GlyphShape.Draw(g, f.Glyph, new PointF(tile.X + tile.Width / 2, tile.Y + tile.Height / 2), S(17),
-                Anim.Blend(bg, f.Problem ? tone : Anim.Blend(p.TextDim, p.Accent, 0.6f), a), Math.Max(0.8f, S(1) * 0.95f));
-
-            int x = S(96);
+            var tile = new RectangleF(x0 + S(48), ty + S(14), S(36), S(36));
+            Theme.FillRound(g, Anim.Blend(bg, Signs.Tile(bg, f.Problem ? tone : p.Accent, 1), a), tile, S(9));
+            Signs.Draw(g, f.Glyph, new PointF(tile.X + tile.Width / 2, tile.Y + tile.Height / 2), S(Signs.InTile), Anim.Blend(bg, f.Problem ? tone : p.Accent, a));
+            int x = x0 + S(96);
             bool button = f.ActionText != null && !f.Chart;
-            int right = f.Chart ? S(ChartW) + S(24) : button ? ActionRect(r, y).Width + S(24) : S(8);
+            int right = f.Chart ? S(ChartW) + S(24) : button ? ActionRect(r, y, w).Width + S(24) : S(8);
             int textR = w - right;
-            TextDraw.DrawText(g, f.Title(), Theme.UiBold, new RectangleF(x, y + S(10), textR - x, S(22)), Anim.Blend(bg, p.Text, a), TextLeft);
-            TextDraw.DrawText(g, f.Value(), Font, new RectangleF(x, y + S(32), textR - x, S(20)),
-                Anim.Blend(bg, f.Problem ? Anim.Blend(p.Text, tone, 0.75f) : p.Text, a * (f.Level == NetLevel.Pending ? 0.6f : 1)), TextLeft);
-            TextDraw.DrawText(g, f.Detail(), Theme.SmallFont, new RectangleF(x, y + S(53), textR - x, S(32)), Anim.Blend(bg, p.TextDim, a * 0.95f),
+            TextDraw.DrawText(g, f.Title(), Theme.UiBold, new RectangleF(x, ty + S(7), textR - x, S(20)), Anim.Blend(bg, p.Text, a), TextLeft);
+            TextDraw.DrawText(g, f.Value(), Font, new RectangleF(x, ty + S(26), textR - x, S(20)),
+                Anim.Blend(bg, f.Problem ? Anim.Blend(p.Text, tone, 0.75f) : p.Text, a * (f.Level == NetLevel.Pending ? 0.8f : 1)), TextLeft);
+            TextDraw.DrawText(g, f.Detail(), Theme.SmallFont, new RectangleF(x, ty + S(45), textR - x, Math.Max(S(33), Theme.SmallFont.Height * 2 + 1)), Anim.Blend(bg, p.TextDim, a),
                 TextFormatFlags.Left | TextFormatFlags.Top | TextFormatFlags.WordBreak | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPadding | TextFormatFlags.NoPrefix);
 
             if (f.Chart)
-                PaintChart(g, f, new RectangleF(w - S(ChartW) - S(10), y + S(14), S(ChartW), rh - S(28)), bg, a, tone,
+                PaintChart(g, f, new RectangleF(w - S(ChartW) - S(10), y + S(12), S(ChartW), rh - S(24)), bg, a, tone,
                     r.State == TuneState.Done ? Anim.EaseInOut(st) : 1);
             else if (button)
             {
-                var br = ActionRect(r, y);
+                var br = ActionRect(r, y, w);
                 float bh = Get(btnHover, r);
                 Theme.FillRound(g, Anim.Blend(bg, Anim.Blend(p.SurfaceAlt, p.Hover, bh), a), br, S(6));
-                Theme.DrawRound(g, Anim.Blend(bg, Anim.Blend(p.Border, p.Hover, bh), a), br, S(6));
-                int gx = br.X + S(12);
-                if (Theme.HasGlyphs)
-                {
-                    DrawGlyph(g, "\uE896", new Rectangle(gx, br.Y, S(16), br.Height), Anim.Blend(bg, Anim.Blend(p.TextDim, p.Accent, bh), a));
-                    gx += S(24);
-                }
-                TextDraw.DrawText(g, f.ActionText(), Font, new Rectangle(gx, br.Y, br.Right - gx - S(8), br.Height), Anim.Blend(bg, p.Text, a), TextLeft);
+                Signs.Caption(g, br, "@download", f.ActionText(), Font, Anim.Blend(bg, p.Text, a), Anim.Blend(bg, Anim.Blend(p.TextDim, p.Accent, bh), a));
             }
             g.SmoothingMode = SmoothingMode.None;
         }
@@ -937,13 +1574,8 @@ namespace DriveUp
             {
                 Action flush = () =>
                 {
-                    if (pts.Count >= 2)
-                    {
-                        var poly = new List<PointF>(pts) { new PointF(pts[pts.Count - 1].X, baseY), new PointF(pts[0].X, baseY) };
-                        g.FillPolygon(fill, poly.ToArray());
-                        g.DrawLines(pen, pts.ToArray());
-                    }
-                    else if (pts.Count == 1) g.FillEllipse(dotBrush, pts[0].X - 1.5f, pts[0].Y - 1.5f, 3, 3);
+                    Theme.DrawTrend(g, pen, fill, pts, baseY);
+                    if (pts.Count == 1) g.FillEllipse(dotBrush, pts[0].X - 1.5f, pts[0].Y - 1.5f, 3, 3);
                     pts.Clear();
                 };
                 for (int i = 0; i < n; i++)
@@ -970,32 +1602,25 @@ namespace DriveUp
             g.Restore(state);
             // The scale's top, small, in the corner.
             // (the target, not the eased value: a number that changed every frame would flicker)
-            string label = (top < 10 ? top.ToString("0.#") : Math.Round(top).ToString()) + L.T(" мс", " ms");
-            TextDraw.DrawText(g, label, Theme.SmallFont, new RectangleF(box.X + S(6), box.Y + S(3), box.Width - S(12), S(14)), Anim.Blend(bg, p.TextDim, a * 0.8f),
+            string label = (top < 10 ? top.ToString("0.#", L.Culture) : Math.Round(top).ToString()) + L.T(" мс", " ms");
+            TextDraw.DrawText(g, label, Theme.SmallFont, new RectangleF(box.X + S(6), box.Y + S(3), box.Width - S(12), S(14)), Anim.Blend(bg, p.TextDim, a),
                 TextFormatFlags.Right | TextFormatFlags.Top | TextFormatFlags.SingleLine | TextFormatFlags.NoPadding);
         }
 
 
-        void PaintRight(Graphics g, TuneRow r, float y, int w, Color bg, Color rowBg, float a)
+        void PaintRight(Graphics g, TuneRow r, float y, int w, Color bg, float a)
         {
             var p = Theme.Current;
             float st = Get(stateT, r);
-            float cx = w - S(30), cy = y + RowH / 2f;
+            float cx = w - S(26), cy = y + RowH / 2f;
             if (r.Kind == TuneKind.Changed && r.Ready)
             {
-                var br = ButtonRect(y);
+                var br = ButtonRect(y, w);
                 float bh = Get(btnHover, r);
                 Color fill = Anim.Blend(Anim.Blend(p.SurfaceAlt, p.Hover, bh), bg, Locked ? 0.5f : 0);
                 Theme.FillRound(g, Anim.Blend(bg, fill, a), br, S(6));
-                Theme.DrawRound(g, Anim.Blend(bg, Anim.Blend(p.Border, p.Hover, bh), a), br, S(6));
                 Color ink = Anim.Blend(bg, Locked ? p.TextDim : p.Text, a);
-                int gx = br.X + S(12);
-                if (Theme.HasGlyphs)
-                {
-                    DrawGlyph(g, "\uE7A7", new Rectangle(gx, br.Y, S(16), br.Height), Anim.Blend(bg, Anim.Blend(p.TextDim, p.Accent, bh), a));
-                    gx += S(24);
-                }
-                TextDraw.DrawText(g, L.T("Вернуть", "Return"), Font, new Rectangle(gx, br.Y, br.Right - gx - S(8), br.Height), ink, TextLeft);
+                Signs.Caption(g, br, "@undo", L.T("Вернуть", "Return"), Font, ink, Anim.Blend(bg, Anim.Blend(p.TextDim, p.Accent, bh), a));
                 return;
             }
             if (r.State == TuneState.Working)
@@ -1032,11 +1657,6 @@ namespace DriveUp
                 using (var b = new SolidBrush(Anim.Blend(bg, Anim.Blend(bg, p.Danger, 0.2f), a * st)))
                     g.FillEllipse(b, cx - rad, cy - rad, rad * 2, rad * 2);
                 TextDraw.DrawText(g, "!", Theme.UiBold, new RectangleF(cx - rad, cy - rad, rad * 2, rad * 2), Anim.Blend(bg, p.Danger, a * st), TextCenter);
-            }
-            else if (r.Kind == TuneKind.Same)
-            {
-                string t = L.T("уже так", "already set");
-                Pill.Draw(g, t, w - S(14) - Pill.Width(t), cy, p.Success, rowBg, a * 0.9f);
             }
         }
     }

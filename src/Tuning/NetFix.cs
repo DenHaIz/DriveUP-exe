@@ -36,13 +36,13 @@ namespace DriveUp
                     // Only the switches this driver really has (listed in its Ndi\params, or already set).
                     keywords = key == null ? new string[0] : NetCheck.SavingKeywords.Where(k => Has(k) && OffValue(k) != null).ToArray();
                     target = "0";
-                    Glyph = "\uE83E";
+                    Glyph = "@leaf";
                     Name = () => L.T("Энергосбережение Ethernet (EEE)", "Ethernet power saving (EEE)");
                     break;
                 case "duplex":
                     keywords = new[] { "*SpeedDuplex" };
                     target = "0";
-                    Glyph = "\uE839";
+                    Glyph = "@cable";
                     Name = () => L.T("Скорость и дуплекс сетевой карты", "Network card speed and duplex");
                     break;
                 case "rxbuf":
@@ -50,25 +50,25 @@ namespace DriveUp
                     keywords = new[] { "*ReceiveBuffers" };
                     target = key == null ? "" : Reg.Get(true, key + @"\Ndi\params\*ReceiveBuffers", "max") as string ?? "";
                     if (target.Length == 0) keywords = new string[0];
-                    Glyph = "\uE839";
+                    Glyph = "@cable";
                     Name = () => L.T("Буферы приёма сетевой карты", "Network card receive buffers");
                     break;
                 case "jumbo":
                     keywords = new[] { "*JumboPacket" };
                     target = "1514";
-                    Glyph = "\uE9D2";
+                    Glyph = "@packet";
                     Name = () => L.T("Большие кадры (Jumbo)", "Jumbo frames");
                     break;
                 case "suspend":
                     keywords = new[] { "*SelectiveSuspend" };
                     target = "0";
-                    Glyph = "\uE83E";
+                    Glyph = "@leaf";
                     Name = () => L.T("Усыпление USB-адаптера", "USB adapter suspend");
                     break;
                 default:
                     keywords = new[] { "*RSS" };
                     target = "1";
-                    Glyph = "\uE950";
+                    Glyph = "@cpu";
                     Name = () => L.T("Распределение сети по ядрам (RSS) у карты", "Spreading network work over cores (RSS) on the card");
                     break;
             }
@@ -85,6 +85,15 @@ namespace DriveUp
             string e = key + @"\Ndi\params\" + kw + @"\enum";
             if (!Reg.KeyExists(true, e)) return Reg.Get(true, key, kw) != null ? "0" : null;
             return Reg.ValueNames(true, e).Contains("0") ? "0" : null;
+        }
+
+        /// <summary>
+        /// Whether the card's driver has "Auto" (0) among its speeds: some fibre and 10G cards do not, and there a fixed
+        /// speed is how they work, not somebody's tweak.
+        /// </summary>
+        public static bool HasAutoSpeed(string classKey)
+        {
+            return classKey != null && Reg.ValueNames(true, classKey + @"\Ndi\params\*SpeedDuplex\enum").Contains("0");
         }
 
         /// <summary>A keyword's value as the driver uses it: set, or the default its INF gives.</summary>
@@ -154,6 +163,82 @@ namespace DriveUp
     {
         static readonly HashSet<string> pending = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
+        /// <summary>
+        /// Under the key of the saved states (only administrators can write there): "Off.GUID" while a card is switched
+        /// off by DriveUP, "Restarted.GUID" = when its restarts were (UTC, the last week).
+        /// </summary>
+        const string Store = @"SOFTWARE\DriveUP\NetworkCards";
+        const string OffMark = "Off.", TimesMark = "Restarted.";
+
+        static string Stamp(DateTime utc) { return utc.ToString("o", CultureInfo.InvariantCulture); }
+
+        static List<DateTime> Times(string value)
+        {
+            var list = new List<DateTime>();
+            foreach (var part in (value ?? "").Split(';'))
+            {
+                DateTime t;
+                if (DateTime.TryParse(part, CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind, out t)) list.Add(t.ToUniversalTime());
+            }
+            return list;
+        }
+
+        /// <summary>When DriveUP itself restarted this card over the last week (local time): not connection drops.</summary>
+        public static List<DateTime> Restarts(string guid)
+        {
+            try { return Times(Reg.Get(true, Store, TimesMark + guid) as string).Select(t => t.ToLocalTime()).ToList(); }
+            catch { return new List<DateTime>(); }
+        }
+
+        static void Note(string guid)
+        {
+            try
+            {
+                var now = DateTime.UtcNow;
+                var keep = Times(Reg.Get(true, Store, TimesMark + guid) as string).Where(t => t > now.AddDays(-8) && t <= now).ToList();
+                keep.Add(now);
+                Reg.SetString(true, Store, TimesMark + guid, string.Join(";", keep.Select(Stamp)));
+            }
+            catch { }
+        }
+
+        /// <summary>
+        /// At start: a card DriveUP switched off and could not switch on again (it was killed, or the PC went down in
+        /// between) is switched on. Cards the user turned off have no mark and stay off. Returns how many came back;
+        /// without marks it is one registry read. Any thread; may take a few seconds when there is a card to bring back.
+        /// </summary>
+        public static int Recover()
+        {
+            if (Reg.TestRoot != null) return 0;
+            int back = 0;
+            string[] marks;
+            try { marks = Reg.ValueNames(true, Store).Where(n => n.StartsWith(OffMark, StringComparison.Ordinal)).ToArray(); }
+            catch { return 0; }
+            foreach (var mark in marks)
+                try
+                {
+                    string guid = mark.Substring(OffMark.Length);
+                    bool found = false;
+                    using (var s = Query(guid))
+                        foreach (ManagementObject o in s.Get())
+                            using (o)
+                            {
+                                found = true;
+                                if (State(o) == 3)
+                                {
+                                    if (!Enable(o)) continue;   // the mark stays: tried again at the next start
+                                    back++;
+                                    Note(guid);
+                                }
+                                Reg.Delete(true, Store, mark);
+                            }
+                    // A card that is gone (a USB adapter taken out) may come back: its mark is kept for a month.
+                    if (!found && !Times(Reg.Get(true, Store, mark) as string).Any(t => t > DateTime.UtcNow.AddDays(-30))) Reg.Delete(true, Store, mark);
+                }
+                catch { }
+            return back;
+        }
+
         public static bool Pending { get { lock (pending) return pending.Count > 0; } }
 
         public static void Mark(string guid)
@@ -181,19 +266,45 @@ namespace DriveUp
             return failed;
         }
 
+        static void Unmark(string guid)
+        {
+            try { Reg.Delete(true, Store, OffMark + guid); } catch { }
+        }
+
         static uint State(ManagementObject o)
         {
             try { return Convert.ToUInt32(o["State"] ?? 0u, CultureInfo.InvariantCulture); }
             catch { return 0; }
         }
 
+        // MSFT_NetAdapter.DeviceID is the interface GUID; Disable + Enable is what Restart-NetAdapter does.
+        static ManagementObjectSearcher Query(string guid)
+        {
+            return new ManagementObjectSearcher(@"root\StandardCimv2", "SELECT * FROM MSFT_NetAdapter WHERE DeviceID='" + guid.Replace("'", "") + "'");
+        }
+
+        /// <summary>Switches the card on, with 3 tries: one left off would cut the computer off.</summary>
+        static bool Enable(ManagementObject o)
+        {
+            for (int i = 0; i < 3; i++)
+            {
+                try
+                {
+                    object rv = o.InvokeMethod("Enable", null);
+                    if (rv == null || Convert.ToUInt32(rv, CultureInfo.InvariantCulture) == 0) return true;
+                }
+                catch { }
+                Thread.Sleep(1000);
+            }
+            return false;
+        }
+
         /// <summary>0 = restarted (or switched off by the user), 1 = not restarted (still on), 2 = left off.</summary>
         static int Restart(string guid)
         {
-            // MSFT_NetAdapter.DeviceID is the interface GUID; Disable + Enable is what Restart-NetAdapter does.
             try
             {
-                using (var s = new ManagementObjectSearcher(@"root\StandardCimv2", "SELECT * FROM MSFT_NetAdapter WHERE DeviceID='" + guid.Replace("'", "") + "'"))
+                using (var s = Query(guid))
                     foreach (ManagementObject o in s.Get())
                         using (o)
                         {
@@ -201,6 +312,9 @@ namespace DriveUp
                             // card they turned off; the new settings apply when they switch it on.
                             if (State(o) == 3) return 0;
                             bool down = false, on = false;
+                            // Marked first, so that a run killed half-way is put right at the next start (Recover); no mark,
+                            // no restart — the change then applies after the PC restarts.
+                            Reg.SetString(true, Store, OffMark + guid, Stamp(DateTime.UtcNow));
                             try
                             {
                                 object rv = o.InvokeMethod("Disable", null);
@@ -209,22 +323,17 @@ namespace DriveUp
                             catch { }
                             finally
                             {
-                                // Enabled again whatever happened: an adapter left off would cut the computer off.
-                                for (int i = 0; i < 3 && !on; i++)
-                                {
-                                    try
-                                    {
-                                        object rv = o.InvokeMethod("Enable", null);
-                                        on = rv == null || Convert.ToUInt32(rv, CultureInfo.InvariantCulture) == 0;
-                                    }
-                                    catch { }
-                                    if (!on) Thread.Sleep(1000);
-                                }
+                                // Enabled again whatever happened.
+                                on = Enable(o);
+                                if (on) Unmark(guid);
+                                Note(guid);
                             }
                             if (on) return down ? 0 : 1;
                             // Enable failed: off only if Windows says so (a Disable that failed left it on).
                             try { o.Get(); } catch { return 2; }
-                            return State(o) == 3 ? 2 : 1;
+                            if (State(o) == 3) return 2;
+                            Unmark(guid);
+                            return 1;
                         }
             }
             catch { }
@@ -246,7 +355,7 @@ namespace DriveUp
             Guid = guid;
             Id = "net.pnp." + guid;
             Category = TuneCat.Network;
-            Glyph = "\uE83E";
+            Glyph = "@leaf";
             Name = () => L.T("Отключение сетевой карты ради экономии", "Network card turned off to save power");
             key = NetCheck.ClassKeyOf(guid);
         }
@@ -282,7 +391,7 @@ namespace DriveUp
         {
             Id = "net.congestion";
             Category = TuneCat.Network;
-            Glyph = "\uE713";
+            Glyph = "@settings";
             Name = () => L.T("Управление перегрузкой TCP", "TCP congestion control");
         }
 
@@ -350,7 +459,7 @@ namespace DriveUp
         {
             Id = "net.autotuning";
             Category = TuneCat.Network;
-            Glyph = "\uE713";
+            Glyph = "@settings";
             Name = () => L.T("Автонастройка окна TCP", "TCP receive window auto-tuning");
         }
 
@@ -377,7 +486,7 @@ namespace DriveUp
             {
                 case "normal": return L.T("как в Windows (normal)", "Windows default (normal)");
                 case "disabled": return L.T("выключена", "off");
-                default: return L.T("урезана (", "restricted (") + value + ")";
+                default: return L.T("изменена (", "changed (") + value + ")";
             }
         }
 
@@ -394,7 +503,7 @@ namespace DriveUp
         {
             Id = "net.rss";
             Category = TuneCat.Network;
-            Glyph = "\uE950";
+            Glyph = "@cpu";
             Name = () => L.T("Распределение сети по ядрам (RSS)", "Spreading network work over cores (RSS)");
         }
 
@@ -431,7 +540,7 @@ namespace DriveUp
             Guid = guid;
             Id = "net.dns." + guid;
             Category = TuneCat.Network;
-            Glyph = "\uE8B9";
+            Glyph = "@book";
             Name = () => L.T("DNS-серверы", "DNS servers");
         }
 
@@ -518,6 +627,36 @@ namespace DriveUp
     }
 
     /// <summary>
+    /// A service the network needs, or one that gets in its way (net.svc.*). Unlike a tuning mode's service, "on demand"
+    /// means it has to work again: a disabled one is not good enough, and it is started rather than stopped.
+    /// </summary>
+    class NetService : ServiceTweak
+    {
+        public NetService(string service, string title) : base(service)
+        {
+            Id = "net.svc." + service;
+            Category = TuneCat.Network;
+            Glyph = "@server";
+            Name = () => title;
+        }
+
+        public override bool Matches(string now, string target) { return now == target; }
+
+        public override void Set(string value)
+        {
+            if (value == "manual") Restore("3|0|1");   // on demand, not delayed, running
+            else base.Set(value);
+        }
+
+        /// <summary>Its name as Windows shows it (or the short one, where that is a reference to a resource).</summary>
+        public static string TitleOf(string service)
+        {
+            string title = Reg.Get(true, @"SYSTEM\CurrentControlSet\Services\" + service, "DisplayName") as string ?? service;
+            return title.StartsWith("@") ? service : title;
+        }
+    }
+
+    /// <summary>
     /// The fixes "Check network" offers, each chosen from what the check found (never on its own, never by a
     /// tuning mode), and each can be returned under "Changed" like any other setting.
     /// </summary>
@@ -529,7 +668,7 @@ namespace DriveUp
         /// <summary>What changes made by the network check are stamped with (not one of the tuning modes).</summary>
         public static readonly TuneMode Mode = new TuneMode
         {
-            Id = "net", Glyph = "\uE701",
+            Id = "net", Glyph = "@wifi",
             Name = () => L.T("Проверка сети", "Network check"),
             Desc = () => "",
             Steps = m => new List<TuneStep>(),
@@ -549,7 +688,7 @@ namespace DriveUp
             {
                 Text = v => v == 0 ? L.T("максимальная производительность", "maximum performance") : v == 3 ? L.T("максимальное энергосбережение", "maximum power saving")
                           : v == 1 ? L.T("слабое энергосбережение", "low power saving") : L.T("среднее энергосбережение", "medium power saving"),
-                Id = "net.wifipower", Category = TuneCat.Network, Glyph = "\uE701",
+                Id = "net.wifipower", Category = TuneCat.Network, Glyph = "@wifi",
                 Name = () => L.T("Энергосбережение Wi-Fi", "Wi-Fi power saving"),
             };
             tuning = new TcpTuning();
@@ -559,17 +698,17 @@ namespace DriveUp
                 : (int.Parse(v, CultureInfo.InvariantCulture) & 0xFF) == 0xFF ? L.T("IPv6 отключён", "IPv6 disabled")
                 : (int.Parse(v, CultureInfo.InvariantCulture) & 0x20) != 0 ? L.T("предпочитать IPv4", "prefer IPv4")
                 : L.T("изменено (", "changed (") + v + ")")
-            { Id = "net.ipv6", Category = TuneCat.Network, Glyph = "\uE774", Name = () => L.T("Приоритет IPv6", "IPv6 preference"), NeedsReboot = true };
+            { Id = "net.ipv6", Category = TuneCat.Network, Glyph = "@globe", Name = () => L.T("Приоритет IPv6", "IPv6 preference"), NeedsReboot = true };
             doLimit = new RegValue(@"SOFTWARE\Policies\Microsoft\Windows\DeliveryOptimization", "DOPercentageMaxBackgroundBandwidth", v =>
-                v == "-" || v == "0" ? L.T("без ограничения", "no limit") : L.T("до ", "up to ") + v + L.T(" % канала", " % of the line"))
-            { Id = "net.dolimit", Category = TuneCat.Network, Glyph = "\uE896", Name = () => L.T("Фоновые загрузки обновлений Windows", "Windows Update background downloads") };
+                v == "-" || v == "0" ? L.T("решает Windows", "Windows decides") : L.T("до ", "up to ") + v + L.T(" % канала", " % of the line"))
+            { Id = "net.dolimit", Category = TuneCat.Network, Glyph = "@download", Name = () => L.T("Фоновые загрузки обновлений Windows", "Windows Update background downloads") };
             congestion = new Congestion();
             catalog.AddRange(new Tweak[] { wifiPower, tuning, rss, congestion, ipv6, doLimit });
             foreach (var name in NetCheck.HarmfulTcp)
             {
                 string n = name;
                 var t = new RegValue(@"SYSTEM\CurrentControlSet\Services\Tcpip\Parameters", n, v => v == "-" ? L.T("нет (как в Windows)", "none (Windows default)") : n + " = " + v)
-                { Id = "net.tcp." + n, Category = TuneCat.Network, Glyph = "\uE713", Name = () => L.T("Параметр TCP ", "TCP parameter ") + n, NeedsReboot = true };
+                { Id = "net.tcp." + n, Category = TuneCat.Network, Glyph = "@settings", Name = () => L.T("Параметр TCP ", "TCP parameter ") + n, NeedsReboot = true };
                 tcpValues[n] = t;
                 catalog.Add(t);
             }
@@ -594,11 +733,18 @@ namespace DriveUp
             if (id.StartsWith("net.svc.", StringComparison.Ordinal))
             {
                 string name = id.Substring(8);
-                string title = Reg.Get(true, @"SYSTEM\CurrentControlSet\Services\" + name, "DisplayName") as string ?? name;
-                if (title.StartsWith("@")) title = name;
-                return new ServiceTweak(name) { Id = id, Category = TuneCat.Network, Glyph = "\uE7BA", Name = () => title };
+                return new NetService(name, NetService.TitleOf(name)) { Id = id, Glyph = "@warning" };
             }
             return null;
+        }
+
+        /// <summary>The network card this saved driver setting belongs to is not in Windows any more (its driver key is gone, not merely unplugged).</summary>
+        public static bool CardGone(string id)
+        {
+            if (!id.StartsWith("net.nic.", StringComparison.Ordinal) && !id.StartsWith("net.pnp.", StringComparison.Ordinal) && !id.StartsWith("net.dns.", StringComparison.Ordinal)) return false;
+            string guid = id.Substring(id.LastIndexOf('.') + 1);
+            try { return NetCheck.CardGuids().Count > 0 && !NetCheck.CardGuids().Contains(guid, StringComparer.OrdinalIgnoreCase); }
+            catch { return false; }   // unreadable now: keep what is known
         }
 
         public static string TuningName(int v)
@@ -636,10 +782,25 @@ namespace DriveUp
             }
         }
 
+        [DllImport("kernel32.dll")]
+        static extern uint GetOEMCP();
+
+        /// <summary>
+        /// The system's OEM code page — not the regional format's: Kazakh, Georgian, Armenian and Hindi formats have none
+        /// of their own (their OEMCodePage is 1), and asking .NET for that one fails.
+        /// </summary>
+        public static System.Text.Encoding Oem() { return CodePage((int)GetOEMCP()); }
+
+        public static System.Text.Encoding CodePage(int number)
+        {
+            try { return System.Text.Encoding.GetEncoding(number); }
+            catch { return System.Text.Encoding.Default; }
+        }
+
         public static void Netsh(string args)
         {
             // netsh writes in the OEM code page (866 on Russian Windows): read so, or its errors come out garbled.
-            var oem = System.Text.Encoding.GetEncoding(CultureInfo.CurrentCulture.TextInfo.OEMCodePage);
+            var oem = Oem();
             var psi = new ProcessStartInfo(System.IO.Path.Combine(Environment.SystemDirectory, "netsh.exe"), args)
             {
                 UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true, RedirectStandardError = true,
@@ -706,12 +867,13 @@ namespace DriveUp
                 var eee = new NicProperty(p.Guid, "eee");
                 if (eee.Available(m) && NetCheck.SavingKeywords.Any(k => c.NicValues.ContainsKey(k) && c.NicValues[k] != "0") && (c.WiredTrouble || p.IsIntelI225))
                     s.Add(Step(eee, "1", () => p.IsIntelI225
-                        ? L.T("Intel советует выключить его на I225/I226: из-за него обрывы и подвисания связи", "Intel advises turning it off on I225/I226: it causes drops and stutter")
+                        ? L.T("На I225/I226 оно часто даёт обрывы и подвисания связи", "On I225/I226 it often causes drops and stutter")
                         : L.T("Связь по кабелю теряет пакеты или скачет — карта перестанет засыпать между пакетами", "The wired link loses packets or jumps — the card stops dozing between packets"),
                         false, null));
                 string sd;
-                if (c.NicValues.TryGetValue("*SpeedDuplex", out sd) && sd != "0")
-                    s.Add(Step(new NicProperty(p.Guid, "duplex"), "1", () => L.T("Карта и роутер сами договорятся о лучшей скорости и полном дуплексе", "The card and the router agree on the best speed and full duplex themselves")));
+                if (c.NicValues.TryGetValue("*SpeedDuplex", out sd) && sd != "0" && NicProperty.HasAutoSpeed(p.ClassKey))
+                    s.Add(Step(new NicProperty(p.Guid, "duplex"), "1", () => L.T("Карта и роутер сами договорятся о лучшей скорости и полном дуплексе", "The card and the router agree on the best speed and full duplex themselves"),
+                               true, () => L.T("если на порте роутера или коммутатора скорость тоже задана вручную, станет хуже — переведите в «Авто» и его", "if the router or switch port has its speed set by hand too, this makes it worse — set that to Auto as well")));
             }
             if (p != null && p.ClassKey != null)
             {
@@ -722,7 +884,8 @@ namespace DriveUp
                         s.Add(Step(rx, "1", () => L.T("Под нагрузкой карта отбрасывала пакеты: с большим запасом буферов она успеет их принять", "Under load the card dropped packets: with more buffers it keeps up")));
                 }
                 if (c.JumboBroken)
-                    s.Add(Step(new NicProperty(p.Guid, "jumbo"), "1", () => L.T("Роутер не принимает большие кадры: стандартный размер вернёт крупные пакеты в домашней сети", "The router does not take jumbo frames: the standard size brings large packets on the home network back")));
+                    s.Add(Step(new NicProperty(p.Guid, "jumbo"), "1", () => L.T("Роутер не принимает большие кадры: стандартный размер вернёт крупные пакеты в домашней сети", "The router does not take jumbo frames: the standard size brings large packets on the home network back"),
+                               true, () => L.T("если большие кадры включены ради сетевого хранилища (NAS), копирование на него станет медленнее", "if jumbo frames are on for a network storage (NAS), copying to it gets slower")));
                 string ss;
                 if (c.UsbAdapter && c.NicValues.TryGetValue("*SelectiveSuspend", out ss) && ss != "0")
                 {
@@ -736,7 +899,9 @@ namespace DriveUp
                 bool mayOff = !(c.NicValues.TryGetValue("PnPCapabilities", out pnp) && int.TryParse(pnp, out caps) && (caps & 0x18) == 0x18);
                 bool trouble = c.DropTrouble || (p.Kind == LinkKind.WiFi ? c.WifiTrouble : c.WiredTrouble);
                 if (mayOff && trouble)
-                    s.Add(Step(new NicPower(p.Guid), "1", () => L.T("Связь пропадала: Windows больше не будет отключать карту ради экономии энергии", "The link dropped: Windows will no longer turn the card off to save power"),
+                    s.Add(Step(new NicPower(p.Guid), "1", () => c.DropTrouble
+                               ? L.T("Связь пропадала: Windows больше не будет отключать карту ради экономии энергии", "The link dropped: Windows will no longer turn the card off to save power")
+                               : L.T("Связь теряет пакеты или скачет: Windows больше не будет отключать карту ради экономии энергии", "The link loses packets or jumps: Windows will no longer turn the card off to save power"),
                                false, m.Laptop ? (Func<string>)Battery : null));
             }
 
@@ -772,18 +937,17 @@ namespace DriveUp
             }
             foreach (var d in c.DeadServices)
             {
-                var svc = new ServiceTweak(d.Item1) { Id = "net.svc." + d.Item1, Category = TuneCat.Network, Glyph = "\uE912" };
-                string title = Reg.Get(true, @"SYSTEM\CurrentControlSet\Services\" + d.Item1, "DisplayName") as string ?? d.Item1;
-                if (title.StartsWith("@")) title = d.Item1;
-                svc.Name = () => title;
-                s.Add(Step(svc, d.Item2, () => L.T("Служба нужна для работы сети — вернётся обычный тип запуска", "The network needs this service — its usual start type comes back")));
+                // Wi-Fi's own service on a PC that is online by cable: may be off on purpose, so only offered.
+                bool wifiOnly = d.Item1 == "WlanSvc" && c.WiredOnline;
+                s.Add(Step(new NetService(d.Item1, NetService.TitleOf(d.Item1)), d.Item2, () => wifiOnly
+                    ? L.T("Без этой службы не работает Wi-Fi — вернётся обычный тип запуска", "Wi-Fi does not work without this service — its usual start type comes back")
+                    : L.T("Служба нужна для работы сети — вернётся обычный тип запуска", "The network needs this service — its usual start type comes back"), wifiOnly));
             }
 
             foreach (var o in c.Optimizers)
             {
-                var svc = new ServiceTweak(o.Item1) { Id = "net.svc." + o.Item1, Category = TuneCat.Network, Glyph = "\uE7BA" };
                 string title = o.Item2;
-                svc.Name = () => title;
+                var svc = new NetService(o.Item1, title) { Glyph = "@warning" };
                 bool smartByte = title.IndexOf("SmartByte", StringComparison.OrdinalIgnoreCase) >= 0;
                 s.Add(Step(svc, "disabled", () => L.T("Перестанет перехватывать и «приоритизировать» трафик — скорость и задержка без посредника", "Stops intercepting and \"prioritising\" traffic — speed and delay without a middleman"),
                     !smartByte, smartByte ? null : (Func<string>)(() => L.T("его «приоритеты» в фирменной программе перестанут действовать", "its \"priorities\" in the maker's app stop working"))));
@@ -792,7 +956,7 @@ namespace DriveUp
             // DNS: only where the network's own fails or is clearly slower, never on a managed PC or through a VPN.
             var best = c.BestPublic;
             var main = c.Main ?? p;
-            if (c.SlowDns && best != null && main != null && main == p && !m.Managed && !c.Vpn && !c.InternalDns)
+            if (c.CanSwitchDns)
             {
                 string list = Pair(best.Server.ToString());
                 s.Add(Step(new DnsServers(main.Guid), list,
@@ -813,19 +977,23 @@ namespace DriveUp
             string nowLimit = "-";
             try { nowLimit = doLimit.Current(); } catch { }
             bool looser = !int.TryParse(nowLimit, out limit) || limit == 0 || limit > 30;
-            if (c.Bloated && looser && !m.Managed && !HomeEdition)
+            if (c.Bloated && looser && !m.Managed && !Machine.HomeEdition)
                 s.Add(Step(doLimit, "30", () => L.T("Пока качаются обновления Windows, задержка не взлетит: в фоне они займут не больше 30 % канала", "Windows updates no longer send the delay up: in the background they take at most 30 % of the line")));
             return s;
         }
 
-        /// <summary>Windows Home: Delivery Optimization policies do not apply there (Settings has its own limit).</summary>
-        static bool HomeEdition
+        /// <summary>
+        /// Ids of the fixes that are really offered: chosen, readable, and not already as they should be (the same
+        /// rows the report shows). Advice says "DriveUP does it" only for these.
+        /// </summary>
+        public static List<string> Offered(NetCheck c)
         {
-            get
-            {
-                var e = Reg.Get(true, @"SOFTWARE\Microsoft\Windows NT\CurrentVersion", "EditionID") as string ?? "";
-                return e.StartsWith("Core", StringComparison.OrdinalIgnoreCase);
-            }
+            var ids = new List<string>();
+            foreach (var s in Steps(c))
+                try { if (!s.Tweak.Matches(s.Tweak.Current(), s.Value)) ids.Add(s.Tweak.Id); }
+                catch { }
+            return ids;
         }
+
     }
 }

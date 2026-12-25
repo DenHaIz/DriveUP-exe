@@ -66,7 +66,11 @@ namespace DriveUp
                     var resp = we.Response as HttpWebResponse;
                     if (resp == null) return null;
                     int code = (int)resp.StatusCode;
-                    if (code == 407) return L.T("прокси-сервер требует вход — DriveUP не может пройти его проверку", "the proxy server asks for a sign-in — DriveUP cannot pass it");
+                    if (code == 407)
+                    {
+                        ProxyLogin.Refused();
+                        return L.T("прокси-сервер просит имя и пароль — в него можно войти", "the proxy server asks for a name and password — you can sign in to it");
+                    }
                     if (code == 403) return L.T("сервер отказал в доступе (403)", "the server refused access (403)");
                     if (code == 404 || code == 410) return L.T("файла на сервере больше нет (" + code + ") — проверьте обновления заново", "the file is no longer on the server (" + code + ") — check for updates again");
                     if (code == 429) return L.T("сервер просит подождать (слишком много запросов) — попробуйте через несколько минут", "the server asks to wait (too many requests) — try again in a few minutes");

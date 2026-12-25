@@ -1,6 +1,5 @@
 using System;
 using System.Collections.Generic;
-using System.Drawing;
 using System.Globalization;
 using System.Runtime.InteropServices;
 using System.Text;
@@ -12,9 +11,13 @@ namespace DriveUp
     {
         public string InstanceId = "", Name = "", ClassName = "", ClassKey = "", ClassGuid = "";
         public string Provider = "", VersionText = "";
+        /// <summary>The .inf its driver came from, as Windows names it ("oem12.inf", "usbport.inf").</summary>
+        public string InfPath = "";
         public DateTime? Date;
         public Version Version;
         public string[] HardwareIds = new string[0], CompatibleIds = new string[0];
+        /// <summary>The ID its driver was chosen by.</summary>
+        public string MatchedId = "";
         /// <summary>Configuration Manager problem code (CM_PROB_*); 0 = working.</summary>
         public int Problem;
         /// <summary>The update Windows Update offers for this device, if any (set after a check).</summary>
@@ -44,7 +47,7 @@ namespace DriveUp
         }
 
         public RowKind RowKind { get { return NeedsAttention ? RowKind.Danger : (Disabled ? RowKind.Dim : RowKind.Normal); } }
-        public string IconPath { get { return InstanceId; } }
+        public string Sign { get { return Devices.SignOf(ClassKey); } }
         public int Dot { get { return NeedsAttention ? 3 : (Disabled ? 2 : (Update != null || Vendor != null ? 4 : 1)); } }
 
         public IComparable SortKey(int column)
@@ -99,6 +102,7 @@ namespace DriveUp
         static DEVPROPKEY DriverVersion = new DEVPROPKEY(DriverProps, 3);
         static DEVPROPKEY DriverInfPath = new DEVPROPKEY(DriverProps, 5);
         static DEVPROPKEY DriverProvider = new DEVPROPKEY(DriverProps, 9);
+        static DEVPROPKEY MatchingId = new DEVPROPKEY(DriverProps, 8);
 
         [DllImport("setupapi.dll", CharSet = CharSet.Unicode, SetLastError = true)]
         static extern IntPtr SetupDiGetClassDevsW(IntPtr classGuid, string enumerator, IntPtr hwndParent, int flags);
@@ -121,12 +125,6 @@ namespace DriveUp
         [DllImport("setupapi.dll", CharSet = CharSet.Unicode, SetLastError = true)]
         static extern bool SetupDiGetClassDescriptionW(ref Guid classGuid, StringBuilder desc, int size, out int required);
 
-        [DllImport("setupapi.dll", SetLastError = true)]
-        static extern bool SetupDiLoadDeviceIcon(IntPtr set, ref SP_DEVINFO_DATA data, int cx, int cy, int flags, out IntPtr icon);
-
-        [DllImport("setupapi.dll", SetLastError = true)]
-        static extern bool SetupDiLoadClassIcon(ref Guid classGuid, out IntPtr largeIcon, out int miniIconIndex);
-
         [DllImport("cfgmgr32.dll")]
         static extern int CM_Get_DevNode_Status(out int status, out int problem, int devInst, int flags);
 
@@ -136,22 +134,26 @@ namespace DriveUp
         [DllImport("cfgmgr32.dll")]
         static extern int CM_Reenumerate_DevNode(int devInst, int flags);
 
-        [DllImport("user32.dll")]
-        static extern bool DestroyIcon(IntPtr icon);
-
         static readonly Dictionary<Guid, string> classNames = new Dictionary<Guid, string>();
 
-        /// <summary>The present devices; icons (keyed by instance ID) go to <paramref name="icons"/> when given.</summary>
-        public static List<Device> Load(Dictionary<string, Bitmap> icons)
+        /// <summary>The present devices.</summary>
+        public static List<Device> Load()
         {
             var list = new List<Device>();
             IntPtr set = SetupDiGetClassDevsW(IntPtr.Zero, null, IntPtr.Zero, DIGCF_PRESENT | DIGCF_ALLCLASSES);
-            if (set == InvalidHandle) return list;
+            if (set == InvalidHandle) throw new System.ComponentModel.Win32Exception();
             try
             {
                 var data = new SP_DEVINFO_DATA { cbSize = Marshal.SizeOf(typeof(SP_DEVINFO_DATA)) };
-                for (int i = 0; SetupDiEnumDeviceInfo(set, i, ref data); i++)
+                for (int i = 0; ; i++)
                 {
+                    if (!SetupDiEnumDeviceInfo(set, i, ref data))
+                    {
+                        // A list cut short would look like a computer where all is well.
+                        int err = Marshal.GetLastWin32Error();
+                        if (err != 259 /* ERROR_NO_MORE_ITEMS */) throw new System.ComponentModel.Win32Exception(err);
+                        break;
+                    }
                     var d = new Device();
                     d.InstanceId = InstanceId(set, ref data);
                     d.Name = RegString(set, ref data, SPDRP_FRIENDLYNAME);
@@ -165,6 +167,8 @@ namespace DriveUp
                     d.CompatibleIds = RegMulti(set, ref data, SPDRP_COMPATIBLEIDS);
                     d.VersionText = PropString(set, ref data, ref DriverVersion);
                     d.Provider = PropString(set, ref data, ref DriverProvider);
+                    d.InfPath = PropString(set, ref data, ref DriverInfPath);
+                    d.MatchedId = PropString(set, ref data, ref MatchingId);
                     d.Date = PropDate(set, ref data, ref DriverDate);
                     d.Version = ParseVersion(d.VersionText);
 
@@ -172,11 +176,6 @@ namespace DriveUp
                     if (CM_Get_DevNode_Status(out status, out problem, data.DevInst, 0) == 0 && (status & DN_HAS_PROBLEM) != 0)
                         d.Problem = problem;
 
-                    if (icons != null && !icons.ContainsKey(d.InstanceId))
-                    {
-                        var bmp = DeviceIcon(set, ref data);
-                        if (bmp != null) icons[d.InstanceId] = bmp;
-                    }
                     list.Add(d);
                 }
             }
@@ -249,32 +248,31 @@ namespace DriveUp
             return Guid.TryParse(guid, out g) ? ClassDescription(g) : "";
         }
 
-        /// <summary>The class icon of Device Manager (for rows that are packages rather than devices).</summary>
-        public static Bitmap ClassIcon(string guid)
+        [DllImport("setupapi.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        static extern bool SetupDiClassNameFromGuidW(ref Guid guid, StringBuilder name, int size, out int needed);
+        static readonly Dictionary<string, string> signs = new Dictionary<string, string>();
+
+        /// <summary>The sign of a kind of device, the same in every list.</summary>
+        public static string SignOf(string classKey)
         {
-            Guid g;
-            if (!Guid.TryParse(guid, out g)) return null;
-            IntPtr h;
-            int mini;
-            if (!SetupDiLoadClassIcon(ref g, out h, out mini) || h == IntPtr.Zero) return null;
-            try
-            {
-                using (var ic = Icon.FromHandle(h)) return ic.ToBitmap();
-            }
-            catch { return null; }
-            finally { DestroyIcon(h); }
+            string ru, en, sign;
+            UpdatesPage.ClassInfo(classKey, out ru, out en, out sign);
+            return sign;
         }
 
-        static Bitmap DeviceIcon(IntPtr set, ref SP_DEVINFO_DATA data)
+        /// <summary>The same by the class GUID (rows that are packages rather than devices).</summary>
+        public static string SignOfGuid(string guid)
         {
-            IntPtr h;
-            if (!SetupDiLoadDeviceIcon(set, ref data, 32, 32, 0, out h) || h == IntPtr.Zero) return null;
-            try
+            Guid g;
+            if (!Guid.TryParse(guid, out g)) return "";
+            lock (signs)
             {
-                using (var ic = Icon.FromHandle(h)) return ic.ToBitmap();
+                string sign;
+                if (signs.TryGetValue(guid, out sign)) return sign;
+                var sb = new StringBuilder(64);
+                int n;
+                return signs[guid] = SignOf(SetupDiClassNameFromGuidW(ref g, sb, sb.Capacity, out n) ? sb.ToString() : "");
             }
-            catch { return null; }
-            finally { DestroyIcon(h); }
         }
 
         static string InstanceId(IntPtr set, ref SP_DEVINFO_DATA data)

@@ -65,7 +65,7 @@ namespace DriveUp
                 if (clickable == value) return;
                 clickable = value;
                 Cursor = value ? Cursors.Hand : Cursors.Default;
-                if (!value && hover != null) hover.To(0, 200);
+                if (!value && hover != null) hover.To(0, 160);
             }
         }
         Font numFont, capFont;
@@ -76,7 +76,8 @@ namespace DriveUp
             press = new Tweened(Invalidate);
         }
 
-        float RingSize { get { return (Math.Min(Width, Height) - S(24)) * 0.84f; } }
+        /// <summary>Nearly the whole control: only what hovering adds is left around it.</summary>
+        float RingSize { get { return (Math.Min(Width, Height) - S(12)) * 0.98f; } }
         // Display frame time, so the arc moves the same amount every refresh (not when the paint happens to run).
         readonly double born = Anim.Now;
         float Sec { get { return (float)((Anim.FrameNow - born) / 1000); } }
@@ -91,9 +92,9 @@ namespace DriveUp
         /// <summary>The ring grows with the window; its number and caption grow with it.</summary>
         void FitFonts(float ring)
         {
-            float k = Math.Max(0.85f, Math.Min(1.8f, ring / S(276)));
+            float k = Math.Max(0.85f, Math.Min(2.6f, ring / S(250)));
             float numPt = (float)Math.Round(Theme.BigFont.SizeInPoints * 1.25f * k * 2) / 2;
-            float capPt = (float)Math.Round(Theme.UiFont.SizeInPoints * Math.Max(1f, Math.Min(1.35f, k)) * 2) / 2;
+            float capPt = (float)Math.Round(Theme.UiFont.SizeInPoints * Math.Max(1f, Math.Min(1.7f, 0.35f + k * 0.65f)) * 2) / 2;
             if (numFont == null || Math.Abs(numFont.SizeInPoints - numPt) > 0.01f)
             {
                 if (numFont != null) numFont.Dispose();
@@ -341,9 +342,9 @@ namespace DriveUp
         const float GlintLen = 46;
 
         protected override void OnMouseEnter(EventArgs e) { base.OnMouseEnter(e); if (Clickable) hover.To(1, 140); }
-        protected override void OnMouseLeave(EventArgs e) { base.OnMouseLeave(e); hover.To(0, 260); press.To(0, 160); }
+        protected override void OnMouseLeave(EventArgs e) { base.OnMouseLeave(e); hover.To(0, 210); press.To(0, 130); }
         protected override void OnMouseDown(MouseEventArgs e) { base.OnMouseDown(e); if (Clickable && e.Button == MouseButtons.Left) press.To(1, 80); }
-        protected override void OnMouseUp(MouseEventArgs e) { base.OnMouseUp(e); press.To(0, 220); }
+        protected override void OnMouseUp(MouseEventArgs e) { base.OnMouseUp(e); press.To(0, 180); }
 
         protected override void OnPaint(PaintEventArgs e)
         {
@@ -357,14 +358,14 @@ namespace DriveUp
             float scale = 1 + hover.Value * 0.02f - press.Value * 0.03f;
             float ring = RingSize * scale;
             if (ring < 4) return;
-            float stroke = Math.Max(S(8), ring * 0.055f);
+            float stroke = Math.Max(S(6), ring * 0.03f);
             var c = new PointF(Width / 2f, Height / 2f);
             float radius = ring / 2 - stroke / 2;
             if (radius <= 1) return;
             var arc = new RectangleF(c.X - radius, c.Y - radius, radius * 2, radius * 2);
             float sec = Sec;
             Color violet = Logo.Mark;
-            Color accent = Anim.Blend(violet, Anim.Blend(bg, p.Warning, 0.88f), warn);
+            Color accent = Anim.Blend(violet, Anim.Blend(bg, p.Amber, 0.88f), warn);
 
             // soft glow behind the ring on hover; the middle is painted in the same colour
             Color inner = Anim.Blend(bg, accent, 0.06f * hover.Value);
@@ -418,13 +419,12 @@ namespace DriveUp
             if (sweep >= 359.6f)
                 using (var pen = new Pen(accent, stroke)) g.DrawEllipse(pen, arc);
             else if (sweep > 0.3f)
-                using (var pen = new Pen(accent, stroke) { StartCap = LineCap.Round, EndCap = LineCap.Round })
-                    g.DrawArc(pen, arc, start, sweep);
+                using (var pen = new Pen(accent, stroke)) g.DrawArc(pen, arc, start, sweep);
 
             // While installing a glint runs along the filled part: work goes on even when the percentage waits.
             if (state == RingState.Working && sweep > 12)
             {
-                float capDeg = (float)(stroke / 2 / radius * 180 / Math.PI);
+                float capDeg = (float)(stroke / radius * 180 / Math.PI);
                 const float len = GlintLen;
                 float span = sweep + len;
                 float head = glintPos;
@@ -444,7 +444,7 @@ namespace DriveUp
             float gh = numFont.Height;
             float blockTop = c.Y - (gh + S(4) + ch) / 2f;
             var pic = new RectangleF(c.X - gh / 2, blockTop, gh, gh);
-            float lw = Math.Max(S(3), stroke * 0.62f);
+            float lw = Math.Max(S(3), ring * 0.03f);
             float shift = S(8);
             // Out, then in (a little overlap): two pictures or numbers never sit on top of each other.
             float outA = 1 - Smooth(0, 0.55f, centerFade), inA = Smooth(0.4f, 1, centerFade);
@@ -453,11 +453,15 @@ namespace DriveUp
             DrawCenter(g, Kind(state), OffsetY(pic, shift * (1 - centerFade)), inA, bg, inner, lw, sec, popIn);
 
             int innerW = (int)(radius * 2 - stroke * 2);
-            var capRect = new Rectangle((Width - innerW) / 2, (int)Math.Round(blockTop + gh + S(4)), innerW, ch);
+            // The circle narrows downwards: a long line goes on two.
+            innerW = (int)(innerW * 0.84f);
+            var capRect = new Rectangle((Width - innerW) / 2, (int)Math.Round(blockTop + gh + S(4)), innerW, ch * 2 + S(2));
             if (capFade < 1 && prevCaption.Length > 0)
-                TextDraw.DrawText(g, prevCaption, capFont, capRect, Anim.Blend(inner, p.TextDim, 1 - Smooth(0, 0.5f, capFade)), TextCenter | TextFormatFlags.EndEllipsis);
-            TextDraw.DrawText(g, caption, capFont, capRect, Anim.Blend(inner, p.TextDim, Smooth(0.5f, 1, capFade)), TextCenter | TextFormatFlags.EndEllipsis);
+                TextDraw.DrawText(g, prevCaption, capFont, capRect, Anim.Blend(inner, p.TextDim, 1 - Smooth(0, 0.5f, capFade)), CapFlags);
+            TextDraw.DrawText(g, caption, capFont, capRect, Anim.Blend(inner, p.TextDim, Smooth(0.5f, 1, capFade)), CapFlags);
         }
+
+        const TextFormatFlags CapFlags = TextFormatFlags.HorizontalCenter | TextFormatFlags.Top | TextFormatFlags.WordBreak | TextFormatFlags.NoPrefix | TextFormatFlags.NoPadding;
 
         static float Smooth(float a, float b, float t)
         {
@@ -493,27 +497,21 @@ namespace DriveUp
                 }
                 case Center.Rising:
                 {
-                    // Arrows come up out of the line one after another and fade away near the top.
-                    // Each arrow is one shape, so a half-transparent one has no darker joint.
+                    // The logo's own arrow floats up and down over its line and never disappears: one whole movement
+                    // takes 1.5 s, eased at both ends, with two soft echoes behind it that show only while it is quick.
+                    // The line under it stands still.
+                    const float Period = 1.5f;
                     using (var path = new GraphicsPath())
                     {
                         path.AddLine(cx - lineW / 2, lineY, cx + lineW / 2, lineY);
                         Logo.FillStroke(g, path, violet, lw);
                     }
-                    float winBottom = lineY - lw * 1.1f, winTop = pic.Y;
-                    float len = h * 0.5f, travel = winBottom - winTop + len;
-                    var st = g.Save();
-                    // Only the bottom is clipped (the arrows come out of the line); they are gone before the top.
-                    g.SetClip(new RectangleF(pic.X - h, pic.Y - h, h * 3, winBottom - (pic.Y - h)));
-                    for (int k = 0; k < 2; k++)
+                    for (int k = 2; k >= 0; k--)
                     {
-                        float ph = ((sec / 1.4f) + k * 0.5f) % 1f;
-                        float tip = winBottom + len - ph * travel;
-                        float a = (ph < 0.55f ? 1 : 1 - Smooth(0.55f, 0.97f, ph)) * alpha;
-                        if (a <= 0.01f) continue;
-                        Logo.DrawArrow(g, Color.FromArgb((int)(255 * a), Logo.Mark), lw, new PointF(cx, tip + len), new PointF(cx, tip), len * 0.6f);
+                        float at = pic.Y + h * 0.1f - h * 0.2f * Rise((sec - k * 0.075f) / Period);
+                        float a = k == 0 ? 1f : k == 1 ? 0.24f : 0.1f;
+                        Logo.DrawArrow(g, Color.FromArgb((int)(violet.A * a), violet), lw, new PointF(cx, at + h * 0.6f), new PointF(cx, at), h * 0.3f);
                     }
-                    g.Restore(st);
                     break;
                 }
                 case Center.Number:
@@ -528,9 +526,17 @@ namespace DriveUp
                     DrawTick(g, pic, violet, lw * 1.1f, pop);
                     break;
                 case Center.Warning:
-                    DrawWarning(g, pic, Color.FromArgb((int)(255 * Math.Min(1, alpha)), Anim.Blend(bg, p.Warning, 0.95f)), lw * 0.9f, pop);
+                    DrawWarning(g, pic, Color.FromArgb((int)(255 * Math.Min(1, alpha)), Anim.Blend(bg, p.Amber, 0.95f)), lw * 0.9f, pop);
                     break;
             }
+        }
+
+        /// <summary>Height 0..1 of the floating arrow at a time counted in movements: up a little quicker than down, no stops.</summary>
+        static float Rise(float t)
+        {
+            t -= (float)Math.Floor(t);
+            double w = t < 0.42 ? t / 0.42 * 0.5 : 0.5 + (t - 0.42) / 0.58 * 0.5;
+            return (float)(0.5 - 0.5 * Math.Cos(w * Math.PI * 2));
         }
 
         /// <summary>A tick drawn on stroke by stroke (t 0..1), growing with a slight overshoot.</summary>
@@ -552,23 +558,25 @@ namespace DriveUp
             }
         }
 
-        /// <summary>Warning sign in the same line weight: a rounded triangle, a bar and a dot; pops in.</summary>
+        /// <summary>Warning sign: a rounded triangle, a bar and a dot; pops in.</summary>
         static void DrawWarning(Graphics g, RectangleF r, Color color, float width, float t)
         {
             if (t <= 0.001f) return;
             float s = 0.75f + 0.25f * Back(t);
-            float cx = r.X + r.Width / 2, cy = r.Y + r.Height / 2 + r.Height * 0.04f;
-            float w = r.Width * 0.92f * s, h = r.Height * 0.8f * s;
+            float cx = r.X + r.Width / 2, cy = r.Y + r.Height * 0.45f;
+            float w = r.Width * 1.1f * s, h = r.Height * 0.96f * s;
+            // (Thinner than the tick: with three strokes so close together the inside would fill up.)
+            width *= 0.62f;
             using (var path = new GraphicsPath())
             {
                 path.AddPolygon(new[] { new PointF(cx, cy - h / 2), new PointF(cx + w / 2, cy + h / 2), new PointF(cx - w / 2, cy + h / 2) });
                 path.StartFigure();
-                path.AddLine(cx, cy - h * 0.12f, cx, cy + h * 0.16f);
+                path.AddLine(cx, cy - h * 0.14f, cx, cy + h * 0.1f);
                 Logo.FillStroke(g, path, Color.FromArgb((int)(color.A * Math.Min(1, t * 2)), color), width);
             }
             float d = width * 1.1f;
             using (var b = new SolidBrush(Color.FromArgb((int)(color.A * Math.Min(1, t * 2)), color)))
-                g.FillEllipse(b, cx - d / 2, cy + h * 0.33f - d / 2, d, d);
+                g.FillEllipse(b, cx - d / 2, cy + h * 0.29f - d / 2, d, d);
         }
 
         protected override void Dispose(bool disposing)

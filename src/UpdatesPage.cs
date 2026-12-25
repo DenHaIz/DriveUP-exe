@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Drawing;
 using System.Linq;
+using System.Text.RegularExpressions;
 using System.Threading;
 using System.Windows.Forms;
 
@@ -9,25 +10,24 @@ namespace DriveUp
 {
     /// <summary>
     /// Main tab: the big ring (one-button check and install), the updates Windows Update offers,
-    /// grouped by kind of device, and a small card with the two settings that matter.
+    /// grouped by kind of device.
     /// </summary>
     class UpdatesPage : Page
     {
         readonly UpdateRing ring = new UpdateRing();
         readonly FlatButton btnMain, btnRecheck, btnShowProblems, btnDownload;
-        readonly StatusText hint = new StatusText { Flags = TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPadding | TextFormatFlags.EndEllipsis };
-        readonly Card listCard = new Card(), optCard = new Card();
+        /// <summary>What is meant to show (Visible is false for everything while the page itself is hidden).</summary>
+        bool problemsShown, recheckShown, downloadShown;
+        readonly StatusText hint = new StatusText { Flags = TextFormatFlags.HorizontalCenter | TextFormatFlags.Top | TextFormatFlags.WordBreak | TextFormatFlags.TextBoxControl | TextFormatFlags.NoPadding | TextFormatFlags.NoPrefix | TextFormatFlags.EndEllipsis };
+        readonly Card listCard = new Card();
         readonly CategoryList list = new CategoryList();
-        readonly ToggleSwitch swRestore = new ToggleSwitch(""), swOnStart = new ToggleSwitch("");
-        readonly StatusText info = new StatusText();
-        readonly StatusText attention = new StatusText { Flags = TextFormatFlags.Right | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPadding };
-        readonly ToolTip tip = new ToolTip();
+        readonly SoftTip tip = new SoftTip();
         readonly System.Windows.Forms.Timer stageTimer = new System.Windows.Forms.Timer { Interval = 3800 };
 
         List<CatGroup> cats = new List<CatGroup>();
         // Link rows for newer drivers on vendors' sites, shown under the installable ones.
         List<CatGroup> vendorCats = new List<CatGroup>();
-        bool scanning, working, checkedOnce, failedCheck;
+        bool scanning, working, checkedOnce, failedCheck, stoppedCheck;
         /// <summary>The last check found no network or no Internet: it runs again by itself once the network changes.</summary>
         bool offlineCheck, recheckPending;
         /// <summary>The footer's jobs: the check, the download queue, the Windows Update install.</summary>
@@ -42,14 +42,14 @@ namespace DriveUp
         string queueError;
         int stage, installedCount, attemptedCount;
         string error, retryNote;
+        /// <summary>Vendors' sites the last check could not ask, in a line; empty when all answered.</summary>
+        string vendorNote = "";
         UpdateResult lastResult;
-        // A firmware update was installed: it is flashed at the next restart, which needs the charger.
-        bool firmwarePending;
 
         public UpdatesPage(IHost host) : base(host)
         {
             ring.Click += (s, e) => { if (ring.Clickable) MainAction(); };
-            btnMain = new FlatButton("", "\uE895", ButtonKind.Primary);
+            btnMain = new FlatButton("", "@sync", ButtonKind.Primary);
             btnMain.SetBaseHeight(44);
             btnMain.Font = Theme.UiBold;
             btnMain.Click += (s, e) => MainAction();
@@ -57,9 +57,9 @@ namespace DriveUp
             Controls.Add(btnMain);
             Controls.Add(hint);
 
-            btnRecheck = new FlatButton("", "\uE72C", ButtonKind.Ghost);
+            btnRecheck = new FlatButton("", "@refresh", ButtonKind.Ghost) { Visible = false };
             btnRecheck.Click += (s, e) => StartCheck();
-            btnDownload = new FlatButton("", "\uE896", ButtonKind.Primary);
+            btnDownload = new FlatButton("", "@download", ButtonKind.Primary);
             btnDownload.Click += (s, e) => DownloadTicked();
             btnDownload.Visible = false;
             listCard.TitleBase = 52;
@@ -85,22 +85,19 @@ namespace DriveUp
             listCard.Resize += (s, e) => LayoutListCard();
             Controls.Add(listCard);
 
-            swRestore.Checked = Settings.RestorePoint;
-            swOnStart.Checked = Settings.CheckOnStart;
-            swRestore.CheckedChanged += (s, e) => { Settings.RestorePoint = swRestore.Checked; Settings.Save(); };
-            swOnStart.CheckedChanged += (s, e) => { Settings.CheckOnStart = swOnStart.Checked; Settings.Save(); };
-            btnShowProblems = new FlatButton("", "\uE7BA", ButtonKind.Ghost);
+            // Under the list, only when there are any: devices that need attention.
+            btnShowProblems = new FlatButton("", "@warning", ButtonKind.Ghost);
             btnShowProblems.SetBaseHeight(32);
+            btnShowProblems.Tint = () => Theme.Current.Warning;
             btnShowProblems.Click += (s, e) => Host.ShowDevices(true);
             btnShowProblems.Visible = false;
-            foreach (Control c in new Control[] { swRestore, swOnStart, info, attention, btnShowProblems }) optCard.Controls.Add(c);
-            optCard.Resize += (s, e) => LayoutOptCard();
-            Controls.Add(optCard);
+            Controls.Add(btnShowProblems);
 
             stageTimer.Tick += (s, e) => { stage++; UpdateHint(); };
             Inventory.Changed += () =>
             {
                 if (IsDisposed) return;
+                DropOldVendorRows();
                 UpdateInfo();
                 Host.UpdateStatus();
             };
@@ -111,26 +108,28 @@ namespace DriveUp
 
         void LayoutPage()
         {
-            // Same proportions as Wisp: the left column takes ~38 % and the ring fills it.
             int pad = S(16);
             int leftW = Math.Max(S(320), Math.Min(S(640), (int)(Width * 0.38)));
-            btnMain.SetBaseHeight(Height > S(760) ? 48 : 44);
-            int below = S(16) + btnMain.Height + S(10) + S(24);
-            int ringSize = Math.Max(S(160), Math.Min(S(600), Math.Min(leftW, Height - pad * 2 - below - S(20))));
+            btnMain.Big = true;
+            btnMain.SetBaseHeight(Height > S(560) ? 50 : 46);
+            int below = S(14) + btnMain.Height + S(8) + S(38);
+            // The largest thing on the page, but not out of scale with the rest of it.
+            int ringSize = Math.Max(S(160), Math.Min(Math.Min(S(380), (int)(leftW * 0.74f)), Height - pad * 2 - below));
             int top = Math.Max(pad, (Height - ringSize - below) / 2);
             ring.SetBounds(pad + (leftW - ringSize) / 2, top, ringSize, ringSize);
-            btnMain.Top = ring.Bottom + S(16);
+            btnMain.Top = ring.Bottom + S(14);
             PlaceMainButton(false);
-            hint.SetBounds(pad, btnMain.Bottom + S(10), leftW, S(24));
+            hint.SetBounds(pad, btnMain.Bottom + S(8), leftW, S(38));   // two lines
 
             int x = pad + leftW + S(20);
             int w = Math.Max(S(300), Width - x - pad);
-            int optH = S(108);
-            optCard.SetBounds(x, Height - pad - optH, w, optH);
-            listCard.SetBounds(x, pad, w, Math.Max(S(120), optCard.Top - S(12) - pad));
-            LayoutOptCard();
+            int lineH = problemsShown ? S(44) : 0;
+            line = new Rectangle(x, Height - lineH - S(4), w, lineH);
+            listCard.SetBounds(x, S(8), w, Math.Max(S(120), line.Top - S(8) - (problemsShown ? S(4) : 0)));
+            LayoutLine();
         }
 
+        Rectangle line;
         readonly object mainKey = new object();
 
         /// <summary>Centres the main button under the ring; a new caption changes its width smoothly.</summary>
@@ -144,12 +143,12 @@ namespace DriveUp
                 return;
             }
             int w0 = btnMain.Width, x0 = btnMain.Left;
-            Anim.Run(mainKey, 240, t => btnMain.SetBounds((int)Math.Round(Anim.Lerp(x0, x, t)), btnMain.Top, (int)Math.Round(Anim.Lerp(w0, w, t)), btnMain.Height));
+            Anim.Run(mainKey, 200, t => btnMain.SetBounds((int)Math.Round(Anim.Lerp(x0, x, t)), btnMain.Top, (int)Math.Round(Anim.Lerp(w0, w, t)), btnMain.Height));
         }
 
         int MainButtonWidth()
         {
-            return Math.Max(Math.Max(S(220), (int)(ring.Width * 0.55f)), btnMain.PreferredWidth + S(24));
+            return Math.Max(Math.Max(S(220), (int)(ring.Width * 0.8f)), btnMain.PreferredWidth + S(24));
         }
 
         void LayoutListCard()
@@ -157,32 +156,19 @@ namespace DriveUp
             btnRecheck.SetBaseHeight(32);
             btnRecheck.Location = new Point(listCard.Width - btnRecheck.Width - S(12), (listCard.TitleHeight - btnRecheck.Height) / 2);
             btnDownload.SetBaseHeight(32);
-            int right = btnRecheck.Visible ? btnRecheck.Left - S(8) : listCard.Width - S(12);
+            int right = recheckShown ? btnRecheck.Left - S(8) : listCard.Width - S(12);
             btnDownload.Location = new Point(right - btnDownload.Width, (listCard.TitleHeight - btnDownload.Height) / 2);
             list.SetBounds(S(2), listCard.TitleHeight, listCard.Width - S(4), listCard.Height - listCard.TitleHeight - S(6));
         }
 
-        void LayoutOptCard()
+        void LayoutLine()
         {
-            int x = S(18);
-            swRestore.Location = new Point(x, S(12));
-            swOnStart.Location = new Point(Math.Max(swRestore.Right + S(24), Math.Min(optCard.Width - swOnStart.Width - S(18), x + S(420))), S(12));
-            int y = S(58);
-            int right = optCard.Width - S(14);
-            if (btnShowProblems.Visible)
-            {
-                btnShowProblems.Location = new Point(right - btnShowProblems.Width, y + (S(32) - btnShowProblems.Height) / 2);
-                right = btnShowProblems.Left - S(4);
-            }
-            int aw = attention.Text.Length > 0 ? TextDraw.MeasureText(attention.Text, attention.Font, Size.Empty, TextFormatFlags.NoPadding).Width + S(4) : 0;
-            attention.SetBounds(right - aw, y, aw, S(32));
-            right -= aw + S(12);
-            info.SetBounds(x + S(2), y, Math.Max(S(60), right - x), S(32));
+            btnShowProblems.Location = new Point(line.Right - btnShowProblems.Width, line.Y + (line.Height - btnShowProblems.Height) / 2);
         }
 
         public override void ApplyScale()
         {
-            LayoutOptCard();
+            LayoutLine();
             LayoutListCard();
             LayoutPage();
             ring.Invalidate();
@@ -194,14 +180,6 @@ namespace DriveUp
         {
             listCard.Title = L.T("Доступные обновления", "Available updates");
             SetButton(btnRecheck, L.T("Проверить снова", "Check again"));
-            swRestore.Text = L.T("Точка восстановления перед установкой", "Restore point before installing");
-            swOnStart.Text = L.T("Проверять при запуске", "Check on start");
-            SetButton(btnShowProblems, L.T("Показать", "Show"));
-            tip.SetToolTip(swRestore, L.T("Если после обновления что-то пойдёт не так, Windows можно будет вернуть к этой точке.\n" +
-                "В Windows Server восстановления системы нет — там шаг пропускается.",
-                "If something goes wrong after an update, Windows can be rolled back to this point.\n" +
-                "Windows Server has no System Restore — the step is skipped there."));
-            tip.SetToolTip(swOnStart, L.T("Искать новые драйверы сразу при открытии DriveUP", "Look for new drivers as soon as DriveUP opens"));
             tip.SetToolTip(btnRecheck, L.T("Спросить Windows Update ещё раз", "Ask Windows Update again"));
             tip.SetToolTip(btnDownload, L.T("Скачать отмеченные драйверы по очереди — установить их можно разом на вкладке «Установка»",
                 "Download the ticked drivers one after another — install them together on the Install tab"));
@@ -210,7 +188,7 @@ namespace DriveUp
             UpdateTexts();
             UpdateInfo();
             UpdateEmpty();
-            LayoutOptCard();
+            LayoutLine();
             LayoutListCard();
             LayoutPage();
             list.Invalidate();
@@ -244,7 +222,7 @@ namespace DriveUp
                     ring.Caption = L.Word(Available, "обновление", "обновления", "обновлений", "update", "updates") + L.T(" драйверов", " available");
                     break;
                 case RingState.UpToDate:
-                    ring.Caption = VendorCount > 0 ? L.T("в Windows Update новее нет", "nothing newer in Windows Update")
+                    ring.Caption = VendorCount > 0 || vendorNote.Length > 0 ? L.T("в Windows Update новее нет", "nothing newer in Windows Update")
                                                    : L.T("все драйверы актуальны", "all drivers are up to date");
                     break;
                 case RingState.Done:
@@ -258,28 +236,28 @@ namespace DriveUp
             }
 
             bool hung = Hung;
-            if (hung) { btnMain.Text = L.T("Прервать установку", "Stop the install"); btnMain.Glyph = "\uE711"; }
-            else if (working && stopAsked) { btnMain.Text = L.T("Прерываем…", "Stopping…"); btnMain.Glyph = "\uE711"; }
-            else if (working) { btnMain.Text = L.T("Установка…", "Installing…"); btnMain.Glyph = "\uE896"; }
-            else if (scanning) { btnMain.Text = L.T("Проверка…", "Checking…"); btnMain.Glyph = "\uE895"; }
+            if (hung) { btnMain.Text = L.T("Прервать установку", "Stop the install"); btnMain.Glyph = "@close"; }
+            else if (working && stopAsked) { btnMain.Text = L.T("Прерываем…", "Stopping…"); btnMain.Glyph = "@close"; }
+            else if (working) { btnMain.Text = L.T("Установка…", "Installing…"); btnMain.Glyph = "@download"; }
+            else if (scanning) { btnMain.Text = L.T("Проверка…", "Checking…"); btnMain.Glyph = "@sync"; }
             else if (ring.State == RingState.Ready)
             {
                 btnMain.Text = sel > 0 ? L.T("Установить", "Install") + " (" + sel + ")" : L.T("Отметьте обновления", "Tick updates to install");
-                btnMain.Glyph = "\uE896";
+                btnMain.Glyph = "@download";
             }
             else
             {
-                btnMain.Text = checkedOnce ? L.T("Проверить снова", "Check again") : L.T("Проверить обновления", "Check for updates");
-                btnMain.Glyph = "\uE895";
+                btnMain.Text = checkedOnce || stoppedCheck ? L.T("Проверить снова", "Check again") : L.T("Проверить обновления", "Check for updates");
+                btnMain.Glyph = "@sync";
             }
             PlaceMainButton(true);
             btnMain.Enabled = hung || (!working && !scanning && (ring.State != RingState.Ready || sel > 0));
             btnRecheck.Enabled = !working && !scanning;
-            swRestore.Enabled = !working;
-            bool showRecheck = cats.Count > 0 && ring.State != RingState.Idle;
-            if (btnRecheck.Visible != showRecheck)
+            // (Not beside the same words on the large button.)
+            bool showRecheck = cats.Count > 0 && ring.State != RingState.Idle && ring.State != RingState.Error && ring.State != RingState.UpToDate;
+            if (recheckShown != showRecheck)
             {
-                btnRecheck.Visible = showRecheck;
+                btnRecheck.Visible = recheckShown = showRecheck;
                 if (showRecheck) btnRecheck.Appear();
             }
             ring.Clickable = btnMain.Enabled;
@@ -304,55 +282,57 @@ namespace DriveUp
             else if (working) { }
             else if (ring.State == RingState.Error) hint.SetText(error ?? "");
             else if (ring.State == RingState.Ready)
-                hint.SetText(retryNote ?? L.T("Во время установки экран может мигнуть", "The screen may flicker while installing"));
+                hint.SetText(retryNote ?? (vendorNote.Length > 0 ? vendorNote : null) ?? L.T("Во время установки экран может мигнуть", "The screen may flicker while installing"));
             else if (ring.State == RingState.Done && lastResult != null && lastResult.RebootRequired)
                 hint.SetText(L.T("Изменения вступят в силу после перезагрузки", "Changes take effect after a restart"));
             else if (ring.State == RingState.UpToDate)
                 hint.SetText(VendorCount > 0
-                    ? L.T("На сайтах производителей есть новее: ", "Newer on vendors' sites: ") + VendorCount + L.T(" — в списке справа", " — see the list")
+                    ? L.T("На сайтах производителей новее: ", "Newer on vendors' sites: ") + VendorCount + (vendorNote.Length > 0 ? " · " + vendorNote : "")
+                    : vendorNote.Length > 0 ? vendorNote
                     : L.T("Новее нет ни в Windows Update, ни на сайтах производителей", "Nothing newer in Windows Update or on vendors' sites"));
             else if (ring.State == RingState.Idle)
-                hint.SetText(L.T("Драйверы — из официального каталога Microsoft", "Drivers come from the official Microsoft catalog"));
+                hint.SetText(L.T("Драйверы — из каталога Microsoft и с сайтов производителей", "Drivers come from Microsoft's catalog and the makers' sites"));
             else hint.SetText("");
         }
 
         void UpdateInfo()
         {
             int problems = Inventory.Attention;
-            string text = Settings.LastCheck == DateTime.MinValue
-                ? L.T("Проверок ещё не было", "Not checked yet")
-                : L.T("Последняя проверка: ", "Last checked: ") + L.When(Settings.LastCheck);
-            if (Inventory.DevicesLoaded)
-                text += "  ·  " + L.Count(Inventory.Devices.Count, "устройство", "устройства", "устройств", "device", "devices");
-            info.SetText(text);
-            attention.ForeOverride = Theme.Current.Warning;
-            attention.SetText(problems > 0 ? L.T("Требуют внимания: ", "Need attention: ") + problems : "");
+            if (problems > 0) SetButton(btnShowProblems, "Требуют внимания", "Need attention", ": " + problems);
+            tip.SetToolTip(btnShowProblems, L.T("Показать эти устройства", "Show these devices"));
             bool show = problems > 0;
-            if (show != btnShowProblems.Visible)
+            if (show != problemsShown)
             {
-                btnShowProblems.Visible = show;
+                btnShowProblems.Visible = problemsShown = show;
+                LayoutPage();
                 if (show) btnShowProblems.Appear();
             }
-            LayoutOptCard();
+            LayoutLine();
         }
 
         void UpdateEmpty()
         {
             if (failedCheck)
             {
-                list.EmptyGlyph = "\uE7BA";
-                list.EmptyText = L.T("Windows Update не ответил. ", "Windows Update did not answer. ") + (error ?? "");
+                list.EmptyGlyph = "@warning";
+                list.EmptyText = L.T("Windows Update не ответил", "Windows Update did not answer");
+            }
+            else if (stoppedCheck)
+            {
+                list.EmptyGlyph = "@close";
+                list.EmptyText = L.T("Проверка остановлена — обновления не известны. Нажмите «Проверить снова»", "The check was stopped, so updates are unknown. Click \"Check again\"");
             }
             else if (!checkedOnce)
             {
-                list.EmptyGlyph = "\uE895";
-                list.EmptyText = L.T("Нажмите «Проверить обновления» — DriveUP спросит Windows Update о новых драйверах для этого компьютера",
-                    "Click \"Check for updates\" — DriveUP will ask Windows Update for newer drivers for this PC");
+                list.EmptyGlyph = "@sync";
+                list.EmptyText = L.T("Нажмите «Проверить обновления» — DriveUP спросит Windows Update и сайты производителей о новых драйверах",
+                    "Click \"Check for updates\" — DriveUP will ask Windows Update and the makers' sites for newer drivers");
             }
             else
             {
-                list.EmptyGlyph = "\uE73E";
-                list.EmptyText = L.T("Все драйверы актуальны", "All drivers are up to date");
+                list.EmptyGlyph = "@check";
+                list.EmptyText = vendorNote.Length == 0 ? L.T("Все драйверы актуальны", "All drivers are up to date")
+                    : L.T("Windows Update новее не предлагает. ", "Windows Update offers nothing newer. ") + vendorNote;
             }
             list.Invalidate();
         }
@@ -366,7 +346,11 @@ namespace DriveUp
         // Stopping asks Windows Update to abort; if the agent does not let go within 90 s, DriveUP stops waiting
         // (the thread is left behind, its late result is ignored: installRun).
         int installRun;
-        bool stopAsked, hungShown;
+        volatile bool stopAsked;
+        bool hungShown;
+        /// <summary>This run has reached Windows Update (before that only the restore point is made), and its install phase.</summary>
+        volatile bool wuBegan;
+        bool wuInstalling;
         DateTime lastMove = DateTime.UtcNow, stopAt;
         float lastOverall = -1;
         System.Windows.Forms.Timer hangTimer;
@@ -379,10 +363,12 @@ namespace DriveUp
             if (IsDisposed || !working) { if (hangTimer != null) hangTimer.Stop(); return; }
             if (stopAsked)
             {
-                if ((DateTime.UtcNow - stopAt).TotalSeconds < 90) return;
+                // Still at the restore point: Windows Update was never asked, and the worker ends by itself.
+                if (!wuBegan || (DateTime.UtcNow - stopAt).TotalSeconds < 90) return;
                 // Windows Update did not let go: give up on it, keep what is known.
                 int run = installRun;
                 installRun++;
+                Abandoned.Add(installThread);
                 var updates = current ?? new List<DriverUpdate>();
                 var result = new UpdateResult { Error = L.T("установка прервана — Windows Update не ответил", "install stopped — Windows Update did not respond") };
                 foreach (var u in updates)
@@ -392,7 +378,9 @@ namespace DriveUp
                     u.Status = L.T("Прервано: Windows Update завис — перезагрузите компьютер", "Stopped: Windows Update hung — restart the PC");
                     result.Failed.Add(u);
                 }
-                result.RebootRequired = true;
+                // Hung while downloading, nothing was changed: no restart to ask for.
+                result.RebootRequired = wuInstalling || result.Installed.Count > 0;
+                if (wuInstalling && updates.Any(Firmware.Is)) Restart.FirmwareStaged();
                 InstallDone(updates, result, false, null, false);
                 return;
             }
@@ -418,7 +406,7 @@ namespace DriveUp
                         "уже установленные останутся, остальные не будут установлены.",
                         "DriveUP asks Windows Update to stop. The driver being installed now is finished or rolled back by Windows; " +
                         "drivers already installed stay, the rest are not installed."),
-                    L.T("Прервать", "Stop"), "\uE711", true))
+                    L.T("Прервать", "Stop"), "@close", true))
                 return false;
             StopNow();
             return true;
@@ -436,7 +424,7 @@ namespace DriveUp
                                       "DriveUP asks Windows Update to stop. The driver being installed now is finished or rolled back by Windows; " +
                                       "drivers already installed stay. If Windows Update does not respond within a minute and a half, DriveUP stops waiting.\n\n" +
                                       "Restarting the PC afterwards is best."), (int)(DateTime.UtcNow - lastMove).TotalMinutes),
-                    L.T("Прервать", "Stop"), "\uE711", true))
+                    L.T("Прервать", "Stop"), "@close", true))
                 return;
             StopNow();
         }
@@ -452,6 +440,7 @@ namespace DriveUp
             hint.SetText(L.T("Останавливаю Windows Update…", "Stopping Windows Update…"));
         }
         public bool Installing { get { return working; } }
+
 
         protected override void FirstActivate()
         {
@@ -483,13 +472,10 @@ namespace DriveUp
             if (Inventory.DevicesLoaded) return;
             var th = new Thread(() =>
             {
-                Dictionary<string, Bitmap> icons;
-                var devs = Inventory.LoadDevices(out icons);
+                var devs = Inventory.LoadDevices();
                 Post(() =>
                 {
-                    if (!Inventory.DevicesLoaded) Inventory.SetDevices(devs, icons);
-                    // The Devices tab got there first: these icons (about 150 bitmaps) are nobody's.
-                    else if (icons != null) foreach (var b in icons.Values) if (b != null) b.Dispose();
+                    if (!Inventory.DevicesLoaded) Inventory.SetDevices(devs);
                 });
             }) { IsBackground = true, Priority = ThreadPriority.BelowNormal };
             th.Start();
@@ -499,9 +485,10 @@ namespace DriveUp
         {
             if (Busy) return;
             scanning = true;
-            failedCheck = false;
+            failedCheck = stoppedCheck = false;
             offlineCheck = false;
             retryNote = null;
+            vendorNote = "";
             error = null;
             stage = 0;
             stageTimer.Start();
@@ -516,6 +503,7 @@ namespace DriveUp
                 }, 200);
             else list.Loading = true;
             UpdateTexts();
+            UpdatePickButton();
             int run = ++checkRun;
             var task = checkTask = Host.BeginTask(L.T("Поиск обновлений · шаг 1 из 3: устройства", "Update check · step 1 of 3: devices"),
                 3, 6000, () => { CancelCheck(run); return true; });
@@ -523,12 +511,10 @@ namespace DriveUp
 
             var th = new Thread(() =>
             {
-                Dictionary<string, Bitmap> icons;
-                var devs = Inventory.LoadDevices(out icons);
+                var devs = Inventory.LoadDevices();
                 Post(() =>
                 {
-                    if (run == checkRun) Inventory.SetDevices(devs, icons);
-                    else if (icons != null) foreach (var b in icons.Values) if (b != null) b.Dispose();   // a stopped check's icons are nobody's
+                    if (run == checkRun) Inventory.SetDevices(devs);
                 });
                 if (run != checkRun) return;
                 task.Stage(1, L.T("Поиск обновлений · шаг 2 из 3: интернет", "Update check · step 2 of 3: Internet"), 4000);
@@ -550,13 +536,14 @@ namespace DriveUp
                     ? L.T("Поиск обновлений · шаг 3 из 3: Windows Update и производители", "Update check · step 3 of 3: Windows Update and vendors")
                     : L.T("Поиск обновлений · шаг 3 из 3: сервер обновлений сети", "Update check · step 3 of 3: network update server"), 45000);
                 List<VendorUpdate> vendors = null;
+                List<VendorFailure> unasked = null;
                 PcInfo pc = null;
                 var vt = new Thread(() =>
                 {
                     try
                     {
                         pc = PcInfo.Read();
-                        if (online) vendors = VendorCheck.CheckAll(devs, pc);
+                        if (online && (devs.Count > 0 || Inventory.DevicesError == null)) vendors = VendorCheck.CheckAll(devs, pc, out unasked);
                     }
                     catch { }
                     vendorsDone = true;
@@ -580,6 +567,12 @@ namespace DriveUp
                 // A little longer than the vendor check's own limit (40 s): its partial results still arrive.
                 var rts = ReadRuntimes();
                 vt.Join(46000);
+                // No list at all: none of them was asked (no Internet, or the check itself failed).
+                string note = vendors != null ? VendorFailure.Text(unasked) : L.T("Сайты производителей не проверены", "Vendors' sites were not checked");
+                int missed = vendors != null && unasked.All(u => u.Vendor != "Microsoft") ? CatalogSource.Unchecked : 0;
+                if (missed > 0) note += (note.Length > 0 ? " · " : "") + (CatalogSource.Waiting ? L.T("каталог Microsoft просит подождать несколько минут, не проверено: ", "the Microsoft catalog asks to wait a few minutes, not checked: ")
+                    : L.T("каталог Microsoft не ответил вовремя, не проверено: ", "the Microsoft catalog did not answer in time, not checked: ")) + L.Count(missed, "устройство", "устройства", "устройств", "device", "devices");
+                RunUI(() => { if (run == checkRun) { vendorNote = note; tip.SetToolTip(hint, note); } });
                 RunUI(() => { if (run == checkRun) CheckDone(found, err, vendors ?? new List<VendorUpdate>(), pc, rts, noNet); });
             }) { IsBackground = true };
             th.SetApartmentState(ApartmentState.MTA);
@@ -591,12 +584,14 @@ namespace DriveUp
         {
             if (run != checkRun || !scanning) return;
             checkRun++;
+            CatalogSource.StopCheck();
             scanning = false;
             stageTimer.Stop();
             if (checkTask != null) checkTask.Stopped();
             Host.EndTask(checkTask);
             checkTask = null;
             list.Loading = false;
+            stoppedCheck = true;
             ring.SetState(RingState.Idle);
             UpdateEmpty();
             UpdateTexts();
@@ -612,20 +607,23 @@ namespace DriveUp
             Host.EndTask(checkTask, found != null);
             checkTask = null;
             checkedOnce = true;
+            if (found != null) Inventory.Place(found);
             vendors = NotFromWindowsUpdate(vendors, found);
-            vendorCats = VendorGroups(vendors).Concat(RuntimeGroups(runtimes)).ToList();
+            vendorCats = VendorGroups(OncePerPackage(vendors)).Concat(RuntimeGroups(runtimes)).ToList();
+            UpdatePickButton();
             if (found == null)
             {
                 failedCheck = true;
-                error = err;
+                string again = offline ? L.T(" · проверю снова, когда подключение появится", " · will check again once connected") : "";
+                error = err + again;
                 Inventory.SetUpdates(null, vendors, pc);
                 list.Loading = false;
                 if (vendorCats.Count > 0) Transition.CrossFade(list, () => list.SetGroups(vendorCats), 260);
                 UpdateEmpty();
                 ring.SetState(RingState.Error);
                 UpdateTexts();
-                Host.ShowToast(L.T("Не удалось проверить обновления: ", "Could not check for updates: ") + err +
-                    (offline ? L.T(" · проверю снова, когда подключение появится", " · will check again once connected") : ""), ToastKind.Error);
+                // On this page the reason stands under the button already.
+                if (!Visible) Host.ShowToast(L.T("Не удалось проверить обновления: ", "Could not check for updates: ") + error, ToastKind.Error);
                 Host.UpdateStatus();
                 return;
             }
@@ -652,37 +650,37 @@ namespace DriveUp
         {
             switch ((key ?? "").ToLowerInvariant())
             {
-                case "display": ru = "Видеокарты"; en = "Display adapters"; glyph = "\uE7F4"; return;
-                case "monitor": ru = "Мониторы"; en = "Monitors"; glyph = "\uE7F4"; return;
-                case "net": ru = "Сеть"; en = "Network"; glyph = "\uE839"; return;
-                case "bluetooth": ru = "Bluetooth"; en = "Bluetooth"; glyph = "\uE702"; return;
+                case "display": ru = "Видеокарты"; en = "Display adapters"; glyph = "@gpu"; return;
+                case "monitor": ru = "Мониторы"; en = "Monitors"; glyph = "@screen"; return;
+                case "net": ru = "Сеть"; en = "Network"; glyph = "@cable"; return;
+                case "bluetooth": ru = "Bluetooth"; en = "Bluetooth"; glyph = "@bluetooth"; return;
                 case "media":
                 case "audioendpoint":
-                case "audioprocessingobject": ru = "Звук"; en = "Sound"; glyph = "\uE767"; return;
+                case "audioprocessingobject": ru = "Звук"; en = "Sound"; glyph = "@sound"; return;
                 case "camera":
-                case "image": ru = "Камеры и сканеры"; en = "Cameras and scanners"; glyph = "\uE722"; return;
+                case "image": ru = "Камеры и сканеры"; en = "Cameras and scanners"; glyph = "@camera"; return;
                 case "printer":
-                case "printqueue": ru = "Принтеры"; en = "Printers"; glyph = "\uE749"; return;
+                case "printqueue": ru = "Принтеры"; en = "Printers"; glyph = "@printer"; return;
                 case "usb":
-                case "usbdevice": ru = "USB"; en = "USB"; glyph = "\uE88E"; return;
+                case "usbdevice": ru = "USB"; en = "USB"; glyph = "@usb"; return;
                 case "hidclass":
-                case "keyboard": ru = "Устройства ввода"; en = "Input devices"; glyph = "\uE765"; return;
-                case "mouse": ru = "Мыши"; en = "Mice"; glyph = "\uE962"; return;
-                case "system": ru = "Системные устройства"; en = "System devices"; glyph = "\uE770"; return;
-                case "firmware": ru = "Прошивки"; en = "Firmware"; glyph = "\uE950"; return;
-                case "processor": ru = "Процессоры"; en = "Processors"; glyph = "\uE950"; return;
+                case "keyboard": ru = "Устройства ввода"; en = "Input devices"; glyph = "@keyboard"; return;
+                case "mouse": ru = "Мыши"; en = "Mice"; glyph = "@mouse"; return;
+                case "system": ru = "Системные устройства"; en = "System devices"; glyph = "@board"; return;
+                case "firmware": ru = "Прошивки"; en = "Firmware"; glyph = "@cpu"; return;
+                case "processor": ru = "Процессоры"; en = "Processors"; glyph = "@cpu"; return;
                 case "softwarecomponent":
-                case "extension": ru = "Компоненты драйверов"; en = "Driver components"; glyph = "\uEA86"; return;
+                case "extension": ru = "Компоненты драйверов"; en = "Driver components"; glyph = "@apps"; return;
                 case "diskdrive":
                 case "hdc":
-                case "scsiadapter": ru = "Накопители"; en = "Storage"; glyph = "\uEDA2"; return;
-                case "biometric": ru = "Биометрия"; en = "Biometrics"; glyph = "\uE928"; return;
-                case "sensor": ru = "Датчики"; en = "Sensors"; glyph = "\uE957"; return;
-                case "battery": ru = "Питание"; en = "Batteries"; glyph = "\uE83F"; return;
-                case "securitydevices": ru = "Безопасность"; en = "Security"; glyph = "\uE83D"; return;
-                case "smartcardreader": ru = "Смарт-карты"; en = "Smart cards"; glyph = "\uE8D7"; return;
-                case "ports": ru = "Порты"; en = "Ports"; glyph = "\uE964"; return;
-                default: ru = "Другие устройства"; en = "Other devices"; glyph = "\uF158"; return;
+                case "scsiadapter": ru = "Накопители"; en = "Storage"; glyph = "@disk"; return;
+                case "biometric": ru = "Биометрия"; en = "Biometrics"; glyph = "@finger"; return;
+                case "sensor": ru = "Датчики"; en = "Sensors"; glyph = "@sensor"; return;
+                case "battery": ru = "Питание"; en = "Batteries"; glyph = "@battery"; return;
+                case "securitydevices": ru = "Безопасность"; en = "Security"; glyph = "@shield"; return;
+                case "smartcardreader": ru = "Смарт-карты"; en = "Smart cards"; glyph = "@id"; return;
+                case "ports": ru = "Порты"; en = "Ports"; glyph = "@port"; return;
+                default: ru = "Другие устройства"; en = "Other devices"; glyph = "@other"; return;
             }
         }
 
@@ -729,16 +727,23 @@ namespace DriveUp
         /// </summary>
         /// <summary>
         /// The vendor and catalog rows without what Windows Update offers itself: the catalog's copy of the very update
-        /// (the same id), and a catalog driver for a device Windows Update already has one for. Shown twice, the same
-        /// driver was installed by the ring and then again from the Install tab.
+        /// (the same id), and a catalog driver for a device Windows Update already has one for (not a step back, nor only
+        /// an addition to the driver). Shown twice, the same driver was installed by the ring and then again from the Install tab.
         /// </summary>
         static List<VendorUpdate> NotFromWindowsUpdate(List<VendorUpdate> vendors, List<DriverUpdate> wu)
         {
             if (wu == null || wu.Count == 0) return vendors;
             var ids = new HashSet<string>(wu.Select(u => u.Id), StringComparer.OrdinalIgnoreCase);
-            var devs = new HashSet<Device>(wu.Where(u => u.Device != null).Select(u => u.Device));
+            var full = wu.Where(u => !u.Older && !Regex.IsMatch(u.ClassKey, @"^(Extension|Software\s?Component)", RegexOptions.IgnoreCase)).ToList();
             return vendors.Where(v => !(v.CatalogId.Length > 0 && ids.Contains(v.CatalogId)) &&
-                                      !(v.Vendor == "Microsoft" && v.Device != null && devs.Contains(v.Device))).ToList();
+                                      !(v.Vendor == "Microsoft" && v.Device != null && full.Any(u => v.Device == u.Device || v.Device.MatchesId(u.HardwareId)))).ToList();
+        }
+
+        /// <summary>One catalog package may suit several devices (two parts of one sound card): one row, one download.</summary>
+        static List<VendorUpdate> OncePerPackage(List<VendorUpdate> vendors)
+        {
+            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            return vendors.Where(v => v.CatalogId.Length == 0 || seen.Add(v.CatalogId)).ToList();
         }
 
         List<CatGroup> VendorGroups(List<VendorUpdate> vendors)
@@ -750,7 +755,7 @@ namespace DriveUp
                 bool catalog = vendor == "Microsoft";
                 var cg = new CatGroup
                 {
-                    Tag = "vendor:" + vendor, Glyph = catalog ? "\uE896" : "\uE774", Expanded = true,
+                    Tag = "vendor:" + vendor, Glyph = catalog ? "@download" : "@globe", Expanded = true,
                     Name = () => catalog ? L.T("В каталоге Microsoft Update", "In the Microsoft Update Catalog") : L.T("На сайте ", "On the ") + vendor + L.T("", " site"),
                 };
                 foreach (var v in grp)
@@ -777,7 +782,7 @@ namespace DriveUp
                 var rows = cg.Items;
                 cg.Desc = () => L.Count(rows.Count, "драйвер новее", "драйвера новее", "драйверов новее", "newer driver", "newer drivers") +
                     (catalog ? L.T("  ·  отметьте и скачайте, установка — на вкладке «Установка»", "  ·  tick and download, then install on the Install tab")
-                     : rows.Any(i => i.Pick) ? L.T("  ·  файл производителя, подпись проверяется; установка — на «Установке»", "  ·  the vendor's own file, signature checked; install on the Install tab")
+                     : rows.Any(i => i.Pick) ? L.T("  ·  подпись проверяется, установка — на «Установке»", "  ·  signature checked, install on the Install tab")
                      : L.T("  ·  скачайте и перетащите на «Установку»", "  ·  download, then drop it on the Install tab"));
                 result.Add(cg);
             }
@@ -814,12 +819,28 @@ namespace DriveUp
             string text = L.T("Скачать отмеченные", "Download ticked") + " (" + n + ")";
             if (btnDownload.Text != text) SetButton(btnDownload, text);
             bool show = n > 0;
-            if (btnDownload.Visible != show)
+            if (downloadShown != show)
             {
-                btnDownload.Visible = show;
+                btnDownload.Visible = downloadShown = show;
                 if (show) btnDownload.Appear();
             }
             LayoutListCard();
+        }
+
+        /// <summary>A vendor's driver that has been installed since (on the Install tab): its row is no longer newer than what the device has.</summary>
+        void DropOldVendorRows()
+        {
+            if (scanning || working) return;
+            var now = new HashSet<VendorUpdate>(Inventory.Vendors);
+            int gone = 0;
+            foreach (var g in vendorCats) gone += g.Items.RemoveAll(i => i.Tag is VendorUpdate && !now.Contains((VendorUpdate)i.Tag));
+            if (gone == 0) return;
+            vendorCats.RemoveAll(g => g.Items.Count == 0);
+            var shown = cats.Concat(vendorCats).ToList();
+            Transition.CrossFade(list, () => list.SetGroups(shown), 200);
+            UpdatePickButton();
+            UpdateEmpty();
+            UpdateTexts();
         }
 
         void DownloadTicked()
@@ -978,18 +999,19 @@ namespace DriveUp
             if (missing.Count == 0) return new List<CatGroup>();
             var g = new CatGroup
             {
-                Tag = "runtimes", Glyph = "\uE74C", Expanded = missing.Count <= 6,
+                Tag = "runtimes", Glyph = "@packet", Expanded = missing.Count <= 6,
                 Name = () => L.T("Компоненты для программ и игр", "Components for programs and games"),
-                Desc = () => L.Count(missing.Count, "не хватает компонента", "не хватает компонентов", "не хватает компонентов", "component missing", "components missing") +
+                Desc = () => (L.T("не хватает ", "") + L.Count(missing.Count, "компонента", "компонентов", "компонентов", "component missing", "components missing")) +
                              L.T("  ·  с сайта Microsoft, подпись проверяется", "  ·  from Microsoft, signature checked"),
             };
-            if (missing.Count > 1)
+            var fit = missing.Where(r => !r.Ended).ToList();
+            if (fit.Count > 1)
                 g.Items.Add(new CatItem
                 {
                     Size = 0, Badge = L.T("установить", "install"),
                     Name = () => L.T("Установить все недостающие", "Install everything missing"),
-                    Note = () => string.Join(", ", missing.Select(r => r.Name)),
-                    Open = () => InstallRuntimes(missing),
+                    Note = () => string.Join(", ", fit.Select(r => r.Name)),
+                    Open = () => InstallRuntimes(fit),
                 });
             foreach (var r in found)
             {
@@ -997,9 +1019,10 @@ namespace DriveUp
                 bool old = r.Value;
                 g.Items.Add(new CatItem
                 {
-                    Size = 0, Badge = old ? L.T("обновить", "update") : L.T("установить", "install"),
+                    Size = 0, Badge = rt.Page != null ? L.T("страница", "page") : old ? L.T("обновить", "update") : L.T("установить", "install"),
                     Name = () => rt.Name,
-                    Note = () => old ? L.T("установлена старая версия", "an old version is installed") : L.T("не установлен", "not installed"),
+                    Note = () => (old ? L.T("установлена старая версия", "an old version is installed") : L.T("не установлен", "not installed")) +
+                        (rt.Ended ? L.T("  ·  больше не поддерживается, нужен только старым программам", "  ·  no longer supported, only older programs need it") : ""),
                     Open = () => InstallRuntimes(new List<Runtime> { rt }),
                 });
             }
@@ -1012,7 +1035,8 @@ namespace DriveUp
             if (!Host.CanStartOperation()) return;
             Runtimes.Install(Host, this, items, (ok, errors) =>
             {
-                if (errors.Count == 0) Host.ShowToast(L.T("Установлено компонентов: ", "Components installed: ") + ok, ToastKind.Success);
+                if (errors.Count == 0 && ok == 0) Host.ShowToast(L.T("Установка компонентов прервана", "The components' install was stopped"), ToastKind.Info);
+                else if (errors.Count == 0) Host.ShowToast(L.T("Установлено компонентов: ", "Components installed: ") + ok, ToastKind.Success);
                 else Host.ShowToast(string.Join("\n", errors.Take(3)), ok > 0 ? ToastKind.Info : ToastKind.Error);
                 // What is still missing.
                 var th = new Thread(() =>
@@ -1036,15 +1060,17 @@ namespace DriveUp
         {
             if (u.Status.Length > 0) return u.Status;
             var parts = new List<string>();
-            if (Firmware.Is(u)) parts.Add(L.T("прошивка — ставится при перезагрузке, только от сети", "firmware — flashed at the restart, on mains power only"));
+            if (Firmware.Is(u)) parts.Add(L.T("при перезагрузке, от сети", "at the restart, on mains power"));
             if (u.VersionText.Length > 0) parts.Add(u.VersionText);
-            if (u.Date.HasValue) parts.Add(L.Date(u.Date.Value));
+            if (u.Date.HasValue && !Firmware.Is(u)) parts.Add(L.Date(u.Date.Value));
             string s = Firmware.Is(u) ? parts[0] + (parts.Count > 1 ? "  ·  " + string.Join(L.T(" от ", ", "), parts.Skip(1)) : "")
                                       : string.Join(L.T(" от ", ", "), parts);
-            if (u.Device != null && u.Device.VersionText.Length > 0)
+            // (A firmware's "driver" is a stub of Windows: its version says nothing about the BIOS.)
+            if (u.Device != null && u.Device.VersionText.Length > 0 && !(Firmware.Is(u) && !u.Device.ThirdParty))
                 s += L.T("  ·  сейчас ", "  ·  now ") + u.Device.VersionText;
             else if (u.Device != null && !u.Device.HasDriver)
                 s += L.T("  ·  сейчас без драйвера", "  ·  no driver now");
+            if (u.Older) s = L.T("старее установленного  ·  ", "older than the installed one  ·  ") + s;
             return s;
         }
 
@@ -1065,7 +1091,7 @@ namespace DriveUp
 
         void DoInstall()
         {
-            if (Busy || !Host.CanStartOperation()) return;
+            if (Busy) return;
             // A second install of the same updates on top of the one Windows Update is still finishing.
             if (installThread != null && installThread.IsAlive)
             {
@@ -1073,6 +1099,7 @@ namespace DriveUp
                                    "Windows Update is still finishing the stopped install — wait or restart the PC"), ToastKind.Info);
                 return;
             }
+            if (!Host.CanStartOperation()) return;
             var items = AllItems().Where(i => i.Checked).ToList();
             var updates = items.Select(i => (DriverUpdate)i.Tag).ToList();
             if (updates.Count == 0)
@@ -1082,7 +1109,7 @@ namespace DriveUp
             }
             // Firmware only with its own confirmation and the charger plugged in; otherwise the rest goes without it.
             var firmware = updates.Where(Firmware.Is).ToList();
-            if (firmware.Count > 0 && !Firmware.Confirm(Host.Window, firmware.Count))
+            if (firmware.Count > 0 && !Firmware.Confirm(Host.Window, firmware.Count, updates.Count == firmware.Count))
             {
                 foreach (var ci in items.Where(i => firmware.Contains((DriverUpdate)i.Tag))) ci.Checked = false;
                 items = items.Where(i => i.Checked).ToList();
@@ -1092,6 +1119,21 @@ namespace DriveUp
                 list.RefreshChecks();
                 list.Invalidate();
                 if (updates.Count == 0 || Busy || !Host.CanStartOperation()) return;
+            }
+            if (WinUpdate.RestartPending())
+            {
+                if (ThemedDialog.Confirm(Host.Window, L.T("Сначала перезагрузка", "Restart first"),
+                        L.T("Windows ждёт перезагрузки после прошлых обновлений. До неё новые драйверы могут не установиться.\n" +
+                            "Сохраните открытые документы и перезагрузите компьютер.\n\n«Отмена» — попробовать установить сейчас.",
+                            "Windows is waiting for a restart after earlier updates. Until then new drivers may fail to install.\n" +
+                            "Save your open documents and restart the PC.\n\nCancel tries to install now.") +
+                        (Restart.FirmwarePending ? Firmware.RestartNote : ""),
+                        L.T("Перезагрузить", "Restart now"), "@refresh", false))
+                {
+                    Restart.Now(Host);
+                    return;
+                }
+                if (Busy || !Host.CanStartOperation()) return;
             }
             working = true;
             list.Locked = true;
@@ -1114,6 +1156,7 @@ namespace DriveUp
             int run = ++installRun;
             current = updates;
             stopAsked = false;
+            wuBegan = wuInstalling = false;
             hungShown = false;
             lastMove = DateTime.UtcNow;
             lastOverall = -1;
@@ -1130,9 +1173,9 @@ namespace DriveUp
                 bool rpOk = false;
                 if (wantPoint)
                 {
-                    rpNote = SysRestore.Create("DriveUP: " + L.T("обновление драйверов", "driver update"), out rpOk);
+                    rpNote = SysRestore.Create("DriveUP: " + L.T("обновление драйверов", "driver update"), out rpOk, () => stopAsked);
                     Post(() => ring.SetProgress(0.04f));
-                    if (!SysRestore.Resolve(AskUI, Host.Window, "DriveUP: " + L.T("обновление драйверов", "driver update"), ref rpNote, ref rpOk))
+                    if (!SysRestore.Resolve(AskUI, Host.Window, "DriveUP: " + L.T("обновление драйверов", "driver update"), ref rpNote, ref rpOk, () => stopAsked))
                     {
                         var cancelled = new UpdateResult { Error = L.T("отменено: нет точки восстановления", "cancelled: no restore point") };
                         foreach (var u in updates)
@@ -1162,12 +1205,14 @@ namespace DriveUp
                     return;
                 }
                 UpdateResult result;
+                wuBegan = true;
                 try
                 {
                     int lastIdx = -1, lastPhase = -1;
                     result = WinUpdate.Install(updates, (phase, frac, idx) => Post(() =>
                     {
                         if (run != installRun) return;   // given up on: a late report must not move the new state
+                        if (phase == 1) wuInstalling = true;
                         float baseP = wantPoint ? 0.04f : 0;
                         float overall = baseP + (1 - baseP) * (phase == 0 ? frac * 0.45f : 0.45f + frac * 0.55f);
                         if (overall != lastOverall || idx != lastIdx || phase != lastPhase)
@@ -1203,7 +1248,8 @@ namespace DriveUp
                 }
                 catch (Exception ex)
                 {
-                    result = new UpdateResult { Error = WinUpdate.ErrorText(ex) };
+                    // Left in the middle of the install: what it was doing is known only after a restart.
+                    result = new UpdateResult { Error = WinUpdate.ErrorText(ex), RebootRequired = WinUpdate.LeftInstalling };
                     foreach (var u in updates)
                     {
                         // Installed before the stop (or the hang): it stays installed and counts.
@@ -1230,7 +1276,8 @@ namespace DriveUp
             lastResult = result;
             installedCount = result.Installed.Count;
             attemptedCount = updates.Count;
-            if (result.Installed.Any(Firmware.Is)) firmwarePending = true;
+            if (result.Installed.Any(Firmware.Is) || WinUpdate.LeftInstalling && updates.Any(Firmware.Is)) Restart.FirmwareStaged();
+            if (result.RebootRequired) PendingRestart.Mark(true);
             Host.EndTask(installTask, result.Failed.Count == 0 && result.Error == null);
             installTask = null;
             ring.SetProgress(1);
@@ -1248,14 +1295,14 @@ namespace DriveUp
                 foreach (var g in vendorCats)
                     g.Items.RemoveAll(i => { var vu = i.Tag as VendorUpdate; return vu != null && vu.Device != null && updated.Contains(vu.Device) && Downloads.Of(vu) == null; });
             vendorCats.RemoveAll(g => g.Items.Count == 0);
+            UpdatePickButton();
             if (result.Installed.Count > 0)
             {
                 // Versions changed: read the devices again (the Devices tab and vendor rows follow).
                 var th = new Thread(() =>
                 {
-                    Dictionary<string, Bitmap> icons;
-                    var devs = Inventory.LoadDevices(out icons);
-                    Post(() => Inventory.SetDevices(devs, icons));
+                    var devs = Inventory.LoadDevices();
+                    Post(() => Inventory.SetDevices(devs));
                 }) { IsBackground = true };
                 th.SetApartmentState(ApartmentState.STA);
                 th.Start();
@@ -1280,7 +1327,7 @@ namespace DriveUp
 
             // What failed stays ticked in the list and the ring stays "ready": one click tries again.
             int remaining = left.Sum(g => g.Items.Count);
-            if (remaining > 0)
+            if (remaining > 0 && (result.Error != null || result.Failed.Count > 0))
                 retryNote = L.T("Не удалось: ", "Failed: ") + (result.Error ?? (result.Failed.Count > 0 ? result.Failed[0].Status : "")) +
                             L.T(" — можно повторить", " — you can try again");
             Anim.Delay(260, () =>
@@ -1320,29 +1367,10 @@ namespace DriveUp
                 text += " · " + rpNote;
             Host.ShowToast(text, installedCount == 0 ? ToastKind.Error : (result.Failed.Count > 0 ? ToastKind.Info : ToastKind.Success));
 
-            if (result.RebootRequired) Anim.Delay(900, AskRestart);
-        }
-
-        void AskRestart()
-        {
-            if (ThemedDialog.Confirm(Host.Window, L.T("Нужна перезагрузка", "Restart needed"),
-                L.T("Новые драйверы начнут работать после перезагрузки.\nСохраните открытые документы и перезагрузите компьютер.",
-                    "The new drivers start working after a restart.\nSave your open documents and restart the PC.") +
-                (firmwarePending ? Firmware.RestartNote : ""),
-                L.T("Перезагрузить", "Restart now"), "\uE777", false))
-            {
-                string problem = firmwarePending ? Firmware.PowerProblem() : null;
-                if (problem != null)
-                {
-                    ThemedDialog.Info(Host.Window, L.T("Сначала подключите зарядку", "Plug in the charger first"), problem, true);
-                    return;
-                }
-                try
-                {
-                    UserShell.RestartPc();
-                }
-                catch (Exception ex) { Host.ShowToast(ex.Message, ToastKind.Error); }
-            }
+            if (result.RebootRequired)
+                Anim.Delay(900, () => Restart.Ask(Host,
+                    L.T("Новые драйверы начнут работать после перезагрузки.\nСохраните открытые документы и перезагрузите компьютер.",
+                        "The new drivers start working after a restart.\nSave your open documents and restart the PC.")));
         }
 
         public override string Status
@@ -1355,7 +1383,7 @@ namespace DriveUp
                 var parts = new List<string>();
                 if (Inventory.DevicesLoaded)
                     parts.Add(L.T("Устройств: ", "Devices: ") + Inventory.Devices.Count);
-                if (checkedOnce && !failedCheck)
+                if (checkedOnce && !failedCheck && !stoppedCheck)
                     parts.Add(L.T("обновлений: ", "updates: ") + Available + (Available > 0 ? L.T(" · выбрано: ", " · selected: ") + Selected : ""));
                 parts.Add(Settings.LastCheck == DateTime.MinValue ? L.T("ещё не проверялось", "not checked yet")
                     : L.T("последняя проверка: ", "last checked: ") + L.When(Settings.LastCheck));

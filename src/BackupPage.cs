@@ -14,17 +14,19 @@ namespace DriveUp
     /// </summary>
     class BackupPage : Page
     {
-        readonly Panel toolbar = new BufferedPanel(), listHost = new BufferedPanel(), content = new BufferedPanel(), bottom = new BufferedPanel();
+        readonly Panel toolbar = new BufferedPanel(), listHost = new ListFrame(), content = new BufferedPanel();
         readonly Segmented filter;
-        readonly FlatButton btnBackup, btnRestore, btnCleanup, btnOpen, btnChange;
+        readonly FlatButton btnBackup, btnRestore, btnCleanup;
         readonly SearchBox search = new SearchBox();
         readonly ThemedListView lv = new ThemedListView();
-        readonly StatusText where = new StatusText();
         readonly System.Windows.Forms.Timer searchDebounce = new System.Windows.Forms.Timer { Interval = 200 };
-        readonly ToolTip tip = new ToolTip();
+        readonly SoftTip tip = new SoftTip();
 
         List<DriverPackage> packages = new List<DriverPackage>();
         bool loading, loaded, working;
+        /// <summary>The last read failed (why), and packages Windows has but DriveUP could not find.</summary>
+        string loadError;
+        int unread;
         Activity loadTask, workTask;
         /// <summary>A stop makes the loading thread's late answer stale.</summary>
         int loadRun;
@@ -38,12 +40,12 @@ namespace DriveUp
             toolbar.Dock = DockStyle.Top;
             toolbar.Height = S(60);
             filter = new Segmented(new[] { "", "" }, new[] { "", "" }, 0);
-            filter.SelectedIndexChanged += (s, e) => Transition.CrossFade(listHost, Render, 200);
-            btnBackup = Button("\uE74E", ButtonKind.Primary);
+            filter.SelectedIndexChanged += (s, e) => Transition.Through(listHost, Render, filter.Side, true);
+            btnBackup = Button("@save", ButtonKind.Primary);
             btnBackup.Click += (s, e) => DoBackup();
-            btnRestore = Button("\uE777");
+            btnRestore = Button("@undo");
             btnRestore.Click += (s, e) => DoRestore();
-            btnCleanup = Button("\uE74D", ButtonKind.Danger);
+            btnCleanup = Button("@trash", ButtonKind.Danger);
             btnCleanup.Click += (s, e) => DoCleanup();
             search.TextChanged += (s, e) => { searchDebounce.Stop(); searchDebounce.Start(); };
             searchDebounce.Tick += (s, e) =>
@@ -55,40 +57,25 @@ namespace DriveUp
             toolbar.Resize += (s, e) => LayoutToolbar();
 
             lv.CheckBoxesEx = true;
-            lv.Icons = Inventory.Icons;
-            lv.DefaultGlyph = "\uE8A5";
+            lv.DefaultGlyph = "@file";
             lv.Numeric = new[] { false, false, false, true, true, true, false };
             lv.SortColumn = 0;
             lv.DotColumn = 6;
             lv.CheckChanged += (s, e) => UpdateButtons();
             lv.ItemActivate += (s, e) => OpenStoreFolder();
             foreach (int w in new[] { 220, 170, 170, 120, 100, 100, 160 }) lv.Columns.Add("", S(w));
-            lv.ColumnWeights = new[] { 0.2f, 0.16f, 0.16f, 0.12f, 0.1f, 0.1f, 0.16f };
+            lv.ColumnWeights = new[] { 0.26f, 0.2f, 0f, 0.14f, 0.12f, 0.11f, 0.17f };
             lv.ColumnMins = new[] { 150, 110, 110, 90, 80, 72, 110 };
+            lv.HiddenColumn = 2;   // the kind: the icon tells it
             lv.Loading = true;
             lv.Dock = DockStyle.Fill;
-            listHost.Padding = new Padding(1);
             listHost.Controls.Add(lv);
-
-            bottom.Dock = DockStyle.Bottom;
-            bottom.Height = S(46);
-            btnOpen = new FlatButton("", "\uED25", ButtonKind.Ghost);
-            btnOpen.SetBaseHeight(32);
-            btnOpen.Click += (s, e) => OpenBackupFolder();
-            btnChange = new FlatButton("", "\uE70F", ButtonKind.Ghost);
-            btnChange.SetBaseHeight(32);
-            btnChange.Click += (s, e) => ChangeFolder();
-            bottom.Controls.Add(where);
-            bottom.Controls.Add(btnOpen);
-            bottom.Controls.Add(btnChange);
-            bottom.Resize += (s, e) => LayoutBottom();
 
             content.Padding = new Padding(S(16), 0, S(16), 0);
             content.Dock = DockStyle.Fill;
             content.Controls.Add(listHost);
             listHost.Dock = DockStyle.Fill;
             Controls.Add(content);
-            Controls.Add(bottom);
             Controls.Add(toolbar);
         }
 
@@ -96,7 +83,7 @@ namespace DriveUp
         {
             base.ApplyTheme();
             foreach (Control c in Controls) c.BackColor = Theme.Current.Bg;
-            listHost.BackColor = Theme.Current.Border;
+            listHost.BackColor = Theme.Current.Surface;
             search.ApplyTheme();
             lv.ApplyTheme();
         }
@@ -104,61 +91,61 @@ namespace DriveUp
         public override void ApplyLanguage()
         {
             filter.SetTexts(new[] { L.T("Все", "All"), L.T("Старые версии", "Old versions") });
-            SetButton(btnRestore, L.T("Восстановить из копии…", "Restore from a backup…"));
-            SetButton(btnOpen, L.T("Открыть", "Open"));
-            SetButton(btnChange, L.T("Изменить…", "Change…"));
-            search.SetCue(L.T("Поиск драйверов", "Search drivers"));
-            tip.SetToolTip(btnBackup, L.T("Копии отмеченных драйверов — готовые к установке папки. Пригодятся после переустановки Windows.",
-                "Copies of the ticked drivers — folders ready to install. Handy after reinstalling Windows."));
+            captions[btnRestore] = L.T("Восстановить из копии…", "Restore from a backup…");
+            search.SetCue(L.T("Поиск", "Search"));
             tip.SetToolTip(btnRestore, L.T("Выберите папку с копией — драйверы откроются на вкладке «Установка»",
                 "Choose a backup folder — the drivers open on the Install tab"));
-            tip.SetToolTip(btnCleanup, L.T("Старые версии драйверов, которыми не пользуется ни одно устройство.\nПеред удалением DriveUP сохранит их копию.",
-                "Old driver versions no device uses.\nDriveUP saves a copy of them before removing."));
+            tip.SetToolTip(btnCleanup, L.T("Старые версии драйверов, которыми не пользуется ни одно устройство. Перед удалением DriveUP сохранит их копию.",
+                "Old driver versions no device uses. DriveUP saves a copy of them before removing."));
             string[] cols = { L.T("Драйвер", "Driver"), L.T("Поставщик", "Provider"), L.T("Тип", "Type"), L.T("Версия", "Version"),
                               L.T("Дата", "Date"), L.T("Размер", "Size"), L.T("Состояние", "Status") };
             for (int i = 0; i < cols.Length; i++) lv.Columns[i].Text = cols[i];
-            if (loaded) Render();
+            if (loaded || (!loading && loadRun > 0)) Render();
             UpdateWhere();
             UpdateButtons();
             LayoutToolbar();
-            LayoutBottom();
         }
 
         public override void ApplyScale()
         {
             toolbar.Height = S(60);
-            bottom.Height = S(46);
             content.Padding = new Padding(S(16), 0, S(16), 0);
             LayoutToolbar();
-            LayoutBottom();
         }
+
+        /// <summary>The buttons' full captions (a narrow window hides them).</summary>
+        readonly Dictionary<FlatButton, string> captions = new Dictionary<FlatButton, string>();
 
         void LayoutToolbar()
         {
             int x = S(16), y = (toolbar.Height - S(Theme.ControlH)) / 2;
             filter.Location = new Point(x, y);
             x = filter.Right + S(20);
-            foreach (var b in new[] { btnBackup, btnRestore, btnCleanup })
+            // A narrow window: the search stays, the buttons give up their captions (tooltips explain them), the least used first.
+            var shown = new[] { btnBackup, btnRestore, btnCleanup }.Where(b => b != btnCleanup || cleanupShown).ToList();
+            var full = shown.ToDictionary(b => b, b => captions.ContainsKey(b) ? captions[b] : b.Text);
+            Func<FlatButton, int> wide = b => S(48) + TextDraw.MeasureText(full[b], Theme.UiFont, Size.Empty, TextFormatFlags.NoPadding).Width + S(8);
+            int room = toolbar.Width - x - S(140) - S(32);
+            var bare = new HashSet<FlatButton>();
+            foreach (var b in new[] { btnRestore, btnCleanup, btnBackup })
+                if (shown.Contains(b) && shown.Sum(k => bare.Contains(k) ? S(48) : wide(k)) > room) bare.Add(b);
+            foreach (var b in shown)
             {
+                string want = bare.Contains(b) ? "" : full[b];
+                if (b.Text != want) SetButton(b, want);
                 b.Location = new Point(x, y);
                 x = b.Right + S(8);
             }
             int w = Math.Max(S(140), Math.Min(S(280), toolbar.Width - x - S(32)));
             search.SetBounds(toolbar.Width - S(16) - w, y, w, S(Theme.ControlH));
-            search.Visible = toolbar.Width - x - S(32) >= S(140);
-        }
-
-        void LayoutBottom()
-        {
-            int y = (bottom.Height - btnOpen.Height) / 2;
-            btnChange.Location = new Point(bottom.Width - S(16) - btnChange.Width, y);
-            btnOpen.Location = new Point(btnChange.Left - S(6) - btnOpen.Width, y);
-            where.SetBounds(S(18), 0, Math.Max(S(60), btnOpen.Left - S(28)), bottom.Height);
         }
 
         void UpdateWhere()
         {
-            where.SetText(L.T("Копии сохраняются в: ", "Backups go to: ") + Settings.BackupDir);
+            // The folder is opened and changed from the menu.
+            tip.SetToolTip(btnBackup, L.T("Копии отмеченных драйверов — готовые к установке папки. Пригодятся после переустановки Windows.",
+                "Copies of the ticked drivers — folders ready to install. Handy after reinstalling Windows.") + "\n" +
+                L.T("Папка: ", "Folder: ") + DriverStore.BackupDir + L.T(" (сменить — в меню)", " (change it in the menu)"));
         }
 
         public override void FocusSearch() { search.FocusBox(); }
@@ -170,6 +157,8 @@ namespace DriveUp
 
         protected override void OnActivated()
         {
+            // The first read was stopped: opening the tab again reads it after all.
+            if (!loaded && !loading) { Load(); return; }
             if (stale && loaded && !working && !loading)
             {
                 stale = false;
@@ -188,6 +177,7 @@ namespace DriveUp
         {
             if (loading) return;
             loading = true;
+            if (!loaded) lv.Loading = true;
             int run = ++loadRun;
             loadTask = Host.BeginTask(L.T("Чтение хранилища драйверов…", "Reading the driver store…"), 1, 8000, cancel: () =>
             {
@@ -197,6 +187,7 @@ namespace DriveUp
                 if (loadTask != null) loadTask.Stopped();
                 Host.EndTask(loadTask);
                 loadTask = null;
+                if (!loaded) Render();   // the placeholder rows go: "stopped" is said instead
                 UpdateButtons();
                 return true;
             }, quiet: !Visible);
@@ -205,10 +196,12 @@ namespace DriveUp
             var th = new Thread(() =>
             {
                 List<DriverPackage> list;
-                try { list = DriverStore.Load(Devices.InfsInUse()); }
-                catch { list = new List<DriverPackage>(); }   // includes a failed device list: show nothing rather than guess
+                string error = null;
+                var missed = new List<string>();
+                try { list = DriverStore.Load(Devices.InfsInUse(), missed); }
+                catch (Exception ex) { list = new List<DriverPackage>(); error = ex.Message; }   // includes a failed device list: show nothing rather than guess
                 foreach (var p in list) if (ticked.Contains(p.Oem)) p.IsChecked = false;
-                Post(() => { if (run == loadRun) ApplyData(list); });
+                Post(() => { if (run == loadRun) ApplyData(list, error, missed.Count); });
                 if (run != loadRun) return;
                 foreach (var p in list)
                 {
@@ -220,13 +213,14 @@ namespace DriveUp
             th.Start();
         }
 
-        void ApplyData(List<DriverPackage> list)
+        void ApplyData(List<DriverPackage> list, string error, int missed)
         {
             loading = false;
             loaded = true;
-            Host.EndTask(loadTask);
+            loadError = error;
+            unread = missed;
+            Host.EndTask(loadTask, error == null);
             loadTask = null;
-            foreach (var p in list) Inventory.EnsureClassIcon(p.ClassGuid);
             packages = list;
             Transition.CrossFade(listHost, Render, 260);
             UpdateButtons();
@@ -260,21 +254,31 @@ namespace DriveUp
             lv.Items.AddRange(rows.ToArray());
             lv.Sort();
             lv.EndUpdate();
-            lv.Loading = !loaded;
-            lv.FitLastColumn();
-            if (q.Length > 0)
+            lv.Loading = !loaded && loading;
+            lv.Refit();
+            if (!loaded)
             {
-                lv.EmptyGlyph = "\uE721";
+                lv.EmptyGlyph = "@close";
+                lv.EmptyText = L.T("Чтение прервано — нажмите F5, чтобы прочитать хранилище", "Reading was stopped — press F5 to read the store");
+            }
+            else if (loadError != null)
+            {
+                lv.EmptyGlyph = "@warning";
+                lv.EmptyText = L.T("Не удалось прочитать хранилище драйверов: ", "Could not read the driver store: ") + loadError;
+            }
+            else if (q.Length > 0)
+            {
+                lv.EmptyGlyph = "@search";
                 lv.EmptyText = L.T("Ничего не найдено по запросу ", "Nothing matches ") + L.Quote(q);
             }
             else if (oldOnly)
             {
-                lv.EmptyGlyph = "\uE73E";
+                lv.EmptyGlyph = "@check";
                 lv.EmptyText = L.T("Старых версий нет — хранилище в порядке", "No old versions — the store is tidy");
             }
             else
             {
-                lv.EmptyGlyph = "\uE8A5";
+                lv.EmptyGlyph = "@file";
                 lv.EmptyText = L.T("Сторонних драйверов нет: всё, что стоит, — из комплекта Windows", "No third-party drivers: everything installed comes with Windows");
             }
             Host.UpdateStatus();
@@ -295,15 +299,19 @@ namespace DriveUp
                 if (row.SubItems[i].Text != cells[i]) row.SubItems[i].Text = cells[i];
         }
 
+        bool cleanupShown = true;
+
         void UpdateButtons()
         {
             int sel = packages.Count(p => p.IsChecked);
             int old = packages.Count(p => p.Outdated);
             string t1 = sel > 0 ? " (" + sel + ")" : "", t3 = old > 0 ? " (" + old + ")" : "";
-            if (btnBackup.Text != L.T("Сохранить копию", "Back up") + t1) SetButton(btnBackup, "Сохранить копию", "Back up", t1);
-            if (btnCleanup.Text != L.T("Удалить старые версии", "Remove old versions") + t3) SetButton(btnCleanup, "Удалить старые версии", "Remove old versions", t3);
+            captions[btnBackup] = L.T("Сохранить копию", "Back up") + t1;
+            captions[btnCleanup] = L.T("Удалить старые версии", "Remove old versions") + t3;
             btnBackup.Enabled = sel > 0 && !working && !loading;
             btnCleanup.Enabled = old > 0 && !working && !loading;
+            // Nothing old to remove: no button about it.
+            if (cleanupShown != old > 0) { cleanupShown = old > 0; btnCleanup.Visible = cleanupShown; if (cleanupShown) btnCleanup.Appear(); }
             btnRestore.Enabled = !working;
             filter.Enabled = !working;
             LayoutToolbar();
@@ -317,7 +325,7 @@ namespace DriveUp
             var items = packages.Where(p => p.IsChecked).ToList();
             if (items.Count == 0 || working || !Host.CanStartOperation()) return;
             string dest;
-            try { dest = DriverStore.NewBackupFolder(Settings.BackupDir); }
+            try { dest = DriverStore.NewBackupFolder(DriverStore.BackupDir); }
             catch (Exception ex)
             {
                 Host.ShowToast(L.T("Не удалось создать папку: ", "Could not create the folder: ") + ex.Message, ToastKind.Error);
@@ -330,30 +338,35 @@ namespace DriveUp
             var th = new Thread(() =>
             {
                 var errors = new List<string>();
+                var copied = new HashSet<DriverPackage>();
                 int ok = DriverStore.Backup(items, dest, (done, total) =>
                 {
                     task.Progress((float)done / Math.Max(1, total), string.Format(L.T("Резервная копия: {0} из {1}", "Backup: {0} of {1}"), done, total));
-                    Post(() => where.SetText(string.Format(L.T("Копирование: {0} из {1}…", "Copying: {0} of {1}…"), done, total)));
-                }, errors, null, () => stopWork);
+                }, errors, copied, () => stopWork);
                 Post(() =>
                 {
                     working = false;
                     Host.EndTask(workTask, errors.Count == 0);
                     workTask = null;
-                    lastBackup = dest;
+                    // Stopped half-way: said as such everywhere, or a part would pass for the whole copy.
+                    bool part = ok + errors.Count < items.Count;
+                    string partText = string.Format(L.T("Копирование прервано: сохранено {0} из {1}", "Backup stopped: {0} of {1} saved"), ok, items.Count);
+                    if (ok > 0) lastBackup = dest;
                     UpdateWhere();
                     UpdateButtons();
-                    Journal.Add(JournalKind.Backup, ok, errors.Count, dest);
-                    foreach (var p in items)
+                    Journal.Add(JournalKind.Backup, ok, errors.Count, (part ? partText + " · " : "") + dest);
+                    foreach (var p in copied)
                     {
                         var row = RowOf(p);
                         if (row != null) lv.Flash(new[] { row }, Theme.Current.Success);
                     }
-                    if (errors.Count > 0 && ok == 0)
+                    if (part)
+                        Host.ShowToast(partText + (errors.Count > 0 ? L.T(" · не удалось: ", " · failed: ") + errors.Count : ""), ToastKind.Info);
+                    else if (errors.Count > 0 && ok == 0)
                         Host.ShowToast(L.T("Копия не сохранена: ", "Backup failed: ") + errors[0], ToastKind.Error);
                     else
                         Host.ShowToast(L.T("Копия сохранена: ", "Backup saved: ") + L.Count(ok, "драйвер", "драйвера", "драйверов", "driver", "drivers") +
-                            (errors.Count > 0 ? L.T(" · не удалось: ", " · failed: ") + errors.Count : "") + L.T(" — «Открыть» внизу", " — \"Open\" below"),
+                            (errors.Count > 0 ? L.T(" · не удалось: ", " · failed: ") + errors.Count : "") + L.T(" · папка копий — в меню", " · the backup folder is in the menu"),
                             errors.Count > 0 ? ToastKind.Info : ToastKind.Success);
                 });
             }) { IsBackground = true };
@@ -362,7 +375,7 @@ namespace DriveUp
 
         void DoRestore()
         {
-            string start = lastBackup ?? (Directory.Exists(Settings.BackupDir) ? Settings.BackupDir : null);
+            string start = lastBackup ?? (Directory.Exists(DriverStore.BackupDir) ? DriverStore.BackupDir : null);
             string path = FolderPicker.Pick(Host.Window, L.T("Папка с резервной копией драйверов", "Driver backup folder"), start);
             if (path != null) Host.InstallFrom(new[] { path });
         }
@@ -377,10 +390,10 @@ namespace DriveUp
                     "No device uses them: each has a newer version of the same driver.") +
                 (bytes > 0 ? L.T(" Освободится ", " Frees ") + L.Size(bytes) + "." : "") + "\n" +
                 L.T("Перед удалением DriveUP сохранит их копию в папке резервных копий.", "DriveUP saves a copy of them to the backup folder first.");
-            if (!ThemedDialog.Confirm(Host.Window, L.T("Старые версии драйверов", "Old driver versions"), msg, L.T("Удалить", "Remove"), "\uE74D", true)) return;
+            if (!ThemedDialog.Confirm(Host.Window, L.T("Старые версии драйверов", "Old driver versions"), msg, L.T("Удалить", "Remove"), "@trash", true)) return;
 
             string dest;
-            try { dest = DriverStore.NewBackupFolder(Path.Combine(Settings.BackupDir, L.T("Удалённые старые версии", "Removed old versions"))); }
+            try { dest = DriverStore.NewBackupFolder(Path.Combine(DriverStore.BackupDir, L.T("Удалённые старые версии", "Removed old versions"))); }
             catch (Exception ex)
             {
                 Host.ShowToast(L.T("Не удалось создать папку для копии: ", "Could not create the backup folder: ") + ex.Message, ToastKind.Error);
@@ -399,6 +412,7 @@ namespace DriveUp
                 // Without a copy a package stays: removal must always be undoable.
                 var removed = new List<DriverPackage>();
                 var failed = new List<Tuple<DriverPackage, string>>();
+                bool stopped = false;
                 // The list may be minutes old: ask Windows again which packages devices use right now.
                 HashSet<string> usedNow = null;
                 try { usedNow = Devices.InfsInUse(); } catch { }
@@ -407,7 +421,7 @@ namespace DriveUp
                 {
                     task.Progress((float)step++ / Math.Max(1, old.Count));
                     // Stopped: the rest stay in the store (nothing half done).
-                    if (stopWork) { failed.Add(Tuple.Create(p, L.T("не удалялся — прервано", "not removed — stopped"))); continue; }
+                    if (stopWork) { stopped = true; break; }
                     if (usedNow == null) { failed.Add(Tuple.Create(p, L.T("не удалось проверить, используется ли пакет", "could not check whether the package is used"))); continue; }
                     if (usedNow.Contains(p.Oem)) { failed.Add(Tuple.Create(p, L.T("теперь используется устройством", "now used by a device"))); continue; }
                     if (!copied.Contains(p)) { failed.Add(Tuple.Create(p, L.T("копия не сохранена", "no backup copy"))); continue; }
@@ -415,14 +429,15 @@ namespace DriveUp
                     if (DriverStore.Remove(p, out err)) removed.Add(p);
                     else failed.Add(Tuple.Create(p, err));
                 }
-                Post(() => CleanupDone(removed, failed, dest));
+                Post(() => CleanupDone(removed, failed, dest, stopped));
             }) { IsBackground = true };
             th.Start();
         }
 
-        void CleanupDone(List<DriverPackage> removed, List<Tuple<DriverPackage, string>> failed, string dest)
+        void CleanupDone(List<DriverPackage> removed, List<Tuple<DriverPackage, string>> failed, string dest, bool stopped)
         {
             working = false;
+            if (stopped && workTask != null) workTask.Stopped();
             Host.EndTask(workTask, failed.Count == 0);
             workTask = null;
             long bytes = removed.Where(p => p.Size > 0).Sum(p => p.Size);
@@ -443,17 +458,18 @@ namespace DriveUp
                     string.Join(", ", removed.Select(p => p.Original + " " + p.VersionText)) + " · " + L.T("копия: ", "copy: ") + dest);
             string text = removed.Count > 0
                 ? L.T("Удалено старых версий: ", "Old versions removed: ") + removed.Count + (bytes > 0 ? " · " + L.Size(bytes) : "")
-                : L.T("Ничего не удалено: ", "Nothing removed: ") + (failed.Count > 0 ? failed[0].Item2 : "");
+                : failed.Count > 0 ? L.T("Ничего не удалено: ", "Nothing removed: ") + failed[0].Item2 : L.T("Ничего не удалено", "Nothing removed");
             if (removed.Count > 0 && failed.Count > 0) text += L.T(" · не удалось: ", " · failed: ") + failed.Count;
-            Host.ShowToast(text, removed.Count == 0 ? ToastKind.Error : (failed.Count > 0 ? ToastKind.Info : ToastKind.Success));
+            if (stopped) text = L.T("Прервано. ", "Stopped. ") + text;
+            Host.ShowToast(text, removed.Count == 0 && failed.Count > 0 ? ToastKind.Error : (failed.Count > 0 || stopped ? ToastKind.Info : ToastKind.Success));
         }
 
-        void OpenBackupFolder()
+        public void OpenBackupFolder()
         {
-            string path = lastBackup ?? Settings.BackupDir;
+            string path = lastBackup ?? DriverStore.BackupDir;
             try
             {
-                Directory.CreateDirectory(path);
+                if (!Directory.Exists(path)) DriverStore.MakeRoot(path);
                 UserShell.Explore("\"" + path + "\"");
             }
             catch (Exception ex) { Host.ShowToast(ex.Message, ToastKind.Error); }
@@ -468,11 +484,11 @@ namespace DriveUp
             catch { }
         }
 
-        void ChangeFolder()
+        public void ChangeFolder()
         {
-            string path = FolderPicker.Pick(Host.Window, L.T("Куда сохранять резервные копии", "Where to save backups"), Settings.BackupDir);
+            string path = FolderPicker.Pick(Host.Window, L.T("Куда сохранять резервные копии", "Where to save backups"), DriverStore.BackupDir);
             if (path == null) return;
-            Settings.BackupRoot = path.Equals(Settings.DefaultBackupRoot, StringComparison.OrdinalIgnoreCase) ? "" : path;
+            Settings.BackupRoot = path.Equals(DriverStore.DefaultBackupRoot, StringComparison.OrdinalIgnoreCase) ? "" : path;
             Settings.Save();
             lastBackup = null;
             UpdateWhere();
@@ -484,13 +500,14 @@ namespace DriveUp
         {
             get
             {
-                if (!loaded) return L.T("Загрузка…", "Loading…");
+                if (!loaded) return loading || loadRun == 0 ? L.T("Загрузка…", "Loading…") : L.T("Чтение прервано — нажмите F5", "Reading was stopped — press F5");
+                if (loadError != null) return L.T("Не удалось прочитать хранилище драйверов", "Could not read the driver store");
                 if (working) return L.T("Работаем с хранилищем драйверов…", "Working with the driver store…");
                 var old = packages.Where(p => p.Outdated).ToList();
-                return string.Format(L.T("Сторонних драйверов: {0}  ·  используются: {1}  ·  старых версий: {2} ({3})  ·  всего занимают: {4}",
-                    "Third-party drivers: {0}  ·  in use: {1}  ·  old versions: {2} ({3})  ·  total size: {4}"),
-                    packages.Count, packages.Count(p => p.InUse), old.Count, L.Size(old.Where(p => p.Size > 0).Sum(p => p.Size)),
-                    L.Size(packages.Where(p => p.Size > 0).Sum(p => p.Size)));
+                return string.Format(L.T("Драйверов: {0} · {1}", "Drivers: {0} · {1}"), packages.Count, L.Size(packages.Where(p => p.Size > 0).Sum(p => p.Size))) +
+                    L.T("  ·  используются: ", "  ·  in use: ") + packages.Count(p => p.InUse) +
+                    (old.Count > 0 ? L.T("  ·  старых версий: ", "  ·  old versions: ") + old.Count + " · " + L.Size(old.Where(p => p.Size > 0).Sum(p => p.Size)) : L.T("  ·  старых версий нет", "  ·  no old versions")) +
+                    (unread > 0 ? L.T("  ·  не удалось прочитать: ", "  ·  could not read: ") + unread : "");
             }
         }
     }

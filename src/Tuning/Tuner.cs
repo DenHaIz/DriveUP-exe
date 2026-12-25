@@ -2,6 +2,7 @@
 using System.Collections.Generic;
 using System.Globalization;
 using System.Linq;
+using System.Text.RegularExpressions;
 
 namespace DriveUp
 {
@@ -68,6 +69,8 @@ namespace DriveUp
         public NetFinding Finding;
 
         public bool Actionable { get { return Kind == TuneKind.Change; } }
+        /// <summary>A row of its own with the same content: ticks and states set on it stay with it.</summary>
+        public TuneRow Copy() { return (TuneRow)MemberwiseClone(); }
         /// <summary>Can be run (again): not started yet, or failed last time.</summary>
         public bool Ready { get { return State == TuneState.Idle || State == TuneState.Failed; } }
     }
@@ -84,6 +87,25 @@ namespace DriveUp
         public static readonly List<TuneMode> Modes = new List<TuneMode>();
         /// <summary>The computer the rows were made for (texts show the battery side only on laptops).</summary>
         public static Machine Pc;
+
+        /// <summary>"80,5" and the like: at rest the processor stays well above its lowest clock.</summary>
+        /// <summary>
+        /// What this computer's own Balanced plan has for a processor setting, on laptops for the mains side only. Performance
+        /// cores may have another value there than efficient ones: then one for each kind.
+        /// </summary>
+        static string PlanValue(Machine m, Guid setting, uint usual)
+        {
+            var each = new List<string>();
+            uint first = PowerApi.BalancedDefault(PowerApi.SubProcessor, setting, usual);
+            for (int kind = 0; kind < Math.Max(1, Math.Min(3, CpuKinds.Count)); kind++)
+            {
+                string d = (kind == 0 ? first : PowerApi.BalancedDefault(PowerApi.SubProcessor, PowerApi.ForKind(setting, kind), first)).ToString(CultureInfo.InvariantCulture);
+                each.Add(d + (m.Mobile ? ",*" : "," + d));
+            }
+            return each.Distinct().Count() == 1 ? each[0] : string.Join(";", each);
+        }
+
+        static bool HighFloor(string v) { int n; return int.TryParse(v.Split(',')[0], out n) && n > 20; }
 
         public static string CategoryName(TuneCat c)
         {
@@ -162,7 +184,7 @@ namespace DriveUp
         static Tuner()
         {
             // ----- power: the plan first, then the settings inside it (they go to the plan that ends up active) -----
-            var power = Add(new PowerPlan(), "power", TuneCat.Power, "\uE945", () => L.T("Схема питания", "Power plan"));
+            var power = Add(new PowerPlan(), "power", TuneCat.Power, "@bolt", () => L.T("Схема питания", "Power plan"));
             var boost = Add(new PowerSetting(PowerApi.SubProcessor, PowerApi.BoostMode)
             {
                 Text = v =>
@@ -177,49 +199,54 @@ namespace DriveUp
                         default: return v.ToString(CultureInfo.InvariantCulture);
                     }
                 },
-            }, "boost", TuneCat.Power, "\uEC4A", () => L.T("Турбо-буст процессора", "Processor boost"));
-            var minState = Add(new PowerSetting(PowerApi.SubProcessor, PowerApi.MinState) { Text = Percent },
-                "minstate", TuneCat.Power, "\uE9D9", () => L.T("Минимальная частота процессора", "Minimum processor state"));
+                // 1 to 4 all mean "on" to a processor that manages its clock itself (every one since about 2016).
+                Same = (now, want) => (now == 0) == (want == 0),
+            }, "boost", TuneCat.Power, "@gauge", () => L.T("Турбо-буст процессора", "Processor boost"));
+            var minState = Add(new PowerSetting(PowerApi.SubProcessor, PowerApi.MinState) { PerCoreKind = true, Text = Percent },
+                "minstate", TuneCat.Power, "@low", () => L.T("Минимальная частота процессора", "Minimum processor state"));
             var cores = Add(new PowerSetting(PowerApi.SubProcessor, PowerApi.MinCores)
             {
+                PerCoreKind = true,
                 Text = v => v >= 100 ? L.T("все ядра активны", "all cores active") : L.T("парковка, от ", "parking, at least ") + v + L.T(" % ядер", " % of cores"),
-            }, "cores", TuneCat.Power, "\uE950", () => L.T("Парковка ядер", "Core parking"));
+            }, "cores", TuneCat.Power, "@cpu", () => L.T("Парковка ядер", "Core parking"));
             var epp = Add(new PowerSetting(PowerApi.SubProcessor, PowerApi.EnergyPreference)
             {
+                PerCoreKind = true,
                 Text = v => v + (v <= 10 ? L.T(" — скорость", " — speed") : v >= 60 ? L.T(" — экономия", " — saving") : L.T(" — баланс", " — balance")),
-            }, "epp", TuneCat.Power, "\uE9F5", () => L.T("Приоритет энергии процессора (EPP)", "Processor energy preference (EPP)"));
+            }, "epp", TuneCat.Power, "@sliders", () => L.T("Приоритет энергии процессора (EPP)", "Processor energy preference (EPP)"));
             var aspm = Add(new PowerSetting(PowerApi.SubPciExpress, PowerApi.LinkPower)
             {
                 Text = v => v == 0 ? L.T("выключено", "off") : v == 1 ? L.T("умеренное", "moderate") : L.T("максимальное", "maximum"),
-            }, "aspm", TuneCat.Power, "\uE964", () => L.T("Энергосбережение PCI Express", "PCI Express power saving"));
+            }, "aspm", TuneCat.Power, "@port", () => L.T("Энергосбережение PCI Express", "PCI Express power saving"));
             var usb = Add(new PowerSetting(PowerApi.SubUsb, PowerApi.UsbSuspend)
             {
                 Text = v => v == 0 ? L.T("выключено", "off") : L.T("включено", "on"),
-            }, "usb", TuneCat.Power, "\uE88E", () => L.T("Засыпание USB-устройств", "USB selective suspend"));
+            }, "usb", TuneCat.Power, "@usb", () => L.T("Засыпание USB-устройств", "USB selective suspend"));
             var disk = Add(new PowerSetting(PowerApi.SubDisk, PowerApi.DiskIdle)
             {
                 Text = v => v == 0 ? L.T("никогда", "never") : L.T("через ", "after ") + Math.Max(1, v / 60) + L.T(" мин", " min"),
-            }, "diskidle", TuneCat.Power, "\uEDA2", () => L.T("Остановка жёсткого диска", "Hard disk spin-down"));
+            }, "diskidle", TuneCat.Power, "@disk", () => L.T("Остановка жёсткого диска", "Hard disk spin-down"));
 
             // ----- games and graphics -----
             var gameMode = Add(new RegSwitch(false, @"Software\Microsoft\GameBar", "AutoGameModeEnabled", 1, 0) { OnWhenAbsent = () => true, When = m => m.Build >= 15063 },
-                "gamemode", TuneCat.Gaming, "\uE7FC", () => L.T("Игровой режим Windows", "Windows Game Mode"));
+                "gamemode", TuneCat.Gaming, "@gamepad", () => L.T("Игровой режим Windows", "Windows Game Mode"));
             var record = Add(new RegSwitch(false, @"Software\Microsoft\Windows\CurrentVersion\GameDVR", "HistoricalCaptureEnabled", 1, 0)
             { OnText = () => L.T("включена", "on"), OffText = () => L.T("выключена", "off") },
-                "bgrecord", TuneCat.Gaming, "\uE714", () => L.T("Фоновая запись игр", "Background game recording"));
+                "bgrecord", TuneCat.Gaming, "@video", () => L.T("Фоновая запись игр", "Background game recording"));
             Machine seen = null;
             var hags = Add(new RegSwitch(true, @"SYSTEM\CurrentControlSet\Control\GraphicsDrivers", "HwSchMode", 2, 1) { When = m => { seen = m; return m.HagsSupported; } },
-                "hags", TuneCat.Gaming, "\uE7F4", () => L.T("Аппаратное планирование GPU", "Hardware-accelerated GPU scheduling"));
+                "hags", TuneCat.Gaming, "@gpu", () => L.T("Аппаратное планирование GPU", "Hardware-accelerated GPU scheduling"));
             hags.NeedsReboot = true;
+            hags.DriverDecides = true;
             hags.OnWhenAbsent = () => seen != null && seen.HagsEnabled;
-            var windowed = Add(new WindowedGames(), "windowed", TuneCat.Gaming, "\uE737", () => L.T("Оптимизация оконных игр", "Optimizations for windowed games"));
-            var mouse = Add(new MouseAcceleration { PerUser = true }, "mouse", TuneCat.Gaming, "\uE962", () => L.T("Повышенная точность указателя", "Enhance pointer precision"));
+            var windowed = Add(new WindowedGames(), "windowed", TuneCat.Gaming, "@window", () => L.T("Оптимизация оконных игр", "Optimizations for windowed games"));
+            var mouse = Add(new MouseAcceleration { PerUser = true }, "mouse", TuneCat.Gaming, "@mouse", () => L.T("Повышенная точность указателя", "Enhance pointer precision"));
 
             // ----- interface -----
-            var anim = Add(new Animations(), "animations", TuneCat.Interface, "\uE7C4", () => L.T("Анимации окон и панели задач", "Window and taskbar animations"));
+            var anim = Add(new Animations(), "animations", TuneCat.Interface, "@motion", () => L.T("Анимации окон и панели задач", "Window and taskbar animations"));
             var glass = Add(new RegSwitch(false, @"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize", "EnableTransparency", 1, 0)
-            { OnWhenAbsent = () => true, Changed = () => SettingsBroadcast.Send("ImmersiveColorSet") },
-                "transparency", TuneCat.Interface, "\uE790", () => L.T("Прозрачность окон", "Transparency effects"));
+            { OnWhenAbsent = () => true, Changed = () => TuneBatch.AtEnd("theme", () => SettingsBroadcast.Send("ImmersiveColorSet")) },
+                "transparency", TuneCat.Interface, "@drop", () => L.T("Прозрачность окон", "Transparency effects"));
 
             // ----- services: only ones that are safe to stop; Xbox, security and update services are never touched -----
             var diag = Service("DiagTrack", () => L.T("Телеметрия Windows (DiagTrack)", "Windows telemetry (DiagTrack)"));
@@ -247,7 +274,7 @@ namespace DriveUp
                 // them back from PCs they would break: left on since 1.7 (ProgramDataUpdater is gone in Windows 11).
                 Kept = new[] { @"\Microsoft\Windows\Application Experience\Microsoft Compatibility Appraiser" },
             },
-                "telemetrytasks", TuneCat.Tasks, "\uE9F9", () => L.T("Задачи сбора данных", "Data collection tasks"));
+                "telemetrytasks", TuneCat.Tasks, "@report", () => L.T("Задачи сбора данных", "Data collection tasks"));
 
             // ----- ads and suggestions -----
             const string Cdm = @"Software\Microsoft\Windows\CurrentVersion\ContentDeliveryManager";
@@ -257,12 +284,15 @@ namespace DriveUp
                     .Add(false, Cdm, "SubscribedContent-338389Enabled", 0).Add(false, Cdm, "SubscribedContent-353694Enabled", 0)
                     .Add(false, Cdm, "SubscribedContent-353696Enabled", 0).Add(false, Cdm, "SubscribedContent-310093Enabled", 0)
                     .Add(false, @"Software\Microsoft\Windows\CurrentVersion\UserProfileEngagement", "ScoobeSystemSettingEnabled", 0),
-                "ads", TuneCat.Privacy, "\uE789", () => L.T("Реклама, советы и автоустановка приложений", "Ads, tips and silent app installs"));
+                "ads", TuneCat.Privacy, "@megaphone", () => L.T("Реклама, советы и автоустановка приложений", "Ads, tips and silent app installs"));
+            var explorerAds = Add(new RegSwitch(false, @"Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced", "ShowSyncProviderNotifications", 1, 0) { OnWhenAbsent = () => true },
+                "explorerads", TuneCat.Privacy, "@folder", () => L.T("Реклама OneDrive в Проводнике", "OneDrive ads in File Explorer"));
+            var bootClock = Add(new BootClock(), "bootclock", TuneCat.System, "@timer", () => L.T("Таймеры в загрузке Windows", "Timers in the boot record"));
             var adId = Add(new RegSwitch(false, @"Software\Microsoft\Windows\CurrentVersion\AdvertisingInfo", "Enabled", 1, 0) { OnWhenAbsent = () => true },
-                "adid", TuneCat.Privacy, "\uE8D7", () => L.T("Рекламный идентификатор", "Advertising ID"));
+                "adid", TuneCat.Privacy, "@id", () => L.T("Рекламный идентификатор", "Advertising ID"));
             var bing = Add(new RegSwitch(false, @"Software\Policies\Microsoft\Windows\Explorer", "DisableSearchBoxSuggestions", 1, 0)
             { OnText = () => L.T("только этот компьютер", "this PC only"), OffText = () => L.T("с подсказками Bing", "with Bing suggestions"), When = m => m.Build >= 19041 },
-                "bing", TuneCat.Privacy, "\uE721", () => L.T("Поиск в меню «Пуск»", "Start menu search"));
+                "bing", TuneCat.Privacy, "@search", () => L.T("Поиск в меню «Пуск»", "Start menu search"));
             bing.NeedsReboot = true;
 
             // ----- system and security -----
@@ -270,7 +300,7 @@ namespace DriveUp
             {
                 OnWhenAbsent = () => true, OnText = () => L.T("включён", "on"), OffText = () => L.T("выключен", "off"),
                 When = m => Hibernation.IsOn(),
-            }, "faststartup", TuneCat.System, "\uE7E8", () => L.T("Быстрый запуск", "Fast startup"));
+            }, "faststartup", TuneCat.System, "@power", () => L.T("Быстрый запуск", "Fast startup"));
             const string HvciPolicy = @"SOFTWARE\Policies\Microsoft\Windows\DeviceGuard";
             const string Hvci = @"SYSTEM\CurrentControlSet\Control\DeviceGuard\Scenarios\HypervisorEnforcedCodeIntegrity";
             var integrity = Add(new RegSwitch(true, Hvci, "Enabled", 1, 0)
@@ -279,16 +309,16 @@ namespace DriveUp
                 // Recall keeps its snapshots in a VBS enclave: not without it either.
                 When = m => !m.Managed && !m.SecureBiometrics && !m.Recall && Reg.Dword(true, Hvci, "Enabled") == 1 && Reg.Dword(true, Hvci, "Locked") != 1 &&
                             Reg.Get(true, HvciPolicy, "HypervisorEnforcedCodeIntegrity") == null,
-            }, "hvci", TuneCat.System, "\uE72E", () => L.T("Целостность памяти", "Memory integrity"));
+            }, "hvci", TuneCat.System, "@lock", () => L.T("Целостность памяти", "Memory integrity"));
             integrity.NeedsReboot = true;
 
             // ----- updates -----
-            var hours = Add(new ActiveHours(), "activehours", TuneCat.Updates, "\uE823", () => L.T("Время без перезагрузок", "Active hours"));
+            var hours = Add(new ActiveHours(), "activehours", TuneCat.Updates, "@clock", () => L.T("Время без перезагрузок", "Active hours"));
 
             // ----- background processes: Windows features and Store apps that run when nobody asked -----
             var widgets = Add(new RegSwitch(true, @"SOFTWARE\Policies\Microsoft\Dsh", "AllowNewsAndInterests", 1, 0)
             { OnWhenAbsent = () => true, When = m => m.Windows11 && LocalPolicy.Available, ViaPolicy = true, OnText = () => L.T("включены", "on"), OffText = () => L.T("выключены", "off") },
-                "widgets", TuneCat.Background, "\uE8A1", () => L.T("Виджеты (погода, новости, лента)", "Widgets (weather, news, feed)"));
+                "widgets", TuneCat.Background, "@widgets", () => L.T("Виджеты (погода, новости, лента)", "Widgets (weather, news, feed)"));
             widgets.NeedsReboot = true;
             widgets.Processes = new[] { "Widgets", "WidgetService" };
             extras.Add(new Extra { Tweak = widgets, Value = "0", Level = 1, Reason = () => L.T("Лента новостей держит несколько процессов браузерного движка", "The news feed keeps several browser engine processes") });
@@ -307,17 +337,17 @@ namespace DriveUp
                 Warn = () => L.T("пропадут и виджеты на экране блокировки", "lock screen widgets go too"),
             });
             var feeds = Add(new RegSwitch(true, @"SOFTWARE\Policies\Microsoft\Windows\Windows Feeds", "EnableFeeds", 1, 0)
-            { OnWhenAbsent = () => true, When = m => !m.Windows11, OnText = () => L.T("включены", "on"), OffText = () => L.T("выключены", "off") },
-                "newsfeed", TuneCat.Background, "\uE8A1", () => L.T("Новости и интересы на панели задач", "News and interests on the taskbar"));
+            { OnWhenAbsent = () => true, When = m => !m.Windows11 && LocalPolicy.Available, ViaPolicy = true, OnText = () => L.T("включены", "on"), OffText = () => L.T("выключены", "off") },
+                "newsfeed", TuneCat.Background, "@widgets", () => L.T("Новости и интересы на панели задач", "News and interests on the taskbar"));
             feeds.NeedsReboot = true;
             extras.Add(new Extra { Tweak = feeds, Value = "0", Level = 1, Reason = () => L.T("Лента новостей на панели задач грузится в фоне", "The taskbar news feed loads in the background") });
             const string EdgePolicy = @"SOFTWARE\Policies\Microsoft\Edge";
             var edge = Add(new RegSet { When = m => System.IO.File.Exists(Environment.ExpandEnvironmentVariables(@"%ProgramFiles(x86)%\Microsoft\Edge\Application\msedge.exe")) || Reg.TestRoot != null }
                     .Add(true, EdgePolicy, "StartupBoostEnabled", 0).Add(true, EdgePolicy, "BackgroundModeEnabled", 0),
-                "edgebg", TuneCat.Background, "\uE774", () => L.T("Предзапуск и фоновая работа Edge", "Edge startup boost and background mode"));
+                "edgebg", TuneCat.Background, "@globe", () => L.T("Предзапуск и фоновая работа Edge", "Edge startup boost and background mode"));
             extras.Add(new Extra { Tweak = edge, Value = "1", Level = 1,
-                Reason = () => L.T("Не запускается заранее и закрывается вместе с окном (в настройках Edge появится «управляется организацией»)",
-                                   "Does not start in advance and closes with its window (Edge settings will say \"managed by your organisation\")") });
+                Reason = () => L.T("Закрывается с окном; в настройках — «управляется»",
+                                   "Closes with its window; its settings will say \"managed\"") });
             Background("Microsoft.BingWeather_8wekyb3d8bbwe", 1, "Погода", "Weather", () => L.T("Обновляет погоду в фоне", "Refreshes the weather in the background"), null, "Microsoft.Msn.Weather");
             Background("Microsoft.BingNews_8wekyb3d8bbwe", 1, "Новости", "News", () => L.T("Подгружает новости в фоне", "Loads news in the background"), null, "Microsoft.Msn.News");
             Background("Microsoft.Getstarted_8wekyb3d8bbwe", 1, "Советы", "Tips", () => L.T("Советы Windows в фоне не нужны", "Windows tips need not run in the background"), null, "WhatsNew.Store");
@@ -332,14 +362,13 @@ namespace DriveUp
             Background("Microsoft.Windows.Photos_8wekyb3d8bbwe", 1, "Фотографии", "Photos", () => L.T("Перестанет индексировать фото в фоне; открывается как обычно", "Stops indexing photos in the background; opens as usual"), null, "Microsoft.Photos", "PhotosService");
             Background("Microsoft.YourPhone_8wekyb3d8bbwe", 3, "Связь с телефоном", "Phone Link", () => L.T("Держит связь с телефоном постоянно", "Keeps the phone connected all the time"),
                 () => L.T("уведомления и звонки с телефона не придут", "phone notifications and calls stop"), "PhoneExperienceHost", "YourPhone");
-            Background("microsoft.windowscommunicationsapps_8wekyb3d8bbwe", 3, "Почта и Календарь", "Mail and Calendar", () => L.T("Проверяет почту в фоне", "Checks mail in the background"),
-                () => L.T("уведомлений о письмах и событиях не будет", "no mail and event notifications"), "HxTsr", "HxOutlook", "HxCalendarAppImm");
+            Background("microsoft.windowscommunicationsapps_8wekyb3d8bbwe", 3, "Почта и Календарь", "Mail and Calendar", () => L.T("Microsoft закрыла приложение: почту оно не получает", "Microsoft retired it: it no longer gets mail"), null, "HxTsr", "HxOutlook", "HxCalendarAppImm");
             Background("Microsoft.Todos_8wekyb3d8bbwe", 3, "Microsoft To Do", "Microsoft To Do", () => L.T("Синхронизирует задачи в фоне", "Syncs tasks in the background"),
                 () => L.T("напоминания не придут", "no reminders"), "Todo");
             Background("Microsoft.GamingApp_8wekyb3d8bbwe", 3, "Приложение Xbox", "Xbox app", () => L.T("Обновляет игры Game Pass в фоне", "Updates Game Pass games in the background"),
                 () => L.T("игры будут обновляться, только когда Xbox открыт", "games update only while Xbox is open"), "XboxPcApp", "XboxPcAppFT");
             Background("Microsoft.Copilot_8wekyb3d8bbwe", 1, "Copilot", "Copilot", () => L.T("Откроется, когда понадобится — в фоне ему работать незачем", "Opens when you need it — no reason to run in the background"), null, "Copilot");
-            Background("Microsoft.MicrosoftOfficeHub_8wekyb3d8bbwe", 1, "Microsoft 365 (Office)", "Microsoft 365 (Office)", () => L.T("Обновляет ленту документов в фоне", "Refreshes its document feed in the background"), null);
+            Background("Microsoft.MicrosoftOfficeHub_8wekyb3d8bbwe", 1, "Microsoft 365 Copilot (Office)", "Microsoft 365 Copilot (Office)", () => L.T("Обновляет ленту документов в фоне", "Refreshes its document feed in the background"), null);
             Background("Microsoft.BingSearch_8wekyb3d8bbwe", 1, "Поиск Bing", "Bing Search", () => L.T("Откроется, когда понадобится", "Opens when you need it"), null);
             Background("Microsoft.Windows.DevHome_8wekyb3d8bbwe", 1, "Dev Home", "Dev Home", () => L.T("Microsoft прекратила развитие Dev Home", "Microsoft discontinued Dev Home"), null, "DevHome");
             Background("Microsoft.OutlookForWindows_8wekyb3d8bbwe", 3, "Outlook (новый)", "Outlook (new)", () => L.T("Проверяет почту в фоне", "Checks mail in the background"),
@@ -357,7 +386,10 @@ namespace DriveUp
             Background("Facebook.InstagramBeta_8xx8rvfyw5nnt", 1, "Instagram", "Instagram", () => L.T("Подгружает ленту в фоне", "Loads its feed in the background"), null);
             Background("SpotifyAB.SpotifyMusic_zpdnekdrzrea0", 2, "Spotify", "Spotify", () => L.T("Держит процессы в фоне, пока закрыт", "Keeps processes in the background while closed"), null, "Spotify");
             Background("Microsoft.XboxGamingOverlay_8wekyb3d8bbwe", 2, "Xbox Game Bar", "Xbox Game Bar", () => L.T("Оверлей держит процессы в фоне; Win+G открывает его как обычно", "The overlay keeps processes in the background; Win+G opens it as usual"), null,
-                "GameBar", "GameBarFTServer").Modes = new[] { "work", "quiet" };
+                "GameBar", "GameBarFTServer");
+            // (On two-die Ryzen 9 the Game Bar tells AMD's driver that a game runs.)
+            extras[extras.Count - 1].Modes = new[] { "work", "quiet" };
+            extras[extras.Count - 1].When = m => !m.ParksForGames;
             Background("Microsoft.MicrosoftStickyNotes_8wekyb3d8bbwe", 3, "Записки", "Sticky Notes", () => L.T("Синхронизирует заметки в фоне", "Syncs notes in the background"),
                 () => L.T("заметки синхронизируются, только пока записки открыты", "notes sync only while Sticky Notes is open"), "Microsoft.Notes");
             Background("5319275A.WhatsAppDesktop_cv1g1gvanyjgm", 3, "WhatsApp", "WhatsApp", () => L.T("Мессенджер держит соединение в фоне", "The messenger keeps a connection in the background"),
@@ -381,14 +413,14 @@ namespace DriveUp
                 () => L.T("Нужен только для печати", "Only needed for printing"),
                 () => L.T("не будет печати и «Печати в PDF»", "no printing and no Print to PDF"), m => !m.Managed);
             ExtraService("PcaSvc", "disabled", 3, () => L.T("Помощник по совместимости программ", "Program Compatibility Assistant"),
-                () => L.T("Следит за каждой запущенной программой, чтобы предложить режим совместимости", "Watches every program you start to offer compatibility settings"),
+                () => L.T("Следит за программами ради режима совместимости", "Watches every program you start to offer compatibility settings"),
                 () => L.T("Windows не предложит исправить запуск старых программ", "Windows will not offer fixes for old programs"));
             ExtraService("LMS", "disabled", 3, () => L.T("Intel: служба удалённого управления (AMT)", "Intel Local Management Service (AMT)"),
                 () => L.T("Нужна только для удалённого управления Intel vPro в организациях", "Only needed for Intel vPro remote management in organisations"),
                 () => L.T("удалённое управление Intel vPro не будет работать", "Intel vPro remote management stops working"), m => !m.Managed);
             ExtraService("SupportAssistAgent", "manual", 3, () => "Dell SupportAssist",
                 () => L.T("Постоянно проверяет компьютер в фоне", "Keeps checking the PC in the background"),
-                () => L.T("SupportAssist будет проверять компьютер, только когда вы его откроете", "SupportAssist checks the PC only when you open it"));
+                () => L.T("SupportAssist работает, только когда вы его откроете", "SupportAssist checks the PC only when you open it"));
             foreach (var hp in new[] { new[] { "HPAppHelperCap", "App Helper" }, new[] { "HPDiagsCap", "Diagnostics" }, new[] { "HPSysInfoCap", "System Info" }, new[] { "HPNetworkCap", "Network" } })
                 ExtraService(hp[0], "manual", 3, () => "HP " + hp[1] + " HSA Service",
                     () => L.T("Служба HP Support Assistant работает в фоне постоянно", "An HP Support Assistant service that runs all the time"),
@@ -398,28 +430,28 @@ namespace DriveUp
                 () => L.T("AirPrint и общий доступ iTunes в сети не найдутся", "AirPrint and iTunes sharing are not found on the network"));
             ExtraService("iphlpsvc", "manual", 3, () => L.T("Вспомогательная служба IP (туннели IPv6)", "IP Helper (IPv6 tunnels)"),
                 () => L.T("Держит туннели IPv6 (Teredo, IP-HTTPS), которые дома почти не нужны", "Keeps IPv6 tunnels (Teredo, IP-HTTPS) that are hardly needed at home"),
-                () => L.T("не будет Teredo: он нужен голосовому чату Xbox и некоторым VPN", "no Teredo: Xbox voice chat and some VPNs need it"), m => !m.Managed, new[] { "work", "quiet" });
+                () => L.T("без Teredo (чат Xbox, часть VPN) и проброса портов", "no Teredo (Xbox voice chat, some VPNs) and no netsh port forwarding"), m => !m.Managed, new[] { "work", "quiet" });
             // 1.6: makers' telemetry and helpers that run all the time.
             foreach (var dv in new[] { "DDVDataCollector", "DDVRulesProcessor", "DDVCollectorSvcApi" })
                 ExtraService(dv, "disabled", 1, () => "Dell Data Vault (" + dv + ")",
                     () => L.T("Собирает данные об использовании для Dell", "Collects usage data for Dell"));
             ExtraService("AGSService", "disabled", 1, () => L.T("Adobe: проверка подлинности ПО", "Adobe Genuine Software Integrity"),
-                () => L.T("Проверяет лицензии Adobe в фоне постоянно, программы Adobe работают и без неё", "Keeps checking Adobe licences in the background; Adobe apps work without it"));
+                () => L.T("Постоянно проверяет лицензии Adobe в фоне", "Keeps checking Adobe licences in the background"));
             ExtraService("AGMService", "disabled", 1, () => L.T("Adobe: монитор подлинности ПО", "Adobe Genuine Monitor"),
-                () => L.T("Проверяет лицензии Adobe в фоне постоянно, программы Adobe работают и без неё", "Keeps checking Adobe licences in the background; Adobe apps work without it"));
+                () => L.T("Постоянно проверяет лицензии Adobe в фоне", "Keeps checking Adobe licences in the background"));
             ExtraService("AdobeUpdateService", "manual", 3, () => L.T("Обновление Adobe Creative Cloud", "Adobe Creative Cloud updates"),
                 () => L.T("Служба обновления работает постоянно", "The update service runs all the time"),
                 () => L.T("программы Adobe обновятся, когда вы откроете Creative Cloud", "Adobe apps update when you open Creative Cloud"));
             foreach (var dsa in new[] { "DSAService", "DSAUpdateService" })
                 ExtraService(dsa, "manual", 3, () => "Intel Driver & Support Assistant (" + dsa + ")",
-                    () => L.T("Постоянно проверяет драйверы Intel в фоне — DriveUP делает это сам", "Keeps checking Intel drivers in the background — DriveUP does that itself"),
+                    () => L.T("Проверяет драйверы Intel в фоне; DriveUP делает это сам", "Keeps checking Intel drivers; DriveUP does that itself"),
                     () => L.T("помощник Intel проверит драйверы, только когда вы его откроете", "the Intel assistant checks drivers only when you open it"));
             ExtraService("EABackgroundService", "manual", 3, () => L.T("EA app: фоновая служба", "EA app background service"),
                 () => L.T("Работает постоянно, даже без запущенных игр", "Runs all the time, even with no game running"),
                 () => L.T("игры EA обновятся, когда вы откроете EA app", "EA games update when you open the EA app"));
             ExtraService("TeamViewer", "manual", 3, () => L.T("Служба TeamViewer", "TeamViewer service"),
                 () => L.T("Постоянно ждёт входящих подключений", "Keeps waiting for incoming connections"),
-                () => L.T("подключиться к этому компьютеру без запуска TeamViewer не получится", "nobody can connect to this PC unless TeamViewer is started"), m => !m.Managed);
+                () => L.T("к этому ПК не подключиться, пока TeamViewer закрыт", "nobody can connect to this PC unless TeamViewer is started"), m => !m.Managed);
             ExtraService("AnyDesk", "manual", 3, () => L.T("Служба AnyDesk", "AnyDesk service"),
                 () => L.T("Постоянно ждёт входящих подключений", "Keeps waiting for incoming connections"),
                 () => L.T("подключиться к этому компьютеру без запуска AnyDesk не получится", "nobody can connect to this PC unless AnyDesk is started"), m => !m.Managed);
@@ -428,98 +460,102 @@ namespace DriveUp
                     () => L.T("Постоянно ищет телефон рядом и ждёт удалённых подключений", "Keeps looking for a phone nearby and waiting for remote connections"),
                     () => L.T("функции Link to MyASUS работают, только пока MyASUS открыт", "Link to MyASUS features work only while MyASUS is open"));
             ExtraService("NahimicService", "disabled", 3, () => L.T("Звуковые эффекты Nahimic", "Nahimic audio effects"),
-                () => L.T("Встраивается в звук игр; из-за него бывают вылеты и подтормаживания", "Hooks into game audio; known to cause crashes and stutter"),
+                () => L.T("Встраивается в звук игр, с некоторыми конфликтует", "Hooks into game audio and conflicts with some games"),
                 () => L.T("звуковые эффекты Nahimic перестанут работать", "Nahimic sound effects stop"), null, new[] { "games" });
 
             // ----- more settings -----
             var vrr = Add(new WindowedGames("VRROptimizeEnable") { When = m => m.Build >= 19041 },
-                "vrr", TuneCat.Gaming, "\uE7F4", () => L.T("Оптимизация переменной частоты (VRR)", "Variable refresh rate optimization"));
+                "vrr", TuneCat.Gaming, "@screen", () => L.T("Оптимизация переменной частоты (VRR)", "Variable refresh rate optimization"));
             var capture = Add(new RegSet { OnText = () => L.T("включены", "on"), OffText = () => L.T("выключены", "off") }
                     .Add(false, @"Software\Microsoft\Windows\CurrentVersion\GameDVR", "AppCaptureEnabled", 0)
                     .Add(false, @"System\GameConfigStore", "GameDVR_Enabled", 0),
-                "gamecapture", TuneCat.Gaming, "\uE722", () => L.T("Запись и скриншоты Game Bar", "Game Bar captures"));
-            var menu = Add(new MenuDelay { PerUser = true }, "menudelay", TuneCat.Interface, "\uE700", () => L.T("Задержка открытия меню", "Menu show delay"));
-            var delay = Add(new RegSwitch(false, @"Software\Microsoft\Windows\CurrentVersion\Explorer\Serialize", "StartupDelayInMSec", 0, 10000)
-            { OnText = () => L.T("без паузы", "no pause"), OffText = () => L.T("с паузой ~10 с", "~10 s pause") },
-                "startupdelay", TuneCat.Startup, "\uE916", () => L.T("Пауза перед автозагрузкой", "Startup apps delay"));
+                "gamecapture", TuneCat.Gaming, "@camera", () => L.T("Запись и скриншоты Game Bar", "Game Bar captures"));
+            var menu = Add(new MenuDelay { PerUser = true }, "menudelay", TuneCat.Interface, "@menu", () => L.T("Задержка открытия меню", "Menu show delay"));
+            const string Serialize = @"Software\Microsoft\Windows\CurrentVersion\Explorer\Serialize";
+            var startup = new RegSet { OnText = () => L.T("с паузой", "with a pause"), OffText = () => L.T("без паузы", "no pause") }.Add(false, Serialize, "StartupDelayInMSec", 0);
+            // Since 24H2 Explorer also waits until the computer is idle.
+            if (OsInfo.Build >= 26100) startup.Add(false, Serialize, "WaitForIdleState", 0);
+            var delay = Add(startup,
+                "startupdelay", TuneCat.Startup, "@timer", () => L.T("Пауза перед автозагрузкой", "Startup apps delay"));
             var throttle = Add(new RegSwitch(true, @"SYSTEM\CurrentControlSet\Control\Power\PowerThrottling", "PowerThrottlingOff", 1, 0)
             { OnText = () => L.T("выключено", "off"), OffText = () => L.T("включено", "on") },
-                "throttling", TuneCat.Power, "\uE945", () => L.T("Замедление фоновых программ (EcoQoS)", "Power throttling of background apps (EcoQoS)"));
+                "throttling", TuneCat.Power, "@leaf", () => L.T("Замедление фоновых программ (EcoQoS)", "Power throttling of background apps (EcoQoS)"));
             throttle.NeedsReboot = true;
-            var hiber = Add(new Hibernation(), "hibernation", TuneCat.System, "\uE708", () => L.T("Гибернация (файл hiberfil.sys)", "Hibernation (hiberfil.sys)"));
+            var hiber = Add(new Hibernation(), "hibernation", TuneCat.System, "@moon", () => L.T("Гибернация (файл hiberfil.sys)", "Hibernation (hiberfil.sys)"));
             var bgApps = Add(new RegSet { OnText = () => L.T("разрешено", "allowed"), OffText = () => L.T("запрещено", "off") }
                     .Add(false, @"Software\Microsoft\Windows\CurrentVersion\BackgroundAccessApplications", "GlobalUserDisabled", 1)
-                    .Add(false, @"Software\Microsoft\Windows\CurrentVersion\Search", "BackgroundAppGlobalToggle", 0),
-                "bgapps", TuneCat.Background, "\uE71D", () => L.T("Фоновая работа всех приложений Store", "Background activity of all Store apps"));
+                    .Maybe(false, @"Software\Microsoft\Windows\CurrentVersion\Search", "BackgroundAppGlobalToggle", 0),
+                "bgapps", TuneCat.Background, "@layers", () => L.T("Фоновая работа всех приложений Store", "Background activity of all Store apps"));
             var activity = Add(new RegSet { OnText = () => L.T("собирается", "collected"), OffText = () => L.T("не собирается", "off") }
                     .Add(true, @"SOFTWARE\Policies\Microsoft\Windows\System", "PublishUserActivities", 0)
                     .Add(true, @"SOFTWARE\Policies\Microsoft\Windows\System", "UploadUserActivities", 0),
-                "activity", TuneCat.Privacy, "\uE81C", () => L.T("Журнал действий", "Activity history"));
+                "activity", TuneCat.Privacy, "@history", () => L.T("Журнал действий", "Activity history"));
             var tailored = Add(new RegSwitch(false, @"Software\Microsoft\Windows\CurrentVersion\Privacy", "TailoredExperiencesWithDiagnosticDataEnabled", 1, 0) { OnWhenAbsent = () => true },
-                "tailored", TuneCat.Privacy, "\uE8D7", () => L.T("Персональные советы по диагностическим данным", "Tailored experiences"));
+                "tailored", TuneCat.Privacy, "@id", () => L.T("Персональные советы по диагностическим данным", "Tailored experiences"));
             var wer = Add(new RegSwitch(true, @"SOFTWARE\Microsoft\Windows\Windows Error Reporting", "Disabled", 1, 0)
             { OnText = () => L.T("не собираются", "off"), OffText = () => L.T("собираются и отправляются", "collected and sent") },
-                "wer", TuneCat.System, "\uE783", () => L.T("Отчёты об ошибках Windows", "Windows Error Reporting"));
+                "wer", TuneCat.System, "@error", () => L.T("Отчёты об ошибках Windows", "Windows Error Reporting"));
 
             // ----- Windows Update -----
             var noReboot = Add(new RegSwitch(true, @"SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate\AU", "NoAutoRebootWithLoggedOnUsers", 1, 0)
             { OnText = () => L.T("ждёт, пока вы выйдете", "waits until you sign out"), OffText = () => L.T("может перезагрузить сама", "may restart by itself") },
-                "noautoreboot", TuneCat.Updates, "\uE777", () => L.T("Перезагрузка после обновлений", "Restart after updates"));
+                "noautoreboot", TuneCat.Updates, "@refresh", () => L.T("Перезагрузка после обновлений", "Restart after updates"));
             var autoDrivers = Add(new RegSwitch(true, @"SOFTWARE\Microsoft\Windows\CurrentVersion\DriverSearching", "SearchOrderConfig", 1, 0)
             { OnWhenAbsent = () => true, OnText = () => L.T("Windows ставит сама", "Windows installs them"), OffText = () => L.T("не ставит сама", "not by itself") },
-                "autodrivers", TuneCat.Updates, "\uE7F8", () => L.T("Драйверы для новых устройств из Windows Update", "Drivers for new devices from Windows Update"));
-            var pause = Add(new PauseUpdates(), "pauseupdates", TuneCat.Updates, "\uE769", () => L.T("Пауза обновлений на 7 дней", "Pause updates for 7 days"));
+                "autodrivers", TuneCat.Updates, "@laptop", () => L.T("Драйверы для новых устройств из Windows Update", "Drivers for new devices from Windows Update"));
+            var pause = Add(new PauseUpdates(), "pauseupdates", TuneCat.Updates, "@pause", () => L.T("Пауза обновлений на 7 дней", "Pause updates for 7 days"));
 
             // ----- Windows 11 24H2 / 25H2: background work and interruptions; each one changes something you can see or measure -----
             const string Adv = @"Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced";
             var wake = Add(new PowerSetting(PowerApi.SubSleep, PowerApi.WakeTimers)
             {
                 Text = v => v == 0 ? L.T("выключены", "off") : v == 1 ? L.T("включены", "on") : L.T("только важные", "important only"),
-            }, "waketimers", TuneCat.Power, "\uE823", () => L.T("Таймеры пробуждения", "Wake timers"));
+            }, "waketimers", TuneCat.Power, "@clock", () => L.T("Таймеры пробуждения", "Wake timers"));
             var saver = Add(new PowerSetting(PowerApi.SubEnergySaver, PowerApi.EnergySaverAt)
             {
                 Text = v => v == 0 ? L.T("никогда", "never") : v >= 100 ? L.T("всегда от батареи", "always on battery") : L.T("при заряде ", "at ") + v + " %",
-            }, "energysaver", TuneCat.Power, "\uE945", () => L.T("Экономия энергии включается", "Energy saver turns on"));
+                OwnsBattery = true,
+            }, "energysaver", TuneCat.Power, "@battery", () => L.T("Экономия энергии включается", "Energy saver turns on"));
             // Battery side, offered only in Quiet on laptops, never ticked by itself (each one confirmed).
             var boostDc = Add(new PowerSetting(PowerApi.SubProcessor, PowerApi.BoostMode) { BatteryOnly = true, Text = boost.Text },
-                "boostdc", TuneCat.Power, "\uEC4A", () => L.T("Турбо-буст от батареи", "Processor boost on battery"));
-            var eppDc = Add(new PowerSetting(PowerApi.SubProcessor, PowerApi.EnergyPreference) { BatteryOnly = true, Text = epp.Text },
-                "eppdc", TuneCat.Power, "\uE9F5", () => L.T("Приоритет энергии от батареи (EPP)", "Energy preference on battery (EPP)"));
-            var minStateDc = Add(new PowerSetting(PowerApi.SubProcessor, PowerApi.MinState) { BatteryOnly = true, Text = Percent },
-                "minstatedc", TuneCat.Power, "\uE9D9", () => L.T("Минимальная частота от батареи", "Minimum processor state on battery"));
+                "boostdc", TuneCat.Power, "@gauge", () => L.T("Турбо-буст от батареи", "Processor boost on battery"));
+            var eppDc = Add(new PowerSetting(PowerApi.SubProcessor, PowerApi.EnergyPreference) { PerCoreKind = true, BatteryOnly = true, Text = epp.Text },
+                "eppdc", TuneCat.Power, "@sliders", () => L.T("Приоритет энергии от батареи (EPP)", "Energy preference on battery (EPP)"));
+            var minStateDc = Add(new PowerSetting(PowerApi.SubProcessor, PowerApi.MinState) { PerCoreKind = true, BatteryOnly = true, Text = Percent },
+                "minstatedc", TuneCat.Power, "@low", () => L.T("Минимальная частота от батареи", "Minimum processor state on battery"));
             boost.Battery = boostDc;
             epp.Battery = eppDc;
             minState.Battery = minStateDc;
             var searchBattery = Add(new RegSwitch(true, @"SOFTWARE\Policies\Microsoft\Windows\Windows Search", "PreventIndexOnBattery", 1, 0)
             { When = m => m.Mobile, OnText = () => L.T("ждёт зарядки", "waits for the charger"), OffText = () => L.T("работает и от батареи", "runs on battery too") },
-                "searchbattery", TuneCat.Background, "\uE721", () => L.T("Индексирование поиска от батареи", "Search indexing on battery"));
+                "searchbattery", TuneCat.Background, "@search", () => L.T("Индексирование поиска от батареи", "Search indexing on battery"));
             var bgPolicy = Add(new RegSwitch(true, @"SOFTWARE\Policies\Microsoft\Windows\AppPrivacy", "LetAppsRunInBackground", 0, 2)
-            { OnWhenAbsent = () => true, When = m => m.Windows11, OnText = () => L.T("решает каждое приложение", "each app decides"), OffText = () => L.T("запрещена всем", "denied to all") },
-                "bgpolicy", TuneCat.Background, "\uE71D", () => L.T("Фоновая работа приложений из Store", "Background activity of Store apps"));
+            { OnWhenAbsent = () => true, When = m => m.Windows11 && !Machine.HomeEdition, OnText = () => L.T("решает каждое приложение", "each app decides"), OffText = () => L.T("запрещена всем", "denied to all") },
+                "bgpolicy", TuneCat.Background, "@layers", () => L.T("Фоновая работа приложений из Store", "Background activity of Store apps"));
             bgPolicy.NeedsReboot = true;
             if (DesktopUser.Other) menu.NeedsReboot = mouse.NeedsReboot = true;
-            var hotkeys = Add(new AccessHotkeys { PerUser = true }, "hotkeys", TuneCat.Gaming, "\uE765", () => L.T("Сочетания залипания и фильтрации клавиш", "Sticky and Filter Keys shortcuts"));
-            var separate = Add(new RegSwitch(false, Adv, "SeparateProcess", 1, 0), "separateproc", TuneCat.Interface, "\uE838", () => L.T("Окна папок в отдельном процессе", "Folder windows in a separate process"));
+            var hotkeys = Add(new AccessHotkeys { PerUser = true }, "hotkeys", TuneCat.Gaming, "@keyboard", () => L.T("Сочетания залипания и фильтрации клавиш", "Sticky and Filter Keys shortcuts"));
+            var separate = Add(new RegSwitch(false, Adv, "SeparateProcess", 1, 0), "separateproc", TuneCat.Interface, "@folder", () => L.T("Окна папок в отдельном процессе", "Folder windows in a separate process"));
             separate.NeedsReboot = true;
             var startAds = Add(new RegSet { When = m => m.Windows11 }
                     .Add(false, Adv, "Start_IrisRecommendations", 0).Add(false, Adv, "Start_AccountNotifications", 0)
                     .Add(false, Cdm, "SubscribedContent-338393Enabled", 0).Add(false, Cdm, "SubscribedContent-338387Enabled", 0)
                     .Add(false, Cdm, "RotatingLockScreenOverlayEnabled", 0)
-                    .Add(false, @"Software\Microsoft\Windows\CurrentVersion\SearchSettings", "IsDynamicSearchBoxEnabled", 0),
-                "startads", TuneCat.Privacy, "\uE789", () => L.T("Подборки в «Пуске», поиске и на экране блокировки", "Promotions in Start, search and on the lock screen"));
+                    .Maybe(false, @"Software\Microsoft\Windows\CurrentVersion\SearchSettings", "IsDynamicSearchBoxEnabled", 0),
+                "startads", TuneCat.Privacy, "@megaphone", () => L.T("Подборки в «Пуске» и поиске", "Promotions in Start and search"));
             startAds.NeedsReboot = true;
             const string AiPolicy = @"Software\Policies\Microsoft\Windows\WindowsAI";
             var recall = Add(new RegSet { When = m => m.Recall, OnText = () => L.T("как вы выбрали в Windows", "as you chose in Windows"), OffText = () => L.T("снимки экрана не сохраняются", "no screen snapshots") }
                     .Add(true, AiPolicy, "DisableAIDataAnalysis", 1).Add(false, AiPolicy, "DisableAIDataAnalysis", 1),
-                "recall", TuneCat.Privacy, "\uE722", () => L.T("Recall: снимки экрана", "Recall: screen snapshots"));
+                "recall", TuneCat.Privacy, "@camera", () => L.T("Recall: снимки экрана", "Recall: screen snapshots"));
             recall.NeedsReboot = true;
             if (DesktopUser.Other) hotkeys.NeedsReboot = true;
             var doPeers = Add(new RegSwitch(true, @"SOFTWARE\Policies\Microsoft\Windows\DeliveryOptimization", "DODownloadMode", 1, 0)
-            { OnWhenAbsent = () => true, OnText = () => L.T("раздаёт обновления другим ПК", "shares updates with other PCs"), OffText = () => L.T("только с серверов Microsoft", "from Microsoft servers only") },
-                "dopeers", TuneCat.Updates, "\uE896", () => L.T("Оптимизация доставки (обмен обновлениями)", "Delivery Optimization (sharing updates)"));
+            { OnWhenAbsent = () => true, When = m => !Machine.HomeEdition, OnText = () => L.T("раздаёт обновления другим ПК", "shares updates with other PCs"), OffText = () => L.T("только с серверов Microsoft", "from Microsoft servers only") },
+                "dopeers", TuneCat.Updates, "@download", () => L.T("Оптимизация доставки (обмен обновлениями)", "Delivery Optimization (sharing updates)"));
             var restartNote = Add(new RegSwitch(true, @"SOFTWARE\Microsoft\WindowsUpdate\UX\Settings", "RestartNotificationsAllowed2", 1, 0)
             { OnText = () => L.T("предупреждает заранее", "warns in advance"), OffText = () => L.T("без предупреждения", "no warning") },
-                "restartnotify", TuneCat.Updates, "\uE777", () => L.T("Предупреждение о перезагрузке для обновлений", "Warning before restarting for updates"));
+                "restartnotify", TuneCat.Updates, "@refresh", () => L.T("Предупреждение о перезагрузке для обновлений", "Warning before restarting for updates"));
 
             // ----- preinstalled apps: only by choice, each one named -----
             var apps = new List<StoreApp>();
@@ -531,7 +567,7 @@ namespace DriveUp
                 new[] { "Facebook.Facebook_", "Facebook" }, new[] { "Facebook.InstagramBeta_", "Instagram" }, new[] { "5A894077.McAfeeSecurity_", "McAfee Security" },
                 new[] { "Clipchamp.Clipchamp_", "Clipchamp" }, new[] { "Microsoft.MicrosoftSolitaireCollection_", "Microsoft Solitaire Collection" },
                 new[] { "Microsoft.BingNews_", "Microsoft News" }, new[] { "Microsoft.GetHelp_", "Get Help" }, new[] { "Microsoft.Getstarted_", "Tips" },
-                new[] { "Microsoft.MicrosoftOfficeHub_", "Microsoft 365 (Office)" }, new[] { "Microsoft.WindowsFeedbackHub_", "Feedback Hub" },
+                new[] { "Microsoft.MicrosoftOfficeHub_", "Microsoft 365 Copilot (Office)" }, new[] { "Microsoft.WindowsFeedbackHub_", "Feedback Hub" },
                 new[] { "Microsoft.ZuneVideo_", "Movies & TV" }, new[] { "Microsoft.549981C3F5F10_", "Cortana" }, new[] { "Microsoft.People_", "People" },
                 new[] { "Microsoft.MixedReality.Portal_", "Mixed Reality Portal" }, new[] { "Microsoft.SkypeApp_", "Skype" },
                 new[] { "Microsoft.PowerAutomateDesktop_", "Power Automate" }, new[] { "MicrosoftCorporationII.MicrosoftFamily_", "Microsoft Family" },
@@ -564,39 +600,52 @@ namespace DriveUp
             {
                 var s = new List<TuneStep>
                 {
-                    Step(maps, "manual", () => L.T("Запустится сама, если откроете «Карты»", "Starts by itself if you open Maps")),
+                    Step(maps, "manual", () => L.T("Нужна только закрытому приложению «Карты»", "Only the retired Maps app needs it")),
                     Step(nvTele, "disabled", () => L.T("Телеметрия драйвера NVIDIA, на работу видеокарты не влияет", "NVIDIA driver telemetry, does not affect the card")),
-                    Step(ads, "1", () => L.T("Windows не ставит рекламные приложения сама и не показывает советы", "Windows stops installing promoted apps and showing tips")),
-                    Step(startAds, "1", () => L.T("«Пуск», поиск и экран блокировки не подгружают подборки и рекламу из интернета", "Start, search and the lock screen load no promotions from the internet")),
+                    Step(ads, "1", () => L.T("Без рекламных приложений и советов Windows", "Windows stops installing promoted apps and showing tips")),
+                    Step(explorerAds, "0", () => L.T("Проводник не предлагает OneDrive и Microsoft 365", "File Explorer does not advertise OneDrive and Microsoft 365")),
+                    // Found only where another "optimiser" left them.
+                    Opt(bootClock, "0", () => L.T("Только для отладки: из-за них бывают рывки и нагрев", "These options are for debugging only: they cause stutter and heat"),
+                        () => L.T("меняет загрузочную запись Windows; можно вернуть", "changes the Windows boot record; can be returned")),
+                    Step(startAds, "1", () => L.T("Без рекламы в «Пуске», поиске и на экране блокировки", "Start, search and the lock screen load no promotions from the internet")),
                     Step(adId, "0", () => L.T("Приложения не получают идентификатор для рекламы", "Apps get no ID for ads")),
-                    Step(bing, "1", () => L.T("Пуск ищет только на компьютере — быстрее и без рекламы", "Start searches this PC only — faster, no ads")),
+                    Step(bing, "1", () => L.T("Поиск только по компьютеру: быстрее и без рекламы", "Searches this PC only: faster, no ads")),
                     Step(activity, "1", () => L.T("Windows не собирает журнал действий в фоне", "Windows keeps no activity log in the background")),
                     Step(tailored, "0", () => L.T("Без подбора советов и рекламы по данным диагностики", "No tips and ads picked from diagnostic data")),
-                    Opt(recall, "1", () => L.T("Recall не делает снимки экрана в фоне — меньше нагрузки на диск и процессор", "Recall takes no screen snapshots in the background — less disk and processor load"),
-                        () => L.T("поиск по истории экрана Recall не будет работать", "Recall's screen history search stops working")),
-                    Opt(autoDrivers, "0", () => L.T("Windows не скачивает драйвер сама, когда подключается новое устройство", "Windows does not download a driver by itself when a new device is plugged in"),
+                    Opt(recall, "1", () => L.T("Recall не делает снимки экрана в фоне", "Recall takes no screen snapshots in the background"),
+                        () => L.T("готовые снимки удалятся навсегда, у всех пользователей", "screen snapshots already taken are deleted for good, for every user")),
+                    Opt(autoDrivers, "0", () => L.T("Windows не ставит драйвер нового устройства сама", "Windows does not pick a driver for a new device by itself"),
                         () => L.T("для нового устройства драйвер ставьте через DriveUP", "install drivers for new devices with DriveUP")),
                 };
                 // The same in every mode, so switching modes never brings them back.
                 foreach (var app in apps)
-                    s.Add(Opt(app, "0", () => L.T("Предустановлено, в фоне обновляется и присылает уведомления", "Preinstalled, updates in the background and sends notifications"),
-                        () => L.T("«Вернуть» поставит его снова (или откроет страницу в Microsoft Store)", "Return installs it again (or opens its Microsoft Store page)")));
+                {
+                    string id = app.Id;
+                    // No longer in the Store, or something in Windows needs it.
+                    bool gone = Regex.IsMatch(id, @"WindowsMaps_|MSPaint_|Microsoft3DViewer_|Print3D_|Sway_|MicrosoftTeams_", RegexOptions.IgnoreCase), help = m.Windows11 && id.IndexOf("Microsoft.GetHelp_", StringComparison.OrdinalIgnoreCase) >= 0;
+                    bool closed = Regex.IsMatch(id, @"549981C3F5F10_|\.People_|SkypeApp_|OneConnect_|Office\.OneNote_|\.Wallet_|XboxApp_|NetworkSpeedTest_|\.Messaging_|windowscommunicationsapps_|MixedReality\.Portal_|DevHome_", RegexOptions.IgnoreCase);
+                    s.Add(Opt(app, "0", () => L.T("Предустановлено, обновляется в фоне", "Preinstalled, updates in the background"),
+                        () => gone ? L.T("вернуть не получится: в Microsoft Store его больше нет", "cannot be returned: it is no longer in the Microsoft Store")
+                            : closed ? L.T("вернуть может не получиться: Microsoft закрыла приложение", "it may not come back: Microsoft retired the app")
+                            : help ? L.T("перестанут работать средства устранения неполадок Windows", "the Windows troubleshooters stop working")
+                            : L.T("«Вернуть» поставит его снова или откроет Microsoft Store", "Return installs it again (or opens its Microsoft Store page)")));
+                }
                 // A managed PC (domain, Entra ID, Intune) gets its commands through the push routing service,
                 // reports through telemetry and gets updates as the organisation set: those stay.
                 if (!m.Managed)
                     s.AddRange(new[]
                     {
                         // Reports are made only after a crash: no load otherwise, and they are what finds a faulty driver.
-                        Opt(wer, "1", () => L.T("После сбоев программ Windows не собирает и не отправляет отчёты", "After crashes Windows does not collect and send reports"),
-                            () => L.T("в обычной работе это не ускоряет ничего, а причину сбоя драйвера будет найти труднее", "speeds nothing up in normal use, and a faulty driver gets harder to track down")),
-                        Step(diag, "disabled", () => L.T("Постоянно собирает и отправляет данные: лишняя нагрузка на диск и сеть", "Keeps collecting and sending data: extra disk and network load")),
-                        Step(wap, "disabled", () => L.T("Нужна только компьютерам, которыми управляет организация (Intune)", "Only needed on PCs an organisation manages (Intune)")),
-                        Step(tasks, "0", () => L.T("Совместимость и сбор данных: периодически грузят процессор и диск на минуты", "Compatibility and data collection: now and then load the processor and disk for minutes")),
+                        Opt(wer, "1", () => L.T("Windows не собирает отчёты о сбоях программ", "After crashes Windows does not collect and send reports"),
+                            () => L.T("не ускоряет, а причину сбоя найти труднее", "speeds nothing up; faults are harder to track down")),
+                        Step(diag, "disabled", () => L.T("Постоянно отправляет данные: лишняя нагрузка на диск и сеть", "Keeps collecting and sending data: extra disk and network load")),
+                        Step(wap, "disabled", () => L.T("Нужна только рабочим ПК под управлением (Intune)", "Only needed on PCs an organisation manages (Intune)")),
+                        Step(tasks, "0", () => L.T("Собирают статистику, для работы Windows не нужны", "Collect usage data; Windows works without them")),
                         // Windows already shares only within the local network: hardly any gain, and several PCs at home
                         // then each download every update from the internet.
-                        Opt(doPeers, "0", () => L.T("Windows не раздаёт скачанные обновления другим компьютерам в вашей сети", "Windows does not share downloaded updates with other PCs on your network"),
-                            () => L.T("каждый компьютер дома будет качать обновления из интернета сам; в Параметрах появится «управляется организацией»",
-                                      "every PC at home downloads updates from the internet itself; Settings will say \"managed by your organisation\"")),
+                        Opt(doPeers, "0", () => L.T("Windows не раздаёт обновления другим ПК в сети", "Windows does not hand updates to other PCs on the network"),
+                            () => L.T("в Параметрах появится «управляется организацией»",
+                                      "Settings will say \"managed by your organisation\"")),
                     });
                 return s;
             };
@@ -616,63 +665,61 @@ namespace DriveUp
                                                        "another power plan is active (the maker's, a custom one, High performance or Power saver) — Balanced replaces it, battery settings included"))
                     : Step(power, value, why);
             };
-            // Distributed link tracking: only domain networks use it.
-            Func<Machine, TuneStep> linksStep = m => m.Managed ? null : Step(links, "manual", () => L.T("Нужна только в сетях с доменом", "Only needed on domain networks"));
+            // Distributed link tracking: finds where the target of a shortcut was moved to.
+            Func<Machine, TuneStep> linksStep = m => m.Managed ? null : Step(links, "manual", () => L.T("Нужна редко: ищет файлы ярлыков после переноса", "Rarely needed: finds moved files for shortcuts"));
             // Windows 11 has no global switch for Store apps in the background any more, only this policy.
             Func<Machine, TuneStep> bgStep = m => m.Windows11
-                ? Opt(bgPolicy, "0", () => L.T("Приложения из Store (почта, погода, Xbox, телефон) не работают в фоне, пока закрыты", "Store apps (mail, weather, Xbox, phone) do not run in the background while closed"),
-                    () => L.T("их уведомления, будильники и синхронизация — только пока они открыты", "their notifications, alarms and sync work only while they are open"))
+                ? Opt(bgPolicy, "0", () => L.T("Закрытые приложения из Store не работают в фоне", "Closed Store apps do not run in the background"),
+                    () => L.T("почта, сообщения и будильники — только пока приложение открыто", "mail, messages and alarms arrive only while the app is open"))
                 : Opt(bgApps, "1", () => L.T("Приложения из Store не работают в фоне", "Store apps do not run in the background"), () => L.T("их уведомления не придут", "their notifications stop"));
 
             Modes.Add(new TuneMode
             {
-                Id = "games", Glyph = "\uE7FC",
+                Id = "games", Glyph = "@gamepad",
                 Name = () => L.T("Игры", "Games"),
-                Desc = () => L.T("Максимальная производительность", "Maximum performance"),
+                Desc = () => L.T("Максимальная скорость", "Maximum performance"),
                 StartupOff = new[] { 1, 2 }, StartupOffer = new[] { 3 },
                 Steps = m =>
                 {
                     // Laptops: the mains side only, the battery side is left as it is.
                     Func<string, string> pw = v => m.Mobile ? v + ",*" : v + "," + v;
-                    Func<string> onMains = () => m.Mobile ? L.T(" (от сети, батарею не трогаем)", " (on mains, battery left as is)") : "";
+                    // The "Best performance" power mode brings its own processor values: a row for the same setting would change nothing.
+                    Func<Guid, bool> owned = x => m.PerformanceByMode && PowerApi.HasOverlay && PowerApi.ModeOwns(PowerApi.ModeBestPerformance, PowerApi.SubProcessor, x);
+                    Func<string> onMains = () => m.Mobile ? L.T(" (от сети)", " (on mains)") : "";
                     var s = new List<TuneStep>
                     {
-                        m.OnBattery
-                            ? Opt(power, "perf", () => L.T("Ноутбук сейчас от батареи — лучше подключить зарядку и применить снова", "The laptop is on battery — plug in and apply again"),
-                                () => L.T("батарея сядет быстрее", "the battery drains faster"))
-                            : powerStep(m, "perf", () => L.T("Частоты не сбрасываются посреди игры", "Clocks stay up mid-game")),
-                        Step(boost, pw("2"), () => L.T("Процессор разгоняется сразу и до предела", "The processor boosts right away and all the way") + onMains()),
+                        powerStep(m, "perf", () => L.T("Частоты не сбрасываются посреди игры", "Clocks stay up mid-game")),
+                        Step(boost, pw("2"), () => L.T("Под нагрузкой частота выше базовой", "Under load the processor runs above its base clock") + onMains()),
                         // Laptops: processor and graphics share one power budget (Dynamic Boost, SmartShift) — a processor held
                         // at full clocks takes watts from the graphics card and runs the fans harder, so those stay as they are.
                         // Ryzen 9 X3D: AMD's driver parks the die without the extra cache during games — leave parking to it.
-                        m.Mobile || m.DualCcdX3D ? null : Step(minState, pw("100"), () => L.T("Без падения частоты между кадрами — меньше микрофризов", "No clock drops between frames — fewer micro-stutters")),
-                        m.Mobile || m.DualCcdX3D ? null : Step(cores, pw("100"), () => L.T("Все ядра всегда наготове, без задержки на пробуждение", "All cores always ready, no wake-up delay")),
-                        m.Mobile
+                        m.Mobile || m.ParksForGames || owned(PowerApi.MinState) ? null : Step(minState, pw("100"), () => L.T("Частота не опускается в простое; расход энергии выше", "The clock does not drop at rest; uses more power")),
+                        m.Mobile || m.ParksForGames || CpuKinds.Count > 1 || owned(PowerApi.MinCores) ? null : Step(cores, pw("100"), () => L.T("Все ядра всегда наготове, без задержки на пробуждение", "All cores always ready, no wake-up delay")),
+                        owned(PowerApi.EnergyPreference) ? null : m.Mobile
                             ? Opt(epp, pw("0"), () => L.T("Процессор выбирает скорость, а не экономию", "The processor favours speed over saving") + onMains(),
-                                () => L.T("на игровом ноутбуке процессор может забрать часть мощности у видеокарты — громче вентиляторы", "on a gaming laptop the processor may take power from the graphics card — louder fans"))
-                            : m.DualCcdX3D ? null : Step(epp, pw("0"), () => L.T("Процессор выбирает скорость, а не экономию", "The processor favours speed over saving")),
+                                () => L.T("может отнять мощность у видеокарты, шум вентиляторов", "may take power from the graphics card, louder fans"))
+                            : m.ParksForGames ? null : Step(epp, pw("0"), () => L.T("Процессор выбирает скорость, а не экономию", "The processor favours speed over saving")),
                         // Laptops: link power and USB suspend stay as the maker set them (see Work and Quiet).
                         m.Mobile ? null : Opt(aspm, pw("0"), () => L.T("Видеокарта и NVMe не ждут выхода линии PCIe из сна", "Graphics card and NVMe skip PCIe link wake-up delays"),
-                            () => L.T("на кадры почти не влияет, а простой обходится дороже по энергии", "hardly changes frame rates and costs more power at idle")),
+                            () => L.T("на кадры почти не влияет, расход энергии выше", "hardly changes frame rates and costs more power at idle")),
                         m.Mobile ? null : Step(usb, pw("0"), () => L.T("Мышь и гарнитура не засыпают — без пропусков ввода", "Mouse and headset never doze — no missed input")),
-                        Step(gameMode, "1", () => L.T("Приоритет игре, обновления не ставятся во время игры", "Games get priority, no updates while playing")),
-                        Step(record, "0", () => L.T("Постоянная запись видео в фоне отнимает кадры", "Recording video all the time costs frames")),
+                        Step(gameMode, "1", () => L.T("Приоритет игре; установка драйверов ждёт её конца", "Games get priority; driver installs wait until you finish")),
+                        Step(record, "0", () => L.T("Постоянная запись видео может отнимать кадры", "Recording video all the time can cost frames")),
                         m.Laptop
-                            ? Opt(hags, "1", () => L.T("Меньше задержка кадра, но на ноутбуках с двумя видеокартами бывает нестабильно", "Lower frame latency, but can be unstable on laptops with two graphics cards"),
+                            ? Opt(hags, "1", () => L.T("Меньше задержка; с двумя видеокартами бывает нестабильно", "Lower latency; can be unstable with two graphics cards"),
                                 () => L.T("проверьте игры после перезагрузки", "check your games after a restart"))
-                            : Opt(hags, "1", () => L.T("Нужно для генерации кадров DLSS / FSR и чуть снижает задержку — видеокарта это поддерживает",
-                                                       "Needed for DLSS / FSR frame generation and trims latency a little — the graphics card supports it"),
+                            : Opt(hags, "1", () => L.T("Нужно для генерации кадров DLSS, желательно для FSR", "Needed for DLSS frame generation, recommended for FSR"),
                                 () => L.T("со старыми драйверами бывают сбои", "old drivers may misbehave")),
-                        Step(vrr, "1", () => L.T("Плавнее в играх без своей поддержки G-Sync / FreeSync (если монитор умеет VRR)", "Smoother in games without their own G-Sync / FreeSync support (on a VRR monitor)")),
+                        Step(vrr, "1", () => L.T("Плавнее в играх без своей поддержки G-Sync / FreeSync", "Smoother in games without G-Sync / FreeSync of their own")),
                         Opt(capture, "1", () => L.T("Game Bar не держит запись наготове", "Game Bar keeps no recording ready"),
                             () => L.T("не будет записи и скриншотов Game Bar", "no Game Bar clips or screenshots")),
-                        Step(windowed, "1", () => L.T("Меньше задержка в играх в окне и без рамки", "Lower latency in windowed and borderless games")),
+                        Step(windowed, "1", () => L.T("Меньше задержка в окне и без рамки (DirectX 10/11)", "Lower latency in windowed games (DirectX 10/11)")),
                         Step(mouse, "0", () => L.T("Прицел движется ровно как рука", "Aim moves exactly as your hand does")),
-                        Step(hotkeys, "0", () => L.T("Пять нажатий Shift не свернут игру окном «Залипание клавиш»", "Pressing Shift five times will not pull you out of the game with a Sticky Keys prompt")),
+                        Step(hotkeys, "0", () => L.T("Пять нажатий Shift не прервут игру", "Five presses of Shift do not interrupt the game")),
                         // Interface effects cost no frames in games: offered for snappier windows, not ticked.
                         Opt(anim, "0", () => L.T("Окна и меню открываются мгновенно", "Windows and menus open instantly"),
                             () => L.T("на кадры в играх не влияет — только по вкусу", "does not change frame rates — a matter of taste")),
-                        Step(menu, "100", () => L.T("Подменю открываются без паузы", "Submenus open without a pause")),
+                        Step(menu, "100", () => L.T("Подменю открываются почти без паузы", "Submenus open almost without a pause")),
                         Opt(glass, "0", () => L.T("Меньше работы видеокарте в интерфейсе", "Less work for the graphics card in the interface"),
                             () => L.T("на кадры в играх не влияет — только по вкусу", "does not change frame rates — a matter of taste")),
                         linksStep(m),
@@ -685,19 +732,19 @@ namespace DriveUp
                         new TuneStep
                         {
                             Tweak = integrity, Value = "0", Optional = true,
-                            Reason = () => L.T("Microsoft допускает это ради производительности в играх; прирост зависит от игры и процессора",
-                                               "Microsoft allows it for gaming performance; the gain depends on the game and processor"),
-                            Warn = () => L.T("слабее защита ядра; Vanguard (Valorant, LoL), FACEIT и другие античиты без неё могут не запуститься",
-                                             "weaker kernel protection; Vanguard (Valorant, LoL), FACEIT and other anti-cheats may refuse to start without it"),
+                            Reason = () => L.T("Может добавить кадров; зависит от игры и процессора",
+                                               "Can add frames; depends on the game and processor"),
+                            Warn = () => L.T("слабее защита; Vanguard и FACEIT могут не запуститься",
+                                             "weaker protection; Vanguard, FACEIT may not start"),
                         },
-                        Step(hours, "8-23", () => L.T("Windows не перезагрузится для обновлений с 8 до 23 — в игровое время", "Windows will not restart for updates between 8:00 and 23:00 — while you play")),
+                        Step(hours, "8-23", () => L.T("С 8 до 23 Windows старается не перезагружаться", "Windows avoids restarting between 8:00 and 23:00")),
                     };
                     if (m.AnyHdd) s.Add(Step(disk, pw("0"), () => L.T("Диск не останавливается — без подвисаний при загрузке", "The disk never stops — no hitches while loading")));
                     // Power throttling (EcoQoS) stays on: off, background work is no longer sent to the efficiency cores of
                     // hybrid processors and competes with the game for the fast ones. SysMain stays too: on an SSD switching
                     // it off gains nothing measurable and it also looks after memory compression.
                     // (Before 1.7 Games switched it off on desktops: shown as a change where that is still so.)
-                    if (!m.Mobile) s.Add(Step(throttle, "0", () => L.T("Фоновые программы уходят на энергоэффективные ядра и не мешают игре", "Background programs move to the efficiency cores and leave the game alone")));
+                    if (!m.Mobile) s.Add(Step(throttle, "0", () => L.T("Фоновые программы меньше мешают игре", "Background programs get in the way of the game less")));
                     if (!m.Mobile) s.Add(HibernationStep(hiber));
                     if (m.SystemSsd) s.Add(Step(delay, "1", () => L.T("Программы автозагрузки стартуют сразу, без искусственной паузы", "Startup programs start at once, without the built-in pause")));
                     s.Add(Opt(pause, "1", () => L.T("Неделю без скачивания и установки обновлений в фоне", "A week without updates downloading and installing in the background"),
@@ -708,35 +755,37 @@ namespace DriveUp
             });
             Modes.Add(new TuneMode
             {
-                Id = "work", Glyph = "\uE821",
+                Id = "work", Glyph = "@work",
                 Name = () => L.T("Работа", "Work"),
-                Desc = () => L.T("Баланс скорости и стабильности", "Balance of speed and stability"),
+                Desc = () => L.T("Скорость и стабильность", "Speed and stability"),
                 StartupOff = new[] { 1 }, StartupOffer = new[] { 2 },
                 Steps = m =>
                 {
+                    // This computer's own default, on laptops for the mains side only.
+                    Func<Guid, uint, string> usual = (x, v) => PlanValue(m, x, v);
                     var s = new List<TuneStep>
                     {
                         powerStep(m, "balanced", () => m.Laptop
                             ? L.T("Скорость, когда нужна, и долгая работа от батареи", "Speed when needed and long battery life")
                             : L.T("Почти без потери скорости, но тише и экономнее", "Nearly as fast, but quieter and cheaper to run")),
-                        Step(boost, m.Mobile ? "2,*" : "2,2", () => L.T("Быстрый отклик в тяжёлых программах", "Quick response in heavy programs")),
+                        Step(boost, m.Mobile ? "2,*" : "2,2", () => L.T("Под нагрузкой частота выше базовой", "Under load the processor runs above its base clock")),
                         // Its own processor values, so nothing set by Games (100 % minimum, speed-only EPP) keeps the clocks up.
-                        Step(minState, m.Mobile ? "5,*" : "5,5", () => L.T("В простое частота опускается — тише и холоднее, под нагрузкой растёт за миллисекунды", "At rest the clock drops — quieter and cooler; under load it rises within milliseconds") +
+                        Step(minState, usual(PowerApi.MinState, 5), () => (HighFloor(usual(PowerApi.MinState, 5)) ? L.T("Как задумано в схеме «Сбалансированная» этого ПК", "As this PC's Balanced plan intends") : L.T("В простое частота опускается: тише и холоднее", "At rest the clock drops: quieter and cooler")) +
                             (m.Mobile ? L.T(" (от сети)", " (on mains)") : "")),
-                        Step(epp, m.Mobile ? "33,*" : "33,33", () => L.T("Баланс, как задумано в схеме «Сбалансированная»: быстрый разгон без постоянной высокой частоты", "Balance as the Balanced plan intends: quick to speed up, no constant high clocks") +
+                        Step(epp, usual(PowerApi.EnergyPreference, 33), () => L.T("Как задумано в схеме «Сбалансированная» этого ПК", "As this PC's Balanced plan intends") +
                             (m.Mobile ? L.T(" (от сети)", " (on mains)") : "")),
-                        Step(throttle, "0", () => L.T("Windows замедляет только фоновые программы (EcoQoS) — окно, с которым вы работаете, не трогается", "Windows slows only background programs (EcoQoS) — the window you work in is left alone")),
+                        Step(throttle, "0", () => L.T("Windows замедляет только программы в фоне", "Windows slows only programs in the background")),
                         Step(record, "0", () => L.T("Фоновая запись видео в работе не нужна", "Background video recording is not needed for work")),
-                        Step(fast, "0", () => L.T("Чистый запуск при каждом включении: обновления и драйверы применяются полностью", "A clean start every time: updates and drivers apply fully")),
-                        Step(hours, "8-20", () => L.T("Windows не перезагрузится для обновлений посреди рабочего дня", "Windows will not restart for updates mid-workday")),
-                        Step(restartNote, "1", () => L.T("Windows заранее предупредит о перезагрузке — успеете сохранить работу", "Windows warns before restarting — time to save your work")),
-                        Step(menu, "100", () => L.T("Подменю открываются без паузы", "Submenus open without a pause")),
-                        Opt(separate, "1", () => L.T("Сбой в окне папки не перезапускает панель задач и рабочий стол", "A crash in a folder window does not take the taskbar and desktop down"), null),
+                        Step(fast, "0", () => L.T("Каждое включение — чистый запуск: обновления и драйверы применяются полностью", "A clean start every time: updates and drivers apply fully")),
+                        Step(hours, "8-20", () => L.T("В рабочее время Windows старается не перезагружаться", "Windows avoids restarting during the workday")),
+                        Step(restartNote, "1", () => L.T("Предупредит заранее — успеете сохранить работу", "Windows warns before restarting — time to save your work")),
+                        Step(menu, "100", () => L.T("Подменю открываются почти без паузы", "Submenus open almost without a pause")),
+                        Opt(separate, "1", () => L.T("Сбой папки не перезапускает панель задач", "A folder crash does not restart the taskbar"), null),
                     };
                     // Desktops: docks, audio interfaces and printers are not cut off to save power (laptops keep theirs).
-                    if (!m.Mobile) s.Add(Step(usb, "0,0", () => L.T("USB-устройства (док-станции, звуковые карты, принтеры) не отключаются ради экономии — меньше обрывов", "USB devices (docks, audio interfaces, printers) are not switched off to save power — fewer dropouts")));
+                    if (!m.Mobile) s.Add(Step(usb, "0,0", () => L.T("USB-устройства не отключаются: меньше обрывов", "USB devices stay on: fewer dropouts")));
                     if (!m.Mobile && m.AnyHdd)
-                        s.Add(Opt(disk, "0,0", () => L.T("Жёсткий диск не останавливается — файлы открываются без паузы на раскрутку", "The hard disk never stops — files open without waiting for spin-up"),
+                        s.Add(Opt(disk, "0,0", () => L.T("Жёсткий диск не засыпает: файлы открываются без паузы", "The hard disk never stops — files open without waiting for spin-up"),
                             () => L.T("диск постоянно крутится: чуть больше шума и энергии", "the disk keeps spinning: a little more noise and power")));
                     if (m.SystemSsd) s.Add(Step(delay, "1", () => L.T("Программы автозагрузки стартуют сразу", "Startup programs start at once")));
                     if (!m.Mobile) s.Add(HibernationStep(hiber));
@@ -746,47 +795,53 @@ namespace DriveUp
             });
             Modes.Add(new TuneMode
             {
-                Id = "quiet", Glyph = "\uE708",
+                Id = "quiet", Glyph = "@moon",
                 Name = () => L.T("Тишина", "Quiet"),
-                Desc = () => L.T("Холоднее, тише, дольше от батареи", "Cooler, quieter, longer on battery"),
+                Desc = () => L.T("Тише и холоднее", "Quieter and cooler"),
                 StartupOff = new[] { 1, 2 }, StartupOffer = new[] { 3 },
                 Steps = m =>
                 {
+                    // This computer's own default, on laptops for the mains side only.
+                    Func<Guid, uint, string> usual = (x, v) => PlanValue(m, x, v);
+                    Func<Guid, bool> owned = x => m.Mobile && PowerApi.HasOverlay && PowerApi.ModeOwns(PowerApi.ModeBestEfficiency, PowerApi.SubProcessor, x);
                     var s = new List<TuneStep>
                     {
                         powerStep(m, "saver", () => m.Mobile
-                            ? L.T("Режим питания «Лучшая энергоэффективность» — как в Параметрах Windows", "\"Best power efficiency\" power mode — as in Windows Settings")
+                            ? L.T("Режим «Лучшая энергоэффективность» из Параметров", "\"Best power efficiency\" power mode — as in Windows Settings")
                             : L.T("Меньше нагрев — вентиляторы медленнее", "Less heat — fans spin slower")),
                         // Desktops: no boost means base clocks only, a big slowdown — offered, not ticked.
                         m.Mobile
-                            ? Step(boost, "0,*", () => L.T("Без разгона: заметно холоднее и тише, тяжёлые задачи медленнее", "No boost: noticeably cooler and quieter, heavy tasks slower") +
-                                L.T(" (от сети; от батареи решает Windows)", " (on mains; on battery Windows decides)"))
+                            ? Step(boost, "0,*", () => L.T("Без разгона: заметно холоднее и тише", "No boost: noticeably cooler and quieter") +
+                                L.T(" (от сети)", " (on mains)"))
                             : Opt(boost, "0,0", () => L.T("Без разгона: заметно холоднее и тише", "No boost: noticeably cooler and quieter"),
-                                () => L.T("процессор работает только на базовой частоте — тяжёлые программы и игры заметно медленнее", "the processor runs at base clock only — heavy programs and games are noticeably slower")),
-                        Step(epp, m.Mobile ? "80,*" : "80,80", () => L.T("Процессор выбирает экономию и не держит высокую частоту без нужды", "The processor favours saving and keeps no high clocks it does not need") +
+                                () => L.T("тяжёлые программы и игры станут заметно медленнее", "heavy programs and games become noticeably slower")),
+                        owned(PowerApi.EnergyPreference) ? null : Step(epp, m.Mobile ? "80,*" : "80,80", () => L.T("Процессор выбирает экономию, а не скорость", "The processor favours saving over speed") +
                             (m.Mobile ? L.T(" (от сети)", " (on mains)") : "")),
                         // Explicit, so a 100 % minimum or "all cores on" left from Games no longer keeps the clocks up.
-                        Step(minState, m.Mobile ? "5,*" : "5,5", () => L.T("В простое частота опускается до минимума, а не держится на базовой", "At rest the clock drops to its minimum instead of staying at base") +
+                        Step(minState, usual(PowerApi.MinState, 5), () => (HighFloor(usual(PowerApi.MinState, 5)) ? L.T("Как задумано в схеме «Сбалансированная» этого ПК", "As this PC's Balanced plan intends") : L.T("В простое частота опускается до минимума", "At rest the clock drops to its minimum")) +
                             (m.Mobile ? L.T(" (от сети)", " (on mains)") : "")),
-                        Step(cores, m.Mobile ? "10,*" : "10,10", () => L.T("Незанятые ядра засыпают — меньше нагрев и расход", "Idle cores go to sleep — less heat and power") +
+                        Step(cores, usual(PowerApi.MinCores, 10), () => (usual(PowerApi.MinCores, 10).StartsWith("100")
+                                // (This computer's own plan parks nothing: only what Games left goes.)
+                                ? L.T("Как задумано в схеме «Сбалансированная» этого ПК", "As this PC's Balanced plan intends")
+                                : L.T("Незанятые ядра засыпают — меньше нагрев и расход", "Idle cores go to sleep — less heat and power")) +
                             (m.Mobile ? L.T(" (от сети)", " (on mains)") : "")),
-                        Step(throttle, "0", () => L.T("Windows замедляет фоновые программы ради экономии (EcoQoS)", "Windows slows background programs to save power (EcoQoS)")),
+                        Step(throttle, "0", () => L.T("Фоновые программы медленнее ради экономии", "Background programs slower, to save power")),
                         // The battery side, each one only with permission (it is what most of the battery life depends on).
-                        m.Mobile ? Opt(boostDc, "*,0", () => L.T("От батареи процессор не разгоняется: заметно холоднее и дольше без зарядки", "On battery the processor does not boost: noticeably cooler and longer between charges"),
+                        m.Mobile ? Opt(boostDc, "*,0", () => L.T("От батареи без разгона: холоднее и дольше без зарядки", "No boost on battery: cooler and longer between charges"),
                             () => L.T("от батареи тяжёлые программы и игры заметно медленнее", "on battery heavy programs and games are noticeably slower")) : null,
                         m.Mobile ? Opt(eppDc, "*,80", () => L.T("От батареи процессор выбирает экономию", "On battery the processor favours saving"),
                             () => L.T("от батареи отклик чуть медленнее", "on battery responses are a little slower")) : null,
                         m.Mobile ? Opt(minStateDc, "*,5", () => L.T("От батареи частота в простое опускается до минимума", "On battery the clock drops to its minimum at rest"),
                             () => L.T("меняется значение для работы от батареи", "changes a battery-side value")) : null,
                         // The one battery-side value DriveUP offers: when Windows' own Energy saver starts (as in Settings).
-                        m.Mobile ? Opt(saver, "*,100", () => L.T("Экономия энергии Windows работает всё время от батареи: меньше фоновой активности — дольше без зарядки", "Windows Energy saver is on whenever on battery: less background activity, longer between charges"),
-                            () => L.T("от батареи экран чуть темнее, почта и приложения синхронизируются реже", "on battery the screen is a bit dimmer and mail and apps sync less often")) : null,
+                        m.Mobile ? Opt(saver, "*,100", () => L.T("От батареи меньше фоновой работы — дольше без зарядки", "Less background work on battery: longer between charges"),
+                            () => L.T("экран темнее, почта реже, режим питания закрыт", "dimmer screen, mail less often, power mode locked")) : null,
                         // Battery-side behaviour: only by choice, like every other "on battery" row.
                         m.Mobile ? Opt(searchBattery, "1", () => L.T("От батареи поиск не индексирует файлы — ждёт зарядки", "On battery search does not index files — it waits for the charger"),
-                            () => L.T("от батареи поиск не найдёт новые файлы, пока не подключите зарядку", "on battery search does not find new files until the charger is plugged in")) : null,
-                        Opt(wake, m.Mobile ? "0,*" : "0,0", () => L.T("Компьютер не просыпается сам ночью ради обслуживания и обновлений", "The PC does not wake itself at night for maintenance and updates") +
+                            () => L.T("новые файлы найдутся после подключения зарядки", "on battery search does not find new files until the charger is plugged in")) : null,
+                        Opt(wake, m.Mobile ? "0,*" : "0,0", () => L.T("Компьютер не просыпается сам ради обновлений", "The PC does not wake itself for updates") +
                                 (m.Mobile ? L.T(" (от сети)", " (on mains)") : ""),
-                            () => L.T("обслуживание и обновления пройдут, когда вы включите компьютер", "maintenance and updates run when you turn the PC on")),
+                            () => L.T("обслуживание — когда вы включите компьютер", "maintenance runs when you turn the PC on")),
                         Step(record, "0", () => L.T("Запись видео в фоне — лишняя нагрузка", "Background video recording is extra load")),
                         Step(glass, "0", () => L.T("Меньше работы видеокарте", "Less work for the graphics card")),
                         linksStep(m),
@@ -795,7 +850,7 @@ namespace DriveUp
                     };
                     if (!m.Mobile && m.AnyHdd)
                         s.Add(Opt(disk, "300,300", () => L.T("Жёсткий диск останавливается через 5 минут простоя — тише", "The hard disk stops after 5 idle minutes — quieter"),
-                            () => L.T("первое обращение к диску ждёт раскрутки 2–5 с", "the first access waits 2–5 s for spin-up")));
+                            () => L.T("первое обращение к диску ждёт раскрутки около 10 с", "the first access waits about 10 s for spin-up")));
                     s.AddRange(common(m));
                     return s;
                 },
@@ -858,6 +913,8 @@ namespace DriveUp
 
         static string Saved(string id)
         {
+            if (!Settings.TuningKnown())
+                throw new System.IO.IOException(L.T("Не читается список прежних значений — ничего не изменено", "The list of old values cannot be read — nothing changed"));
             string raw;
             lock (Settings.Sync) return Settings.TuneSaved.TryGetValue(id, out raw) ? raw : null;
         }
@@ -885,6 +942,8 @@ namespace DriveUp
                 // Laptops: the power mode is changed for mains only, so not while on battery.
                 if (s.Tweak is PowerPlan && m.Mobile && m.OnBattery) return false;
                 if (s.Warn != null) s.Optional = true;
+                // What the organisation set by policy is theirs: overwritten, it might not come back for weeks.
+                if (m.Managed && s.Tweak.SetByPolicy() && !IsSaved(s.Tweak.Id)) return false;
                 try { return s.Tweak.Available(m) || IsSaved(s.Tweak.Id); }
                 catch { return false; }
             }).ToList();
@@ -893,7 +952,7 @@ namespace DriveUp
                 bool off = mode.StartupOff.Contains(x.Level), offer = mode.StartupOffer.Contains(x.Level) || x.Level == 3;
                 if (!off && !offer) continue;
                 if (x.Modes != null && !x.Modes.Contains(mode.Id)) continue;
-                try { if (!IsSaved(x.Tweak.Id) && (!x.When(m) || !x.Tweak.Available(m))) continue; }
+                try { if (!IsSaved(x.Tweak.Id) && (!x.When(m) || !x.Tweak.Available(m) || (m.Managed && x.Tweak.SetByPolicy()))) continue; }
                 catch { continue; }
                 steps.Add(new TuneStep { Tweak = x.Tweak, Value = x.Value, Reason = x.Reason, Optional = !off || x.Warn != null, Warn = x.Warn });
             }
@@ -1000,10 +1059,18 @@ namespace DriveUp
             return list;
         }
 
+        /// <summary>
+        /// One change, return or reading of "Changed" at a time: the reader forgets what is already back as it was, and
+        /// between "old state stored" and "new value set" every setting looks exactly like that.
+        /// </summary>
+        static readonly object Op = new object();
+
         /// <summary>Everything DriveUP has changed and not put back yet: was → now.</summary>
         public static List<TuneRow> Changed()
         {
-            using (AllUsers.Mount()) return ChangedNow();
+            Settings.TuningKnown();   // (tried again if it could not be read)
+            lock (Op)
+                using (AllUsers.Mount()) return ChangedNow();
         }
 
         static List<TuneRow> ChangedNow()
@@ -1018,21 +1085,27 @@ namespace DriveUp
             foreach (var kv in saved)
             {
                 var t = Find(kv.Key);
-                if (t == null) continue;
+                if (t == null)
+                {
+                    // A network card taken out or replaced since: its driver settings went with it.
+                    if (NetFix.CardGone(kv.Key)) Forget(kv.Key);
+                    continue;
+                }
                 var row = new TuneRow { Tweak = t, Category = t.Category, Kind = TuneKind.Changed, Was = "", Checked = false };
                 // One unreadable saved state must not empty the whole list (or stop /restore before it starts).
-                try { row.Was = t.ValueOfAll(kv.Value); } catch { }
+                var sw = t as RegSwitch;
+                try { row.Was = sw != null && sw.DriverDecides && kv.Value == "-" ? RegSwitch.Left : t.ValueOfAll(kv.Value); } catch { }
                 string w;
                 when.TryGetValue(kv.Key, out w);
                 string raw = null;
                 try
                 {
                     // Another user's own setting is read in their settings (not this account's, which could match by
-                    // chance and make it forgotten); one that only their session can read stays as it is.
+                    // chance and make it forgotten).
                     string owner = OwnerOf(w);
                     if (t.OwnState(kv.Value) && !Mine(owner))
                     {
-                        if (!t.SessionOnly && AllUsers.Sids.Contains(owner, StringComparer.OrdinalIgnoreCase))
+                        if (AllUsers.Sids.Contains(owner, StringComparer.OrdinalIgnoreCase))
                             AllUsers.With(owner, () => raw = t.Capture());
                     }
                     else raw = t.CaptureAll();
@@ -1043,7 +1116,7 @@ namespace DriveUp
                 // its app): nothing to return.
                 if (raw != null && raw == kv.Value)
                 {
-                    Forget(kv.Key);
+                    if (!Leaving(kv.Key)) Forget(kv.Key);
                     continue;
                 }
                 if (w != null)
@@ -1063,17 +1136,20 @@ namespace DriveUp
         }
 
         /// <summary>
-        /// Sets one value. The old state is saved (and written to the .ini) before anything changes,
+        /// Sets one value. The old state is saved (in HKLM, see Settings.SaveTuned) before anything changes,
         /// so it can always be put back; if the change fails, a freshly saved state is restored and dropped.
         /// </summary>
         public static void Change(Tweak t, string value, TuneMode mode)
         {
-            using (AllUsers.Mount()) ChangeNow(t, value, mode);
+            lock (Op)
+                using (AllUsers.Mount()) ChangeNow(t, value, mode);
         }
 
         static void ChangeNow(Tweak t, string value, TuneMode mode)
         {
             string raw = Saved(t.Id);
+            // Another account's own setting, and that account is gone: nobody to return it to, nothing in the way.
+            if (raw != null && t.OwnState(raw) && Gone(OwnerOf(When(t.Id)))) { Forget(t.Id); raw = null; }
             bool fresh = raw == null;
             if (!fresh && t.OwnState(raw) && !Mine(OwnerOf(When(t.Id))))
                 throw new InvalidOperationException(L.T("это уже изменено для другого пользователя — сначала верните его на вкладке «Изменено»",
@@ -1082,7 +1158,8 @@ namespace DriveUp
             string stamp = mode.Id + "|" + DateTime.Now.ToString("s", CultureInfo.InvariantCulture) + "|" + UserSid();
             // Saved before 1.7 for the desktop user only: the other users' old states are read now (they are still
             // as they were), so the change below — made for everyone — can go back for everyone.
-            string extended = fresh ? null : (t.Extend(raw) ?? t.WithAllUsers(raw) ?? t.CompleteUsers(raw));
+            string more = fresh ? null : t.Extend(raw);
+            string extended = fresh ? null : (t.WithAllUsers(more ?? raw) ?? t.CompleteUsers(more ?? raw) ?? more);
             if (fresh || extended != null)
             {
                 if (fresh) raw = t.CaptureAll();
@@ -1093,12 +1170,14 @@ namespace DriveUp
                     Settings.TuneWhen[t.Id] = stamp;
                 }
                 // Nothing changes unless the old state is safely stored.
-                if (!Settings.Save())
+                if (!Settings.SaveTuned(t.Id))
                 {
                     if (fresh) lock (Settings.Sync) { Settings.TuneSaved.Remove(t.Id); Settings.TuneWhen.Remove(t.Id); }
                     throw new System.IO.IOException(L.T("Не удалось сохранить прежнее значение — ничего не изменено", "Could not store the old value — nothing changed"));
                 }
             }
+            // Services, power and what waits for a restart are in another file than the old states: those are to be on the disk first.
+            if ((fresh || extended != null) && (t is ServiceTweak || t.NeedsReboot || t.Category == TuneCat.Power)) Settings.FlushTuned();
             try { t.SetAll(value, raw); }
             catch
             {
@@ -1118,26 +1197,99 @@ namespace DriveUp
             string now = null;
             try { now = t.CaptureAll(); } catch { }
             if (now == raw) Forget(t.Id);
-            else Settings.Save();
+            else Settings.SaveTuned(t.Id);
+        }
+
+        /// <summary>Store apps whose removal was cut short: Windows may still finish it, so for a while "still installed" does not mean "never removed".</summary>
+        static readonly Dictionary<string, DateTime> leaving = new Dictionary<string, DateTime>();
+
+        static bool Leaving(string id)
+        {
+            DateTime when;
+            lock (leaving) return leaving.TryGetValue(id, out when) && (DateTime.UtcNow - when).TotalMinutes < 10;
+        }
+
+        /// <summary>
+        /// Removes the ticked Store apps in one go. Each one's old state is stored first, and kept only for those that are
+        /// really gone at the end — asked from Windows once, whatever PowerShell said about each.
+        /// </summary>
+        public static void RemoveApps(List<TuneRow> rows, TuneMode mode, Func<bool> stop, Action<TuneRow> started, Action<TuneRow, string> done)
+        {
+            lock (Op)
+            {
+                string stamp = mode.Id + "|" + DateTime.Now.ToString("s", CultureInfo.InvariantCulture) + "|" + UserSid();
+                var byFamily = new Dictionary<string, TuneRow>(StringComparer.OrdinalIgnoreCase);
+                var fresh = new HashSet<string>();
+                foreach (var r in rows)
+                {
+                    string family = ((StoreApp)r.Tweak).Installed, id = r.Tweak.Id;
+                    if (family == null)
+                    {
+                        done(r, Appx.Known ? null : L.T("Windows не показала список приложений — попробуйте позже", "Windows did not list its apps — try again later"));
+                        continue;
+                    }
+                    bool had = Saved(id) != null;
+                    lock (Settings.Sync)
+                    {
+                        if (!had) Settings.TuneSaved[id] = r.Tweak.Capture();
+                        Settings.TuneWhen[id] = stamp;
+                    }
+                    if (!Settings.SaveTuned(id))
+                    {
+                        if (!had) lock (Settings.Sync) { Settings.TuneSaved.Remove(id); Settings.TuneWhen.Remove(id); }
+                        done(r, L.T("Не удалось сохранить прежнее значение — ничего не изменено", "Could not store the old value — nothing changed"));
+                        continue;
+                    }
+                    if (!had) fresh.Add(id);
+                    byFamily[family] = r;
+                }
+                if (byFamily.Count == 0) return;
+                Settings.FlushTuned();
+                var told = new HashSet<TuneRow>();
+                var order = byFamily.Keys.ToList();
+                try
+                {
+                    Appx.Remove(order, stop, f => started(byFamily[f]), (f, error) => { told.Add(byFamily[f]); done(byFamily[f], error); });
+                }
+                catch (Exception ex)
+                {
+                    // PowerShell is blocked or missing: these rows failed, the rest of the run ends as usual.
+                    foreach (var r in byFamily.Values.Where(x => !told.Contains(x)).ToList()) { told.Add(r); done(r, ex.Message); }
+                }
+                finally
+                {
+                    // Stopped (or silent) in the middle of one: Windows may still finish removing it. Its old state is kept.
+                    string cut = order.FirstOrDefault(f => !told.Contains(byFamily[f]));
+                    if (cut != null) lock (leaving) leaving[byFamily[cut].Tweak.Id] = DateTime.UtcNow;
+                    Appx.Changed();
+                    foreach (var kv in byFamily)
+                    {
+                        bool gone = !Appx.Has(kv.Key);
+                        // Unknown (Windows would not say): the old state stays, "Changed" sorts it out later.
+                        if (!gone && kv.Key != cut && fresh.Contains(kv.Value.Tweak.Id)) Forget(kv.Value.Tweak.Id);
+                        // Stopped while it was being removed, and it did go.
+                        else if (gone && Appx.Known && !told.Contains(kv.Value)) done(kv.Value, null);
+                    }
+                }
+            }
         }
 
         /// <summary>Puts one setting back exactly as it was before DriveUP changed it (for every user it was changed for).</summary>
-        public static void Return(Tweak t)
+        public static void Return(Tweak t) { lock (Op) ReturnNow(t); }
+
+        static void ReturnNow(Tweak t)
         {
             string raw = Saved(t.Id);
             if (raw == null) return;
             string owner = OwnerOf(When(t.Id));
+            if (t.OwnState(raw) && Gone(owner)) { Forget(t.Id); return; }
             if (t.OwnState(raw) && !Mine(owner))
             {
                 // Another user's own setting goes back into that user's settings, never into this account's.
-                if (t.SessionOnly)
-                    throw new InvalidOperationException(L.T("вернётся, когда DriveUP откроет пользователь, для которого это меняли", "goes back when the user it was changed for opens DriveUP"));
                 using (AllUsers.Mount())
                 {
                     if (!AllUsers.Sids.Contains(owner, StringComparer.OrdinalIgnoreCase))
-                        throw new InvalidOperationException(AllUsers.Exists(owner)
-                            ? L.T("настройки того пользователя сейчас недоступны (профиль занят) — попробуйте позже", "that user's settings cannot be loaded now (profile in use) — try again later")
-                            : L.T("этого пользователя больше нет на компьютере", "that user is no longer on this PC"));
+                        throw new InvalidOperationException(L.T("настройки того пользователя сейчас недоступны — верните, когда он войдёт в Windows", "that user's settings cannot be loaded now — return it when they are signed in"));
                     AllUsers.With(owner, () => t.Restore(raw));
                 }
                 Forget(t.Id);
@@ -1156,7 +1308,7 @@ namespace DriveUp
         static void Keep(string id, string left)
         {
             lock (Settings.Sync) Settings.TuneSaved[id] = left;
-            Settings.Save();
+            Settings.SaveTuned(id);
         }
 
         static string When(string id)
@@ -1180,6 +1332,9 @@ namespace DriveUp
             return owner == null || string.Equals(owner, UserSid(), StringComparison.OrdinalIgnoreCase);
         }
 
+        /// <summary>The user a change was made for has no account on this PC any more.</summary>
+        static bool Gone(string owner) { return owner != null && !Mine(owner) && !AllUsers.Exists(owner); }
+
         /// <summary>The person at the desktop (recorded with a change).</summary>
         static string UserSid()
         {
@@ -1189,13 +1344,16 @@ namespace DriveUp
 
         static void Forget(string id)
         {
+            bool last;
             lock (Settings.Sync)
             {
                 Settings.TuneSaved.Remove(id);
                 Settings.TuneWhen.Remove(id);
-                if (Settings.TuneSaved.Count == 0) Settings.TuneMode = "";
+                last = Settings.TuneSaved.Count == 0;
+                if (last) Settings.TuneMode = "";
             }
-            Settings.Save();
+            Settings.SaveTuned(id);
+            if (last) Settings.SaveTuneMode();
         }
 
         /// <summary>
@@ -1207,6 +1365,12 @@ namespace DriveUp
             Pc = Machine.Read();
             int done = 0, failed = 0;
             var errors = new List<string>();
+            if (!Settings.TuningKnown())
+            {
+                failed++;
+                errors.Add(L.T("не читается список прежних значений — перезагрузите компьютер и повторите", "the list of old values cannot be read — restart the computer and try again"));
+            }
+            using (TuneBatch.Begin())
             using (AllUsers.Mount())
             foreach (var r in Order(Changed().Where(x => x.Kind == TuneKind.Changed)))
             {
@@ -1241,15 +1405,15 @@ namespace DriveUp
         public static void SetMode(string id)
         {
             lock (Settings.Sync) Settings.TuneMode = id;
-            Settings.Save();
+            Settings.SaveTuneMode();
         }
 
-        /// <summary>The order to run rows in: returns first (plan last), then changes (plan first).</summary>
+        /// <summary>The order to run rows in: returns first (plan last), then changes (plan first); Store apps after everything else.</summary>
         public static List<TuneRow> Order(IEnumerable<TuneRow> rows)
         {
             var list = rows.Where(r => r.Kind != TuneKind.Header).ToList();
             return list.Where(r => r.Kind == TuneKind.Changed).OrderByDescending(r => OrderKey(r.Tweak))
-                .Concat(list.Where(r => r.Kind == TuneKind.Change).OrderBy(r => OrderKey(r.Tweak))).ToList();
+                .Concat(list.Where(r => r.Kind == TuneKind.Change).OrderBy(r => OrderKey(r.Tweak))).OrderBy(r => r.Tweak is StoreApp ? 1 : 0).ToList();
         }
     }
 }

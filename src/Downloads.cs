@@ -66,6 +66,7 @@ namespace DriveUp
         static readonly List<DownloadJob> jobs = new List<DownloadJob>();
         static SynchronizationContext ui;
         static Thread worker;
+        static volatile bool closing;
 
         /// <summary>A job changed state or progress.</summary>
         public static event Action<DownloadJob> Changed;
@@ -187,6 +188,23 @@ namespace DriveUp
             return n;
         }
 
+        /// <summary>
+        /// DriveUP closes (UI thread, before InfFiles.CleanTemp): cancels every download, the Devices tab's too, and
+        /// waits up to waitMs for them to let go of their files, or gigabytes would stay in the temporary folder.
+        /// No events come after it. False when one did not end in time.
+        /// </summary>
+        public static bool CancelAll(int waitMs)
+        {
+            closing = true;
+            CancelAll();
+            CatalogSource.StopFetches(0);   // stopped now, waited for below
+            Thread w;
+            lock (jobs) w = worker;
+            var clock = System.Diagnostics.Stopwatch.StartNew();
+            bool ended = w == null || w.Join(waitMs);
+            return CatalogSource.StopFetches((int)Math.Max(0, waitMs - clock.ElapsedMilliseconds)) && ended;
+        }
+
         static bool FileThere(DownloadJob j)
         {
             try { return j.File != null && System.IO.File.Exists(j.File); }
@@ -253,7 +271,7 @@ namespace DriveUp
                     if (job.Cancelled)
                     {
                         // Cancelled just as it finished: the file goes too, the row offers "download" again.
-                        if (file != null) try { Directory.Delete(Path.GetDirectoryName(file), true); } catch { }
+                        if (file != null) InfFiles.Discard(Path.GetDirectoryName(file));
                         file = null;
                         error = L.T("отменено", "cancelled");
                     }
@@ -271,18 +289,24 @@ namespace DriveUp
                     Raise(Finished, job);
                 });
             }
-            Post(() => { if (!Busy && Idle != null) Idle(); });
+            Post(() => { if (!Busy && Idle != null && !closing) Idle(); });
         }
 
         static void Raise(Action<DownloadJob> e, DownloadJob j)
         {
-            if (e != null) e(j);
+            if (e != null && !closing) e(j);
         }
 
         static void Post(Action a)
         {
-            if (ui != null) ui.Post(_ => a(), null);
-            else a();
+            if (closing) return;
+            // The window may go away between the two: an exception here, on the worker thread, would end DriveUP with a crash.
+            try
+            {
+                if (ui != null) ui.Post(_ => a(), null);
+                else a();
+            }
+            catch (InvalidOperationException) { }
         }
     }
 }

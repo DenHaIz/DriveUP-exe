@@ -10,13 +10,13 @@ namespace DriveUp
     /// <summary>Every device with its driver: version, date, provider and whether it works.</summary>
     class DevicesPage : Page
     {
-        readonly Panel toolbar = new BufferedPanel(), listHost = new BufferedPanel(), content = new BufferedPanel();
+        readonly Panel toolbar = new BufferedPanel(), listHost = new ListFrame(), content = new BufferedPanel();
         readonly Segmented filter;
         readonly FlatButton btnProps, btnFind, btnSite, btnRescan;
         readonly SearchBox search = new SearchBox();
         readonly ThemedListView lv = new ThemedListView();
         readonly System.Windows.Forms.Timer searchDebounce = new System.Windows.Forms.Timer { Interval = 200 };
-        readonly ToolTip tip = new ToolTip();
+        readonly SoftTip tip = new SoftTip();
         readonly ContextMenuStrip menu = new ContextMenuStrip();
         readonly ToolStripMenuItem miProps, miFind, miSite, miCopy, miUpdates;
         bool loading, rescanning;
@@ -29,14 +29,14 @@ namespace DriveUp
             toolbar.Dock = DockStyle.Top;
             toolbar.Height = S(60);
             filter = new Segmented(new[] { "", "", "" }, new[] { "", "", "" }, 0);
-            filter.SelectedIndexChanged += (s, e) => Transition.CrossFade(listHost, Render, 200);
-            btnProps = Button("\uE9E9");
+            filter.SelectedIndexChanged += (s, e) => Transition.Through(listHost, Render, filter.Side, true);
+            btnProps = Button("@sliders");
             btnProps.Click += (s, e) => OpenProperties();
-            btnFind = Button("\uE721");
+            btnFind = Button("@search");
             btnFind.Click += (s, e) => FindInCatalog();
-            btnSite = Button("\uE774");
+            btnSite = Button("@globe");
             btnSite.Click += (s, e) => OpenVendorSite();
-            btnRescan = Button("\uE72C");
+            btnRescan = Button("@refresh", ButtonKind.Ghost);
             btnRescan.Click += (s, e) => Rescan();
             search.TextChanged += (s, e) => { searchDebounce.Stop(); searchDebounce.Start(); };
             searchDebounce.Tick += (s, e) =>
@@ -47,12 +47,11 @@ namespace DriveUp
             foreach (Control c in new Control[] { filter, btnProps, btnFind, btnSite, btnRescan, search }) toolbar.Controls.Add(c);
             toolbar.Resize += (s, e) => LayoutToolbar();
 
-            lv.Icons = Inventory.Icons;
             lv.MultiSelect = false;
             lv.Numeric = new[] { false, false, false, true, true, false };
             lv.SortColumn = 5;
             lv.DotColumn = 5;
-            lv.DefaultGlyph = "\uE772";
+            lv.DefaultGlyph = "@laptop";
             lv.ItemActivate += (s, e) => OpenProperties();
             lv.SelectedIndexChanged += (s, e) => UpdateButtons();
             lv.MouseUp += (s, e) =>
@@ -67,25 +66,23 @@ namespace DriveUp
                 miSite.Enabled = VendorCheck.PageFor(d, Inventory.Pc) != null;
                 miCopy.Enabled = d.HardwareIds.Length > 0;
                 miUpdates.Visible = d.Update != null;
+                ThemedRenderer.Dress(menu);
                 menu.Show(lv, e.Location);
             };
             foreach (int w in new[] { 320, 170, 160, 120, 100, 200 }) lv.Columns.Add("", S(w));
-            lv.ColumnWeights = new[] { 0.3f, 0.15f, 0.15f, 0.12f, 0.1f, 0.18f };
+            lv.ColumnWeights = new[] { 0.38f, 0f, 0.18f, 0.14f, 0.11f, 0.19f };
             lv.ColumnMins = new[] { 200, 110, 110, 90, 80, 130 };
+            // The icon already tells the kind of device (and the search finds it by name).
+            lv.HiddenColumn = 1;
             lv.Loading = true;
             lv.Dock = DockStyle.Fill;
-            listHost.Padding = new Padding(1);
             listHost.Controls.Add(lv);
 
-            miProps = MenuItem("\uE9E9", (s, e) => OpenProperties());
-            miFind = MenuItem("\uE721", (s, e) => FindInCatalog());
-            miSite = MenuItem("\uE774", (s, e) => OpenVendorSite());
-            miCopy = MenuItem("\uE8C8", (s, e) => CopyIds());
-            miUpdates = MenuItem("\uE895", (s, e) => Host.OpenTab(0));
-            menu.Renderer = new ThemedRenderer();
-            menu.Font = Theme.UiFont;
-            menu.Padding = new Padding(0, S(4), 0, S(4));
-            foreach (ToolStripItem item in menu.Items) item.Padding = new Padding(S(20), S(4), 0, S(4));
+            miProps = MenuItem("@sliders", (s, e) => OpenProperties());
+            miFind = MenuItem("@search", (s, e) => FindInCatalog());
+            miSite = MenuItem("@globe", (s, e) => OpenVendorSite());
+            miCopy = MenuItem("@copy", (s, e) => CopyIds());
+            miUpdates = MenuItem("@sync", (s, e) => Host.OpenTab(0));
 
             content.Padding = new Padding(S(16), 0, S(16), S(4));
             content.Dock = DockStyle.Fill;
@@ -104,7 +101,7 @@ namespace DriveUp
 
         ToolStripMenuItem MenuItem(string glyph, EventHandler click)
         {
-            var mi = new ToolStripMenuItem { Tag = new MenuTag { Glyph = glyph } };
+            var mi = new ToolStripMenuItem { Tag = glyph };
             mi.Click += click;
             menu.Items.Add(mi);
             return mi;
@@ -114,7 +111,7 @@ namespace DriveUp
         {
             base.ApplyTheme();
             foreach (Control c in Controls) c.BackColor = Theme.Current.Bg;
-            listHost.BackColor = Theme.Current.Border;
+            listHost.BackColor = Theme.Current.Surface;
             search.ApplyTheme();
             lv.ApplyTheme();
         }
@@ -124,11 +121,9 @@ namespace DriveUp
             filter.SetTexts(new[] { L.T("Все", "All"), L.T("Требуют внимания", "Need attention"), L.T("Сторонние драйверы", "Third-party drivers") });
             SetButton(btnProps, L.T("Свойства", "Properties"));
             SetButton(btnFind, L.T("Найти драйвер", "Find a driver"));
-            search.SetCue(L.T("Поиск устройств", "Search devices"));
+            search.SetCue(L.T("Поиск", "Search"));
             tip.SetToolTip(btnProps, L.T("Свойства устройства в Диспетчере устройств (двойной щелчок по строке)", "Device properties in Device Manager (double-click a row)"));
-            tip.SetToolTip(btnFind, L.T("Открыть каталог Центра обновления Майкрософт с поиском по ИД оборудования.\n" +
-                "Скачанный .cab перетащите на вкладку «Установка».",
-                "Open the Microsoft Update Catalog searching by hardware ID.\nDrop the downloaded .cab on the Install tab."));
+            tip.SetToolTip(btnFind, L.T("Найти драйвер по ИД оборудования в каталоге Microsoft и скачать его", "Find a driver by its hardware ID in the Microsoft catalog and download it"));
             tip.SetToolTip(btnRescan, L.T("Найти новое оборудование, как в Диспетчере устройств, и перечитать список",
                 "Scan for hardware changes, as Device Manager does, and reload the list"));
             miProps.Text = L.T("Свойства устройства", "Device properties");
@@ -137,7 +132,7 @@ namespace DriveUp
             tip.SetToolTip(btnSite, L.T("Страница драйверов производителя для этого устройства (или вашего ПК)", "The vendor's driver page for this device (or your PC)"));
             miCopy.Text = L.T("Копировать ИД оборудования", "Copy hardware IDs");
             miUpdates.Text = L.T("Перейти к обновлению", "Go to the update");
-            string[] cols = { L.T("Устройство", "Device"), L.T("Тип", "Type"), L.T("Поставщик драйвера", "Driver provider"),
+            string[] cols = { L.T("Устройство", "Device"), L.T("Тип", "Type"), L.T("Поставщик", "Provider"),
                               L.T("Версия", "Version"), L.T("Дата", "Date"), L.T("Состояние", "Status") };
             for (int i = 0; i < cols.Length; i++) lv.Columns[i].Text = cols[i];
             Render();
@@ -149,7 +144,6 @@ namespace DriveUp
         {
             toolbar.Height = S(60);
             content.Padding = new Padding(S(16), 0, S(16), S(4));
-            menu.Font = Theme.UiFont;
             LayoutToolbar();
         }
 
@@ -174,13 +168,20 @@ namespace DriveUp
                 buttons[i].Location = new Point(x, y);
                 x = buttons[i].Right + S(8);
             }
-            btnRescan.Location = new Point(x, y);
-            x = btnRescan.Right + S(8);
-            int w = Math.Max(S(120), Math.Min(S(300), toolbar.Width - x - S(28)));
+            if (!buttonsShown) x = filter.Right + S(16);
+            // Always in the same place, at the search field.
+            int w = Math.Max(S(120), Math.Min(S(260), toolbar.Width - x - btnRescan.Width - S(8) - S(28)));
             search.SetBounds(toolbar.Width - S(16) - w, y, w, S(Theme.ControlH));
+            btnRescan.Location = new Point(search.Left - S(8) - btnRescan.Width, y);
         }
 
         public override void FocusSearch() { search.FocusBox(); }
+
+        /// <summary>The first read was stopped: opening the tab again reads the devices after all.</summary>
+        protected override void OnActivated()
+        {
+            if (!Inventory.DevicesLoaded && !loading && !rescanning) Load();
+        }
 
         protected override void FirstActivate()
         {
@@ -203,20 +204,21 @@ namespace DriveUp
         {
             if (loading) return;
             loading = true;
+            if (!Inventory.DevicesLoaded) lv.Loading = true;
             int run = ++loadRun;
             loadTask = Host.BeginTask(L.T("Чтение списка устройств…", "Reading the device list…"), 1, 6000, () => StopLoad(run), !Visible);
             UpdateButtons();
             var th = new Thread(() =>
             {
-                Dictionary<string, Bitmap> icons;
-                var devs = Inventory.LoadDevices(out icons);
+                var devs = Inventory.LoadDevices();
                 Post(() =>
                 {
-                    if (run != loadRun) { if (icons != null) foreach (var b in icons.Values) if (b != null) b.Dispose(); return; }
+                    if (run != loadRun) return;
                     loading = false;
                     Host.EndTask(loadTask);
                     loadTask = null;
-                    Inventory.SetDevices(devs, icons);
+                    Inventory.SetDevices(devs);
+                    if (Inventory.DevicesError != null) Render();
                     UpdateButtons();
                 });
             }) { IsBackground = true, Priority = ThreadPriority.BelowNormal };
@@ -232,6 +234,7 @@ namespace DriveUp
             if (loadTask != null) loadTask.Stopped();
             Host.EndTask(loadTask);
             loadTask = null;
+            if (!Inventory.DevicesLoaded) Render();   // the placeholder rows go: "stopped" is said instead
             UpdateButtons();
             return true;
         }
@@ -246,20 +249,25 @@ namespace DriveUp
             int before = Inventory.Devices.Count;
             var th = new Thread(() =>
             {
-                Devices.Rescan();
+                bool asked = Devices.Rescan();
                 Thread.Sleep(600);   // let new devices settle before reading the list
-                Dictionary<string, Bitmap> icons;
-                var devs = Inventory.LoadDevices(out icons);
+                var devs = Inventory.LoadDevices();
                 Post(() =>
                 {
-                    if (run != loadRun) { if (icons != null) foreach (var b in icons.Values) if (b != null) b.Dispose(); return; }
+                    if (run != loadRun) return;
                     rescanning = false;
                     Host.EndTask(loadTask);
                     loadTask = null;
-                    Inventory.SetDevices(devs, icons);
+                    Inventory.SetDevices(devs);
                     UpdateButtons();
                     int diff = devs.Count - before;
-                    Host.ShowToast(diff > 0 ? L.T("Найдено новых устройств: ", "New devices found: ") + diff
+                    if (Inventory.DevicesError != null)
+                    {
+                        Render();
+                        Host.ShowToast(L.T("Не удалось прочитать устройства: ", "The devices could not be read: ") + Inventory.DevicesError, ToastKind.Error);
+                    }
+                    else if (!asked) Host.ShowToast(L.T("Windows не начала поиск — список просто перечитан", "Windows did not start the search — the list was only read again"), ToastKind.Info);
+                    else Host.ShowToast(diff > 0 ? L.T("Найдено новых устройств: ", "New devices found: ") + diff
                         : L.T("Список устройств обновлён", "Device list refreshed"), ToastKind.Success);
                 });
             }) { IsBackground = true };
@@ -275,7 +283,12 @@ namespace DriveUp
         {
             if (!Inventory.DevicesLoaded)
             {
-                lv.Loading = true;
+                // Also not started yet (the texts are set before the first read).
+                lv.EmptyGlyph = "@close";
+                lv.EmptyText = Inventory.DevicesError != null ? L.T("Не удалось прочитать устройства: ", "The devices could not be read: ") + Inventory.DevicesError
+                    : L.T("Чтение прервано — нажмите F5, чтобы прочитать список", "Reading was stopped — press F5 to read the list");
+                lv.Loading = loading || rescanning || loadRun == 0;
+                Host.UpdateStatus();
                 return;
             }
             string q = search.Text.Trim();
@@ -300,20 +313,20 @@ namespace DriveUp
             lv.Sort();
             lv.EndUpdate();
             lv.Loading = false;
-            lv.FitLastColumn();
+            lv.Refit();
             if (q.Length > 0)
             {
-                lv.EmptyGlyph = "\uE721";
+                lv.EmptyGlyph = "@search";
                 lv.EmptyText = L.T("Ничего не найдено по запросу ", "Nothing matches ") + L.Quote(q);
             }
             else if (f == 1)
             {
-                lv.EmptyGlyph = "\uE73E";
+                lv.EmptyGlyph = "@check";
                 lv.EmptyText = L.T("Все устройства работают, обновлений для них нет", "All devices work and have no pending updates");
             }
             else
             {
-                lv.EmptyGlyph = "\uE772";
+                lv.EmptyGlyph = "@laptop";
                 lv.EmptyText = L.T("Устройств нет", "No devices");
             }
             UpdateButtons();
@@ -329,9 +342,23 @@ namespace DriveUp
             }
         }
 
+        bool buttonsShown = true;
+
         void UpdateButtons()
         {
             var d = Selected;
+            // What can be done with a device shows once one is picked.
+            bool picked = d != null;
+            if (picked != buttonsShown)
+            {
+                buttonsShown = picked;
+                foreach (var b in new[] { btnProps, btnFind, btnSite })
+                {
+                    b.Visible = picked;
+                    if (picked) b.Appear();
+                }
+                LayoutToolbar();
+            }
             btnProps.Enabled = d != null;
             btnFind.Enabled = d != null && BestId(d) != null;
             btnSite.Enabled = d != null && VendorCheck.PageFor(d, Inventory.Pc) != null;
@@ -395,7 +422,7 @@ namespace DriveUp
                                 (hit.Date.HasValue ? L.T(" от ", ", ") + L.Date(hit.Date.Value) : "") + (hit.Size > 0 ? " · " + L.Size(hit.Size) : "") + "\n" +
                                 L.T("Сейчас: ", "Now: ") + (dev.HasDriver ? dev.VersionText : L.T("драйвера нет", "no driver")) + "\n\n" +
                                 L.T("Скачать из каталога Microsoft Update и открыть на вкладке «Установка»?", "Download from the Microsoft Update Catalog and open it on the Install tab?"),
-                                L.T("Скачать", "Download"), "\uE896", false))
+                                L.T("Скачать", "Download"), "@download", false))
                             CatalogSource.Fetch(Host, this, hit.Id, hit.Title, hit.Size);
                         return;
                     }
@@ -432,11 +459,12 @@ namespace DriveUp
         {
             get
             {
-                if (!Inventory.DevicesLoaded) return L.T("Загрузка…", "Loading…");
+                if (!Inventory.DevicesLoaded)
+                    return loading || rescanning || loadRun == 0 ? L.T("Загрузка…", "Loading…") : L.T("Чтение прервано — нажмите F5", "Reading was stopped — press F5");
                 var all = Inventory.Devices;
-                return string.Format(L.T("Устройств: {0}  ·  требуют внимания: {1}  ·  с обновлениями: {2}  ·  со сторонними драйверами: {3}",
-                    "Devices: {0}  ·  need attention: {1}  ·  with updates: {2}  ·  third-party drivers: {3}"),
-                    all.Count, all.Count(d => d.NeedsAttention), all.Count(d => d.Update != null || d.Vendor != null), all.Count(d => d.ThirdParty));
+                int bad = all.Count(d => d.NeedsAttention), newer = all.Count(d => d.Update != null || d.Vendor != null);
+                return L.T("Устройств: ", "Devices: ") + all.Count + (bad > 0 ? L.T("  ·  требуют внимания: ", "  ·  need attention: ") + bad : L.T("  ·  все работают", "  ·  all work")) +
+                    (newer > 0 ? L.T("  ·  с обновлениями: ", "  ·  with updates: ") + newer : "") + L.T("  ·  сторонних драйверов: ", "  ·  third-party drivers: ") + all.Count(d => d.ThirdParty);
             }
         }
     }

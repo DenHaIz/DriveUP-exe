@@ -24,7 +24,7 @@ namespace DriveUp
             Service = service;
             Id = "svc." + service.ToLowerInvariant();
             Category = TuneCat.Services;
-            Glyph = "\uE912";
+            Glyph = "@server";
         }
 
         [StructLayout(LayoutKind.Sequential)]
@@ -101,6 +101,20 @@ namespace DriveUp
                 Reg.SetDword(true, Root + Service, "DelayedAutostart", delayed ? 1 : 0);
                 return;
             }
+            try { Change(start, delayed); }
+            catch (System.ComponentModel.Win32Exception ex)
+            {
+                // Some services of Windows (the DNS client, the proxy auto-config) let nobody configure them; their start type
+                // in the registry counts from the next start on.
+                if (ex.NativeErrorCode != 5) throw;
+                Reg.SetDword(true, Root + Service, "Start", start);
+                if (start == 2 && (Reg.Dword(true, Root + Service, "DelayedAutostart") ?? 0) != (delayed ? 1 : 0)) Reg.SetDword(true, Root + Service, "DelayedAutostart", delayed ? 1 : 0);
+                TuneBatch.NeedsRestart = true;
+            }
+        }
+
+        void Change(int start, bool delayed)
+        {
             WithService(2 /* CHANGE_CONFIG */, h =>
             {
                 Win32(ChangeServiceConfig(h, NoChange, (uint)start, NoChange, null, null, IntPtr.Zero, null, null, null, null));
@@ -115,23 +129,45 @@ namespace DriveUp
         void Stop()
         {
             if (Reg.TestRoot != null) return;
-            // Best effort: if it will not stop now (a dependent is running), it stays off after a restart.
-            try
+            // Best effort: if it will not stop now (a dependent is running), it stays off after a restart. A service may
+            // take its 30 seconds to answer: the other settings do not wait for it.
+            TuneBatch.Beside(() =>
             {
-                WithService(0x20 /* STOP */, h =>
+                try
                 {
-                    var st = new SERVICE_STATUS();
-                    ControlService(h, 1 /* SERVICE_CONTROL_STOP */, ref st);
-                });
-            }
-            catch { }
+                    WithService(0x20 | 4 /* STOP | QUERY_STATUS */, h =>
+                    {
+                        var st = new SERVICE_STATUS();
+                        if (QueryServiceStatus(h, ref st) && st.State == 1) return;
+                        if (!ControlService(h, 1 /* SERVICE_CONTROL_STOP */, ref st)) { TuneBatch.NeedsRestart = true; return; }
+                        for (int i = 0; i < 25 && QueryServiceStatus(h, ref st) && st.State != 1; i++) System.Threading.Thread.Sleep(200);
+                        if (st.State != 1) TuneBatch.NeedsRestart = true;
+                    });
+                }
+                catch { TuneBatch.NeedsRestart = true; }
+            });
         }
 
         void Start()
         {
             if (Reg.TestRoot != null) return;
-            try { WithService(0x10 /* START */, h => StartService(h, 0, null)); }
-            catch { }
+            TuneBatch.Beside(() =>
+            {
+                try
+                {
+                    WithService(0x10 | 4 /* START | QUERY_STATUS */, h =>
+                    {
+                        // Returned while it is still stopping: Windows starts it only after it has stopped.
+                        var st = new SERVICE_STATUS();
+                        for (int i = 0; i < 150 && QueryServiceStatus(h, ref st) && st.State == 3 /* STOP_PENDING */; i++) System.Threading.Thread.Sleep(200);
+                        if (StartService(h, 0, null)) return;
+                        // Running already, or disabled again as it was: a restart would change nothing.
+                        int err = Marshal.GetLastWin32Error();
+                        if (err != 1056 && err != 1058) TuneBatch.NeedsRestart = true;
+                    });
+                }
+                catch { TuneBatch.NeedsRestart = true; }
+            });
         }
 
         public override void Restore(string raw)
@@ -299,7 +335,7 @@ namespace DriveUp
             Entry = entry;
             Id = MakeId(machine, sub, entry);
             Category = TuneCat.Startup;
-            Glyph = "\uE7B5";
+            Glyph = "@start";
             string shown = entry.EndsWith(".lnk", StringComparison.OrdinalIgnoreCase) ? entry.Substring(0, entry.Length - 4) : entry;
             Name = () => shown;
         }
@@ -417,7 +453,7 @@ namespace DriveUp
             R(3, @"LGHUB|Logitech G HUB|Razer ?Synapse|RazerAppEngine|\biCUE\b|Corsair|SteelSeries ?GG", () => L.T("Программа мыши и клавиатуры: процессы и подсветка в фоне", "Mouse and keyboard software: background processes and lighting"),
                 () => L.T("профили, макросы и подсветка загрузятся только после её запуска", "profiles, macros and lighting load only once it is started"),
                 "lghub", "lghub_agent", "RazerAppEngine", "Razer Synapse 3", "iCUE", "SteelSeriesGG"),
-            R(3, @"OneDrive|GoogleDriveFS|Dropbox|Yandex\.?Disk|iCloud|MEGAsync", () => L.T("Облачный диск: файлы перестанут синхронизироваться, пока его не запустить", "Cloud drive: files stop syncing until you start it"),
+            R(3, @"OneDrive|GoogleDriveFS|Dropbox|Yandex\.?Disk|iCloud|MEGAsync", () => L.T("Облачный диск: без запуска файлы не синхронизируются", "Cloud drive: files stop syncing until you start it"),
                 () => L.T("файлы не синхронизируются", "files stop syncing"), "OneDrive", "GoogleDriveFS", "Dropbox", "YandexDisk2", "iCloudDrive", "iCloudServices", "MEGAsync"),
         };
 
@@ -447,7 +483,7 @@ namespace DriveUp
             return new StartupRule
             {
                 Level = 4,
-                Reason = () => L.T("Запускается вместе с Windows — DriveUP не знает, нужна ли она вам сразу при входе", "Starts with Windows — DriveUP cannot tell whether you need it right at sign-in"),
+                Reason = () => L.T("Запускается с Windows; нужна ли сразу — решать вам", "Starts with Windows; whether you need that is up to you"),
                 Warn = () => L.T("отключайте, только если знаете эту программу", "turn it off only if you know this program"),
                 Processes = exe.Length > 0 ? new[] { exe } : new string[0],
             };
@@ -548,7 +584,7 @@ namespace DriveUp
             Task = task;
             Id = "pkg." + Convert.ToBase64String(Encoding.UTF8.GetBytes(family + "|" + task)).Replace('=', '_').Replace('+', '-').Replace('/', '~');
             Category = TuneCat.Startup;
-            Glyph = "\uE7B5";
+            Glyph = "@start";
             // "SpotifyAB.SpotifyMusic_zpdnekdrzrea0" → "SpotifyMusic", "MSTeams_8wekyb3d8bbwe" → "MSTeams".
             string name = family.Split('_')[0];
             int dot = name.LastIndexOf('.');
@@ -596,11 +632,11 @@ namespace DriveUp
             Family = family;
             Id = "bg." + family;
             Category = TuneCat.Background;
-            Glyph = "\uE71D";
+            Glyph = "@layers";
             PerUser = true;
         }
 
-        public override bool Available(Machine m) { return Appx.Has(Family); }
+        public override bool Available(Machine m) { return Appx.Has(Family) && !Appx.DesktopProgram(Family); }
 
         public override string Capture() { return Reg.Capture(false, Key + Family, "Disabled") + "|" + Reg.Capture(false, Key + Family, "DisabledByUser"); }
 
@@ -622,6 +658,82 @@ namespace DriveUp
         }
 
         public override string Describe(string value) { return value == "1" ? L.T("работает в фоне", "runs in the background") : L.T("только когда открыто", "only while open"); }
+    }
+
+    /// <summary>
+    /// Clock options in the boot record that "optimisers" like to add (useplatformclock...). Microsoft keeps them for debugging
+    /// only; they make timers slower and laptops hotter. Shown only where one is found; removing means Windows' own choice.
+    /// </summary>
+    class BootClock : Tweak
+    {
+        static readonly string[] Names = { "useplatformclock", "useplatformtick", "disabledynamictick" };
+
+        public BootClock() { NeedsReboot = true; }
+
+        [System.Runtime.InteropServices.DllImport("kernel32.dll")] static extern int GetOEMCP();
+
+        static string Bcd(string args)
+        {
+            var psi = new System.Diagnostics.ProcessStartInfo(System.IO.Path.Combine(Environment.SystemDirectory, "bcdedit.exe"), args)
+            { UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true, WorkingDirectory = Environment.SystemDirectory, StandardOutputEncoding = System.Text.Encoding.GetEncoding(GetOEMCP()) };
+            using (var p = System.Diagnostics.Process.Start(psi))
+            {
+                var o = p.StandardOutput.ReadToEndAsync();
+                if (!p.WaitForExit(20000)) { try { p.Kill(); } catch { } throw new TimeoutException("bcdedit"); }
+                if (p.ExitCode != 0) throw new InvalidOperationException("bcdedit " + args + ": " + p.ExitCode);
+                return o.Result;
+            }
+        }
+
+        /// <summary>The names that are on, separated by ";" ("-": none).</summary>
+        public override string Capture()
+        {
+            string on;
+            if (Reg.TestRoot != null) on = Reg.Get(true, "Boot", "Clock") as string ?? "";
+            else
+                on = string.Join(";", System.Text.RegularExpressions.Regex.Matches(Bcd("/enum {current}"), @"^(" + string.Join("|", Names) + @")\s+(\S+)", System.Text.RegularExpressions.RegexOptions.Multiline | System.Text.RegularExpressions.RegexOptions.IgnoreCase)
+                    .Cast<System.Text.RegularExpressions.Match>()
+                    // (Said in Windows' language. A word not known here counts as off: nothing is offered.)
+                    .Where(m => System.Text.RegularExpressions.Regex.IsMatch(m.Groups[2].Value, "^(Yes|Да|Так|Ja|Oui|Sim|Sí|Sì|Si|Tak|Ano|Áno|Igen|Da|Evet|はい|예|是)$", System.Text.RegularExpressions.RegexOptions.IgnoreCase)).Select(m => m.Groups[1].Value.ToLowerInvariant()));
+            return on.Length == 0 ? "-" : on;
+        }
+
+        public override string ValueOf(string raw) { return raw == "-" ? "0" : "1"; }
+
+        public override void Set(string value)
+        {
+            if (value != "0") return;
+            foreach (string n in Capture().Split(';').Where(Names.Contains))
+                if (Reg.TestRoot != null) Reg.Delete(true, "Boot", "Clock"); else Bcd("/deletevalue {current} " + n);
+        }
+
+        public override void Restore(string raw)
+        {
+            if (Reg.TestRoot != null) { if (raw != "-") Reg.SetString(true, "Boot", "Clock", raw); return; }
+            foreach (string n in raw.Split(';').Where(Names.Contains)) Bcd("/set {current} " + n + " yes");
+        }
+
+        public override string Describe(string value) { return value == "1" ? L.T("изменены другой программой", "changed by another program") : L.T("как в Windows", "Windows default"); }
+
+        public override bool Available(Machine m)
+        {
+            if (Reg.TestRoot != null) return Current() == "1";
+            // With BitLocker a changed boot record may ask for the recovery key at the next start: not worth it.
+            return SafePath.Elevated && Current() == "1" && !BitLocker();
+        }
+
+        /// <summary>The system drive is protected, or it cannot be told.</summary>
+        static bool BitLocker()
+        {
+            try
+            {
+                string drive = Environment.GetFolderPath(Environment.SpecialFolder.Windows).Substring(0, 2);
+                using (var q = new System.Management.ManagementObjectSearcher(@"\\.\root\CIMV2\Security\MicrosoftVolumeEncryption", "SELECT ProtectionStatus FROM Win32_EncryptableVolume WHERE DriveLetter='" + drive + "'"))
+                    foreach (System.Management.ManagementBaseObject o in q.Get()) using (o) return Convert.ToInt32(o["ProtectionStatus"]) != 0;
+                return false;
+            }
+            catch { return true; }
+        }
     }
 
     /// <summary>What runs now: process count and memory by process name, read once per plan.</summary>
@@ -667,7 +779,7 @@ namespace DriveUp
         /// Another user's settings, or DriveUP elevated as another account (SystemParametersInfo would change the
         /// session at the desktop but store it in the administrator's own settings): written to the registry.
         /// </summary>
-        static bool ByRegistry { get { return Reg.TargetIsOther || DesktopUser.Other; } }
+        static bool ByRegistry { get { return Reg.ByRegistry; } }
         static readonly byte[] DefaultMask = { 0x9E, 0x1E, 0x07, 0x80, 0x12, 0x00, 0x00, 0x00 };
 
         /// <summary>
@@ -708,9 +820,11 @@ namespace DriveUp
                 Reg.SetString(false, Metrics, "MinAnimate", minimize ? "1" : "0");
                 return;
             }
-            SystemParametersInfo(0x1043 /* SPI_SETCLIENTAREAANIMATION */, 0, (IntPtr)(client ? 1 : 0), 1 | 2);
+            SystemParametersInfo(0x1043 /* SPI_SETCLIENTAREAANIMATION */, 0, (IntPtr)(client ? 1 : 0), 1);
+            TuneBatch.Announce(0x1043);
             var ai = new ANIMATIONINFO { Size = 8, MinAnimate = minimize ? 1 : 0 };
-            SystemParametersInfo(0x0049 /* SPI_SETANIMATION */, 8, ref ai, 1 | 2);
+            SystemParametersInfo(0x0049 /* SPI_SETANIMATION */, 8, ref ai, 1);
+            TuneBatch.Announce(0x0049);
         }
 
         public override void Restore(string raw)
@@ -773,7 +887,7 @@ namespace DriveUp
         string[] Read()
         {
             if (Reg.TestRoot != null) return (Reg.Get(false, "Access", "Hotkeys") as string ?? "1,1,1").Split(',');
-            if (Reg.TargetIsOther) return Enumerable.Range(0, 3).Select(i => (RegFlags(i) & HotkeyActive) != 0 ? "1" : "0").ToArray();
+            if (Reg.ByRegistry) return Enumerable.Range(0, 3).Select(i => (RegFlags(i) & HotkeyActive) != 0 ? "1" : "0").ToArray();
             var r = new string[3];
             for (int i = 0; i < 3; i++) r[i] = (Flags(i) & HotkeyActive) != 0 ? "1" : "0";
             return r;
@@ -795,7 +909,7 @@ namespace DriveUp
         void Write(string[] on)
         {
             if (Reg.TestRoot != null) { Reg.SetString(false, "Access", "Hotkeys", string.Join(",", on)); return; }
-            if (Reg.TargetIsOther)
+            if (Reg.ByRegistry)
             {
                 for (int i = 0; i < 3; i++)
                 {
@@ -808,21 +922,22 @@ namespace DriveUp
             for (int i = 0; i < 3; i++)
             {
                 bool want = on[i] == "1";
-                // SPIF_UPDATEINIFILE | SPIF_SENDCHANGE: kept for the user and applied at once.
+                // SPIF_UPDATEINIFILE: kept for the user and applied at once.
                 if (i == 1)
                 {
                     var f = new FILTERKEYS { Size = Marshal.SizeOf(typeof(FILTERKEYS)) };
                     if (!SystemParametersInfo(Get[i], f.Size, ref f, 0)) throw new System.ComponentModel.Win32Exception();
                     f.Flags = want ? f.Flags | HotkeyActive : f.Flags & ~HotkeyActive;
-                    if (!SystemParametersInfo(SetAction[i], f.Size, ref f, 1 | 2)) throw new System.ComponentModel.Win32Exception();
+                    if (!SystemParametersInfo(SetAction[i], f.Size, ref f, 1)) throw new System.ComponentModel.Win32Exception();
                 }
                 else
                 {
                     var k = new KEYS { Size = Marshal.SizeOf(typeof(KEYS)) };
                     if (!SystemParametersInfo(Get[i], k.Size, ref k, 0)) throw new System.ComponentModel.Win32Exception();
                     k.Flags = want ? k.Flags | HotkeyActive : k.Flags & ~HotkeyActive;
-                    if (!SystemParametersInfo(SetAction[i], k.Size, ref k, 1 | 2)) throw new System.ComponentModel.Win32Exception();
+                    if (!SystemParametersInfo(SetAction[i], k.Size, ref k, 1)) throw new System.ComponentModel.Win32Exception();
                 }
+                TuneBatch.Announce(SetAction[i]);
             }
         }
 

@@ -64,24 +64,23 @@ namespace DriveUp
         /// Asks before firmware goes along with the other updates. True: install it. False: leave it out
         /// (also when the power is not right: the reason is shown and the rest can still go).
         /// </summary>
-        public static bool Confirm(IWin32Window owner, int count)
+        public static bool Confirm(IWin32Window owner, int count, bool alone)
         {
             string problem = PowerProblem();
             if (problem != null)
             {
                 ThemedDialog.Info(owner, L.T("Прошивку сейчас не установить", "Firmware cannot be installed now"),
-                    problem + L.T("\n\nОбновление прошивки пропущено, остальное будет установлено.", "\n\nThe firmware update is skipped; the rest is installed."), true);
+                    problem + (alone ? "" : L.T("\n\nОбновление прошивки пропущено, остальное будет установлено.", "\n\nThe firmware update is skipped; the rest is installed.")), true);
                 return false;
             }
             return ThemedDialog.Confirm(owner, L.T("Обновить прошивку (BIOS)?", "Update the firmware (BIOS)?"),
                 L.T("Отмечено обновлений прошивки: ", "Firmware updates ticked: ") + count + ".\n" +
                 L.T("Прошивка записывается при следующей перезагрузке, до запуска Windows, и занимает несколько минут; экран может гаснуть.\n" +
-                    "Пока она идёт, не отключайте зарядное устройство и не выключайте компьютер — прерванная прошивка может сделать его неработоспособным.\n\n" +
-                    "«Отмена» — установить остальное без прошивки.",
+                    "Пока она идёт, не отключайте зарядное устройство и не выключайте компьютер — прерванная прошивка может сделать его неработоспособным.",
                     "The firmware is written at the next restart, before Windows starts, and takes a few minutes; the screen may go dark.\n" +
-                    "Meanwhile do not unplug the charger or turn the computer off — an interrupted flash can leave it unable to start.\n\n" +
-                    "Cancel installs the rest without the firmware."),
-                L.T("Обновить прошивку", "Update firmware"), "\uE950", true);
+                    "Meanwhile do not unplug the charger or turn the computer off — an interrupted flash can leave it unable to start.") +
+                (alone ? "" : L.T("\n\n«Отмена» — установить остальное без прошивки.", "\n\nCancel installs the rest without the firmware.")),
+                L.T("Обновить прошивку", "Update firmware"), "@cpu", true);
         }
 
         /// <summary>Said before the restart that flashes it.</summary>

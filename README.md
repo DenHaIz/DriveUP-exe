@@ -2,38 +2,65 @@
 
 <h1 align="center">DriveUP</h1>
 
-<p align="center">Драйверы и настройка Windows в одном exe.<br>Drivers and Windows tuning in one exe.</p>
+<p align="center">
+Драйверы, настройка и проверка Windows в одном файле<br>
+Drivers, tuning and health checks for Windows in a single file
+</p>
+
+<p align="center">
+<a href="https://github.com/DenHaIz/DriveUP-exe/releases/latest"><b>Скачать · Download</b></a>
+&nbsp;·&nbsp; <a href="#русский">Русский</a>
+&nbsp;·&nbsp; <a href="#english">English</a>
+</p>
+
+---
 
 ## Русский
 
-- **Обновления** — драйверы из Windows Update одной кнопкой; новее на сайтах NVIDIA, Intel, Lenovo, Asus, HP, Dell (с проверкой подписи производителя и контрольной суммы, где её даёт производитель) и в каталоге Microsoft Update — отметьте несколько, скачайте очередью и установите разом на «Установке»; для AMD — ссылка на страницу драйвера; недостающие Visual C++, .NET и DirectX 9. Обновления BIOS не отмечаются сами и ставятся только с подтверждением и от сети. Если Windows Update не отвечает, проверка заканчивается через 4 минуты, а зависшее скачивание или установка — через полчаса без движения, с понятной ошибкой. Если драйвер ставится 10 минут без движения, установку можно прервать кнопкой «Прервать установку» — и на «Обновлениях», и на «Установке». Драйверы и компоненты ставятся для всего компьютера; на ноутбуках с Windows на ARM (Snapdragon) предлагаются только подходящие им драйверы и компоненты.
-- **Устройства** — все устройства, их драйверы и ошибки; драйвер для неизвестного устройства — из каталога Microsoft (устройству с драйвером — только не старее установленного).
-- **Установка** — перетащите папку, `.inf`, `.zip` или `.cab`. Один и тот же драйвер, пришедший разными путями (из каталога и с «Устройств», из нескольких резервных копий), ставится один раз. `.inf` прямо из большой папки (например, «Загрузок») перед установкой копируется в защищённую папку только со своими файлами, а не вместе со всей папкой.
-- **Резервные копии** — сохранить драйверы и вернуть их после переустановки Windows.
-- **Оптимизация** — режимы «Игры», «Работа» и «Тишина» под ваш компьютер; видно, что меняется и почему, рискованное — только с вашего согласия, любую настройку можно вернуть. Замер системы «до/после» — по желанию. Видна вся автозагрузка: незнакомые DriveUP программы — без галочки и только с вашего подтверждения. Настройки (и анимации окон) и удаление предустановленных приложений применяются ко всем пользователям компьютера (и к новым учётным записям); «Вернуть» возвращает каждому его прежние значения. Автозагрузка из профиля пользователя — своя у каждого: показываются программы того, кто за компьютером, и общие.
-- **Проверка сети** — отдельная кнопка на «Оптимизации»: задержка до роутера и до интернета (с графиком), разброс и потери, сигнал и канал Wi-Fi, скорость и рост задержки под нагрузкой (bufferbloat), DNS, IPv6, доступность популярных сервисов, настройки сетевой карты и Windows, драйвер (замечание — только если найдена версия новее), обрывы связи за неделю по журналу Windows, ошибки и отброшенные пакеты карты, программы, которые засоряют сеть повторными отправками, NAT/CGNAT. При наведении — подсказка в цветах приложения, по клику — подробное объяснение, нормы и решения с командами для администратора. Понятные выводы и проверенные исправления (энергосбережение Ethernet/Wi-Fi, «ускорители» вроде SmartByte, сбитые настройки TCP, медленный DNS, сломанный IPv6, фоновые загрузки обновлений) — только отмеченные вами и с возвратом; на ноутбуке те, что тратят заряд батареи, не отмечаются сами и идут с предупреждением. Режимы оптимизации сеть не трогают.
-- **Ход работы** — внизу окна коротко сказано, что DriveUP делает сейчас и на каком шаге; полоска заполняется по мере работы и в конце превращается в галочку. Любую задачу можно остановить кнопкой «Прервать». Скачивание драйверов показывает скорость и оставшееся время, при плохом соединении само продолжает с места обрыва, его можно отменить; место на диске проверяется заранее. Ошибки сети объясняются простыми словами; без интернета проверка обновлений сообщает об этом за секунды и сама повторяется, когда сеть появится.
-- Точка восстановления Windows перед изменениями — по желанию (переключатель на «Обновлениях», по умолчанию выключен: Windows создаёт её до пары минут); если защита системы выключена, DriveUP предложит её включить.
+![Обновления драйверов](docs/ru/updates.png)
 
-Скачайте `DriveUP.exe` в [Releases](https://github.com/DenHaIz/DriveUP-exe/releases) и запустите. Установка не нужна, нужны права администратора. Настройки (`DriveUP.ini`) и журнал (`DriveUP.log`) хранятся рядом с exe — программу можно носить на флешке. На компьютере одновременно открыта одна копия DriveUP (даже если вошли несколько пользователей). С версии 1.4 программа одна: настройки и изменения прежнего `DriveUP_Pro.exe` подхватываются сами.
+- **Обновления** — драйверы из Windows Update, с сайтов NVIDIA, Intel, Lenovo, ASUS, HP, Dell и из каталога Microsoft. Недостающие Visual C++, .NET и DirectX.
+- **Установка и резервные копии** — перетащите папку, `.inf`, `.zip` или `.cab`. Драйверы можно сохранить и вернуть после переустановки Windows.
+- **Оптимизация** — режимы «Игры», «Работа» и «Тишина». Видно, что изменится и зачем; любую настройку можно вернуть.
+- **Проверка сети** — задержка, потери, скорость, Wi-Fi и DNS, с понятными выводами.
+- **Состояние ПК** — характеристики, живые датчики и стресс-тест процессора, видеокарты, памяти и дисков.
+
+| Оптимизация | Проверка сети |
+|:---:|:---:|
+| [![Оптимизация](docs/ru/tuning.png)](docs/ru/tuning.png) | [![Проверка сети](docs/ru/network.png)](docs/ru/network.png) |
+| **Состояние ПК** | **Стресс-тест** |
+| [![Состояние ПК](docs/ru/health.png)](docs/ru/health.png) | [![Стресс-тест](docs/ru/stress.png)](docs/ru/stress.png) |
+
+**Безопасность.** Подписи скачанных драйверов проверяются. Рискованные настройки, прошивки BIOS и драйвер датчиков — только с вашего согласия. Любую работу можно прервать. Нет рекламы, телеметрии, автозапуска и фоновых служб.
+
+**Запуск.** Скачайте `DriveUP.exe` и откройте: установка не нужна, нужны права администратора. Windows 10 и 11. Файл не подписан, поэтому Windows может предупредить о неизвестном издателе; контрольная сумма лежит рядом, в релизе.
+
+---
 
 ## English
 
-- **Updates** — drivers from Windows Update in one click; newer ones on the NVIDIA, Intel, Lenovo, Asus, HP and Dell sites (the vendor's signature checked, and the checksum where the vendor publishes one) and in the Microsoft Update Catalog — tick several, download them in a queue and install them together on the Install tab; for AMD, a link to the driver page; missing Visual C++, .NET and DirectX 9. BIOS updates are never ticked by default and install only after a confirmation, on mains power. If Windows Update does not answer, the check ends after 4 minutes, and a download or install that stops moving ends after half an hour, with a clear error. A driver install that has not moved for 10 minutes can be stopped with the "Stop the install" button, on both the Updates and the Install tab. Drivers and components install for the whole computer; on Windows on ARM laptops (Snapdragon) only drivers and components made for them are offered.
-- **Devices** — every device, its driver and its errors; a driver for an unknown device from the Microsoft catalog (for a device that has a driver, never an older one).
-- **Install** — drop a folder, `.inf`, `.zip` or `.cab`. The same driver arriving by several ways (the catalog and Devices, several backups) is installed once. An `.inf` straight from a large folder (such as Downloads) is copied to a protected folder before the install with its own files only, not the whole folder.
-- **Backups** — save drivers and bring them back after reinstalling Windows.
-- **Tuning** — Games, Work and Quiet modes fitted to your computer; you see what changes and why, anything risky needs your yes, and every setting can be returned. Before/after measuring is optional. Every startup program is listed: ones DriveUP does not know are never ticked and need your confirmation. Settings (window animations included) and the removal of preinstalled apps apply to every user of the computer (and to new accounts); Return gives each user their own old values back. A user's own startup programs stay their own: you see those of the person at the computer and the shared ones.
-- **Check network** — a separate button on the Tuning tab: delay to the router and to the internet (with a chart), jitter and loss, Wi-Fi signal and channel, speed and how much the delay grows under load (bufferbloat), DNS, IPv6, popular services, network card and Windows settings, the driver (flagged only when a newer one is found), connection drops over the week from Windows' log, card errors and dropped packets, programs that flood the network with resends, NAT/CGNAT. Hover a row for a card in the app's colours, click it for the full explanation, the norms and fixes with admin commands. Plain conclusions and proven fixes (Ethernet/Wi-Fi power saving, "boosters" such as SmartByte, broken TCP settings, slow DNS, broken IPv6, background update downloads) — only the ones you tick, each can be returned; on a laptop the ones that cost battery are never ticked by themselves and come with a warning. The tuning modes never touch the network.
-- **Progress** — the bottom of the window says in a few words what DriveUP is doing and at which step; a bar fills as the work goes on and turns into a tick at the end. Any job can be stopped with the Stop button. Driver downloads show the speed and the time left, resume by themselves where a poor connection dropped them, and can be cancelled; free disk space is checked first. Network errors are explained in plain words; without the Internet the update check says so in seconds and runs again by itself once the network is back.
-- A Windows restore point before changes, if you want one (a switch on Updates, off by default: Windows can take a couple of minutes over it); if System Protection is off, DriveUP offers to turn it on.
+![Driver updates](docs/en/updates.png)
 
-Download `DriveUP.exe` from [Releases](https://github.com/DenHaIz/DriveUP-exe/releases) and run it. No install needed, administrator rights required. Settings (`DriveUP.ini`) and the journal (`DriveUP.log`) live next to the exe, so it travels on a USB stick. One copy of DriveUP runs on a computer at a time (even with several users signed in). Since 1.4 there is a single edition: settings and changes made by the former `DriveUP_Pro.exe` are picked up automatically.
+- **Updates** — drivers from Windows Update, the NVIDIA, Intel, Lenovo, ASUS, HP and Dell sites and the Microsoft catalog. Missing Visual C++, .NET and DirectX.
+- **Install and backups** — drop a folder, `.inf`, `.zip` or `.cab`. Save your drivers and bring them back after reinstalling Windows.
+- **Tuning** — Games, Work and Quiet modes. You see what changes and why; every setting can be returned.
+- **Network check** — delay, loss, speed, Wi-Fi and DNS, with plain conclusions.
+- **PC health** — specifications, live sensors and a stress test of the processor, graphics card, memory and disks.
 
-## Build · Сборка
+| Tuning | Network check |
+|:---:|:---:|
+| [![Tuning](docs/en/tuning.png)](docs/en/tuning.png) | [![Network check](docs/en/network.png)](docs/en/network.png) |
+| **PC health** | **Stress test** |
+| [![PC health](docs/en/health.png)](docs/en/health.png) | [![Stress test](docs/en/stress.png)](docs/en/stress.png) |
 
-`build.cmd` → `bin\DriveUP.exe` (.NET Framework 4.8, built into Windows). Developer notes: [HANDOFF.md](HANDOFF.md).
+**Safety.** The signatures of downloaded drivers are checked. Risky settings, BIOS firmware and the sensor driver need your consent. Any job can be stopped. No ads, telemetry, autostart or background services.
 
-## License · Лицензия
+**Run.** Download `DriveUP.exe` and open it: nothing to install, administrator rights required. Windows 10 and 11. The file is not signed, so Windows may warn about an unknown publisher; its checksum is next to it in the release.
 
-[MIT](LICENSE) © DenHaIz
+---
+
+**Сборка · Build:** `build.cmd` → `bin\DriveUP.exe` (.NET Framework 4.8, встроен в Windows · built into Windows). Заметки разработчика · Developer notes: [HANDOFF.md](HANDOFF.md)
+
+**Лицензия · License:** [MIT](LICENSE) © DenHaIz. Модули датчиков · Sensor modules: [PawnIO](https://pawnio.eu), [LGPL-2.1](src/Pc/PawnIO/COPYING) © namazso, без изменений · unchanged.
+
+На снимках — вымышленный компьютер. The screenshots show an invented computer.

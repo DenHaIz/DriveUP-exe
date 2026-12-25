@@ -157,11 +157,39 @@ namespace DriveUp
             StartAsUser(Path.Combine(Environment.SystemDirectory, "rundll32.exe"), "url.dll,FileProtocolHandler " + url, false);
         }
 
-        /// <summary>Restarts the PC in 5 seconds (by the full path: never a shutdown.exe planted elsewhere).</summary>
+        /// <summary>
+        /// A path on a drive letter given to a network folder, as that folder's own ("Z:\x" → "\\server\share\x"): with
+        /// administrator rights the letter does not exist. Any other path comes back as it is.
+        /// </summary>
+        public static string Unmapped(string path)
+        {
+            try
+            {
+                if (path.Length < 3 || path[1] != ':' || path[2] != '\\' || !char.IsLetter(path[0]) || Directory.Exists(path.Substring(0, 3))) return path;
+                string sid = DesktopUser.OtherSid ?? WindowsIdentity.GetCurrent().User.Value;
+                using (var k = Microsoft.Win32.Registry.Users.OpenSubKey(sid + @"\Network\" + path[0]))
+                {
+                    string at = k != null ? k.GetValue("RemotePath") as string : null;
+                    return string.IsNullOrEmpty(at) || !at.StartsWith(@"\\", StringComparison.Ordinal) ? path : at.TrimEnd('\\') + path.Substring(2);
+                }
+            }
+            catch { return path; }
+        }
+
+        /// <summary>Tests: the PC is never restarted, whatever is pressed.</summary>
+        public static bool NoRestart;
+
+        /// <summary>
+        /// Restarts the PC now (by the full path: never a shutdown.exe planted elsewhere). No delay: with any /t above 0
+        /// Windows adds /f and closes programs without letting them save. Throws when Windows refuses. Pages call
+        /// Restart.Ask, which checks the charger before a firmware update.
+        /// </summary>
         public static void RestartPc()
         {
-            Process.Start(new ProcessStartInfo(Path.Combine(Environment.SystemDirectory, "shutdown.exe"), "/r /t 5")
-                { UseShellExecute = false, CreateNoWindow = true });
+            if (NoRestart || Reg.TestRoot != null) throw new InvalidOperationException("test run: no restart");
+            using (var p = Process.Start(new ProcessStartInfo(Path.Combine(Environment.SystemDirectory, "shutdown.exe"), "/r /t 0")
+                { UseShellExecute = false, CreateNoWindow = true }))
+                if (p.WaitForExit(10000) && p.ExitCode != 0) throw new System.ComponentModel.Win32Exception(p.ExitCode);
         }
 
         /// <summary>
@@ -346,12 +374,23 @@ namespace DriveUp
                     {
                         // People's accounts only: local and Microsoft accounts (S-1-5-21-…) and Entra ID (S-1-12-1-…).
                         if (!System.Text.RegularExpressions.Regex.IsMatch(sid, @"^S-1-(5-21|12-1)-[\d-]+$")) continue;
-                        if (Present(users, sid)) { list.Add(sid); continue; }
+                        if (Present(users, sid))
+                        {
+                            list.Add(sid);
+                            // Left loaded by a DriveUP that was killed, and its user has not signed in since: unloaded this time.
+                            if (SafePath.Elevated && Marked(sid) && !SignedIn(users, sid)) lock (sync) if (!loaded.Contains(sid)) loaded.Add(sid);
+                            continue;
+                        }
                         // Unelevated (the test build) nothing else can be loaded or written: this account only.
                         if (!SafePath.Elevated) continue;
                         string dir;
                         using (var p = profiles.OpenSubKey(sid))
+                        {
                             dir = p == null ? null : Environment.ExpandEnvironmentVariables(Convert.ToString(p.GetValue("ProfileImagePath")) ?? "");
+                            // A roaming profile lives on the organisation's server: a changed local copy looks newer than it and
+                            // would replace what the person has done on another computer since.
+                            if (p != null && Convert.ToString(p.GetValue("CentralProfile")).Trim().Length > 0) continue;
+                        }
                         if (TryLoad(sid, dir)) list.Add(sid);
                     }
                     // New accounts are made from the default profile: they start with the same settings.
@@ -382,7 +421,45 @@ namespace DriveUp
                 return false;   // in use, damaged or not ours to load: skipped
             }
             loaded.Add(name);
+            Mark(name, true);
             return true;
+        }
+
+        /// <summary>Names of the hives DriveUP holds loaded; volatile, so a restart (which unloads them) forgets them too.</summary>
+        const string MarkKey = @"SOFTWARE\DriveUP.Session\Hives";
+
+        static void Mark(string name, bool on)
+        {
+            try
+            {
+                using (var hklm = Microsoft.Win32.RegistryKey.OpenBaseKey(Microsoft.Win32.RegistryHive.LocalMachine, Microsoft.Win32.RegistryView.Registry64))
+                using (var k = hklm.CreateSubKey(MarkKey, Microsoft.Win32.RegistryKeyPermissionCheck.ReadWriteSubTree, Microsoft.Win32.RegistryOptions.Volatile))
+                    if (on) k.SetValue(name, 1);
+                    else k.DeleteValue(name, false);
+            }
+            catch { }
+        }
+
+        static bool Marked(string name)
+        {
+            try
+            {
+                using (var hklm = Microsoft.Win32.RegistryKey.OpenBaseKey(Microsoft.Win32.RegistryHive.LocalMachine, Microsoft.Win32.RegistryView.Registry64))
+                using (var k = hklm.OpenSubKey(MarkKey))
+                    return k != null && k.GetValue(name) != null;
+            }
+            catch { return false; }
+        }
+
+        /// <summary>Windows makes this key when the user signs in (it is never in the file itself).</summary>
+        static bool SignedIn(Microsoft.Win32.RegistryKey users, string sid)
+        {
+            try
+            {
+                using (var k = users.OpenSubKey(sid + @"\Volatile Environment")) if (k != null) return true;
+                using (var k = users.OpenSubKey(sid + "_Classes")) return k != null;
+            }
+            catch { return true; }   // cannot tell: left as it is
         }
 
         static bool HiveLoaded(string name)
@@ -398,21 +475,22 @@ namespace DriveUp
 
         static void Unload()
         {
-            var left = new System.Collections.Generic.List<string>();
-            foreach (var name in loaded)
+            if (loaded.Count == 0) return;
+            var left = new System.Collections.Generic.List<string>(loaded);
+            for (int attempt = 0; attempt < 5 && left.Count > 0; attempt++)
             {
-                bool done = false;
-                for (int attempt = 0; attempt < 5 && !done; attempt++)
+                if (attempt > 0) System.Threading.Thread.Sleep(200);
+                // Every handle into a hive must be closed first: collect any the GC still holds (once for all of them).
+                GC.Collect();
+                GC.WaitForPendingFinalizers();
+                left.RemoveAll(name =>
                 {
-                    // Every handle into the hive must be closed first: collect any the GC still holds.
-                    GC.Collect();
-                    GC.WaitForPendingFinalizers();
-                    if (RegUnLoadKeyW(HKEY_USERS, name) == 0) done = true;
-                    else System.Threading.Thread.Sleep(200);
-                }
-                // Still loaded: tried again at the end of the next batch and when DriveUP closes.
-                if (!done) left.Add(name);
+                    if (RegUnLoadKeyW(HKEY_USERS, name) != 0) return false;
+                    Mark(name, false);
+                    return true;
+                });
             }
+            // Still loaded: tried again at the end of the next batch and when DriveUP closes.
             loaded.Clear();
             loaded.AddRange(left);
         }

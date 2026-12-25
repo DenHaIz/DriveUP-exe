@@ -1,6 +1,5 @@
 using System;
 using System.Collections.Generic;
-using System.Drawing;
 using System.Linq;
 using System.Management;
 using System.Runtime.CompilerServices;
@@ -10,7 +9,7 @@ using System.Windows.Forms;
 namespace DriveUp
 {
     /// <summary>
-    /// What the tabs share: the present devices (with icons) and the last Windows Update result.
+    /// What the tabs share: the present devices and the last Windows Update result.
     /// Changed only on the UI thread; Changed tells the other tabs to redraw.
     /// </summary>
     static class Inventory
@@ -23,7 +22,6 @@ namespace DriveUp
         public static List<VendorUpdate> Vendors = new List<VendorUpdate>();
         /// <summary>The PC itself (maker, model), read once per check.</summary>
         public static PcInfo Pc = new PcInfo();
-        public static readonly Dictionary<string, Bitmap> Icons = new Dictionary<string, Bitmap>(StringComparer.OrdinalIgnoreCase);
         public static event Action Changed;
 
         public static int Attention { get { return Devices.Count(d => d.NeedsAttention); } }
@@ -33,41 +31,36 @@ namespace DriveUp
         static long readSeq, shownSeq;
         static readonly ConditionalWeakTable<List<Device>, StrongBox<long>> readNo = new ConditionalWeakTable<List<Device>, StrongBox<long>>();
 
+        /// <summary>Why the last reading of the devices failed (null: it did not).</summary>
+        public static volatile string DevicesError;
+
         /// <summary>Loads devices on the calling (background) thread; hand the result to SetDevices on the UI thread.</summary>
-        public static List<Device> LoadDevices(out Dictionary<string, Bitmap> icons)
+        public static List<Device> LoadDevices()
         {
             long no = Interlocked.Increment(ref readSeq);
-            icons = new Dictionary<string, Bitmap>(StringComparer.OrdinalIgnoreCase);
-            List<Device> list;
-            try { list = DriveUp.Devices.Load(icons); }
-            catch { list = new List<Device>(); }
+            List<Device> list = null;
+            for (int go = 0; list == null; go++)
+                try { list = DriveUp.Devices.Load(); DevicesError = null; }
+                catch (Exception ex)
+                {
+                    if (go == 0) { Thread.Sleep(400); continue; }
+                    // Nothing newer to show: what is known stays.
+                    DevicesError = ex.Message;
+                    list = new List<Device>(Devices);
+                }
             readNo.Add(list, new StrongBox<long>(no));
             return list;
         }
 
-        public static void SetDevices(List<Device> list, Dictionary<string, Bitmap> icons)
+        public static void SetDevices(List<Device> list)
         {
             StrongBox<long> no;
             if (readNo.TryGetValue(list, out no))
             {
-                if (no.Value < shownSeq)
-                {
-                    // Older than what is shown: dropped (with its icons, unless the same bitmaps are in use).
-                    foreach (var kv in icons)
-                    {
-                        Bitmap cur;
-                        if (!Icons.TryGetValue(kv.Key, out cur) || cur != kv.Value) kv.Value.Dispose();
-                    }
-                    return;
-                }
+                if (no.Value < shownSeq) return;   // older than what is shown
                 shownSeq = no.Value;
             }
-            foreach (var kv in icons)
-            {
-                Bitmap old;
-                if (Icons.TryGetValue(kv.Key, out old) && old != kv.Value) old.Dispose();
-                Icons[kv.Key] = kv.Value;
-            }
+            if (list.Count == 0 && DevicesError != null) return;   // not "no devices": they could not be read
             Devices = list;
             DevicesLoaded = true;
             Match();
@@ -109,27 +102,25 @@ namespace DriveUp
                 v.Device = d;
                 return true;
             }).ToList();
-            if (Updates == null) return;
-            foreach (var u in Updates)
-            {
-                u.Device = null;
-                foreach (var d in Devices)
-                    if (d.MatchesId(u.HardwareId))
-                    {
-                        u.Device = d;
-                        if (d.Update == null) d.Update = u;
-                        break;
-                    }
-            }
+            if (Updates != null) Place(Updates);
         }
 
-        /// <summary>Class icon for package rows, loaded once ("class:{guid}").</summary>
-        public static void EnsureClassIcon(string guid)
+        /// <summary>Finds each update's device, and whether it would be a step back there.</summary>
+        public static void Place(List<DriverUpdate> updates)
         {
-            string key = "class:" + guid;
-            if (string.IsNullOrEmpty(guid) || Icons.ContainsKey(key)) return;
-            var bmp = DriveUp.Devices.ClassIcon(guid);
-            if (bmp != null) Icons[key] = bmp;
+            foreach (var u in updates)
+            {
+                bool first = u.Device == null && !u.Older;
+                u.Device = null;
+                var mine = Devices.Where(d => d.MatchesId(u.HardwareId)).ToList();
+                if (mine.Count == 0) continue;
+                // Windows Update offers what its rules rank higher, and that may be an older driver than the maker's own
+                // one that is installed. Such a step back is for the person to decide.
+                u.Older = u.Date.HasValue && mine.All(d => d.ThirdParty && !d.NeedsAttention && d.Date.HasValue && u.Date.Value < d.Date.Value.Date);
+                if (u.Older && first) u.Checked = false;
+                u.Device = mine[0];
+                if (!u.Older && mine[0].Update == null) mine[0].Update = u;
+            }
         }
     }
 
@@ -206,9 +197,9 @@ namespace DriveUp
         {
             switch (code)
             {
-                case 1058: case 0x8007041D:
-                    return ServiceDisabled("VSS") ? VssOff() : L.T("защита системы выключена", "System Protection is turned off");
-                case 0x80070422: return VssOff();
+                // (System Restore itself answers "the service is disabled" when protection is off: Windows 11 26H2, 0x80070422.)
+                case 1058: case 0x8007041D: case 0x80070422:
+                    return ServiceDisabled("VSS") || ServiceDisabled("swprv") ? VssOff() : L.T("защита системы выключена", "System Protection is turned off");
                 case 1460: case 0x800705B4: return L.T("Windows не успела создать точку — диск занят, попробуйте ещё раз", "Windows ran out of time creating the point — the disk is busy, try again");
                 case 112: case 0x80070070: return L.T("на системном диске не хватает места", "the system drive is out of space");
                 case 0x8004231F: case 0x80042317:
@@ -240,17 +231,22 @@ namespace DriveUp
         /// <summary>
         /// Asks for a restore point. <paramref name="ok"/> is true when one protects the change (made now,
         /// or made earlier today: Windows creates at most one a day). The text explains anything unusual.
+        /// stop: asked while waiting; then DriveUP goes on at once and Windows finishes the point by itself.
         /// </summary>
-        public static string Create(string description, out bool ok)
+        public static string Create(string description, out bool ok, Func<bool> stop = null)
         {
             // WMI and VSS can hang (a stuck shadow copy): the install goes on without a point then.
             string text = null;
             bool made = false;
             var th = new System.Threading.Thread(() => { text = CreateNow(description, out made); }) { IsBackground = true, Name = "restore-point" };
             th.Start();
-            if (!th.Join(180000))
+            var until = DateTime.UtcNow.AddMinutes(3);
+            bool ended;
+            while (!(ended = th.Join(200)) && DateTime.UtcNow < until && !(stop != null && stop())) { }
+            if (!ended)
             {
                 ok = false;
+                if (stop != null && stop()) return L.T("прервано", "stopped");
                 return L.T("Windows не создала точку восстановления за 3 минуты", "Windows did not make a restore point within 3 minutes");
             }
             ok = made;
@@ -265,6 +261,7 @@ namespace DriveUp
                 var scope = new ManagementScope(@"\\.\root\default");
                 DateTime lastBefore;
                 uint before = Newest(scope, out lastBefore);
+                var took = System.Diagnostics.Stopwatch.StartNew();
                 using (var mc = new ManagementClass(scope, new ManagementPath("SystemRestore"), null))
                 {
                     var args = mc.GetMethodParameters("CreateRestorePoint");
@@ -278,11 +275,19 @@ namespace DriveUp
                 }
                 DateTime lastAfter;
                 uint after = Newest(scope, out lastAfter);
+                // A new point comes into the list a second or two after it is made. (Skipped by the limit of one a day, the
+                // call returns at once: then there is nothing to wait for.)
+                var listed = System.Diagnostics.Stopwatch.StartNew();
+                for (long wait = took.ElapsedMilliseconds > 700 ? 15000 : 1000; after <= before && listed.ElapsedMilliseconds < wait; )
+                {
+                    System.Threading.Thread.Sleep(400);
+                    after = Newest(scope, out lastAfter);
+                }
                 if (after > before) { ok = true; return null; }
                 if (before > 0 && DateTime.Now - lastBefore < TimeSpan.FromHours(24))
                 {
                     ok = true;
-                    return L.T("новую точку Windows не создала — действует точка от ", "Windows made no new point — the one from ") + lastBefore.ToString("g") +
+                    return L.T("новую точку Windows не создала — действует точка от ", "Windows made no new point — the one from ") + lastBefore.ToString("g", L.Culture) +
                            L.T(" (не чаще раза в сутки)", " still applies (one a day at most)");
                 }
                 if (ProtectionOff) return L.T("защита системы выключена", "System Protection is turned off");
@@ -303,14 +308,17 @@ namespace DriveUp
         }
 
         /// <summary>Turns System Protection on for the system drive (as Enable-ComputerRestore does). Null when done.</summary>
-        static string EnableProtection()
+        static string EnableProtection(Func<bool> stop)
         {
             // WaitTillEnabled waits for the volume shadow copy service: a stuck VSS would hold the install for ever.
             string timeout = L.T("Windows не включила защиту системы за 3 мин", "Windows did not turn on System Protection in 3 min");
             string result = timeout;
             var th = new System.Threading.Thread(() => { result = EnableProtectionNow(); }) { IsBackground = true };
             th.Start();
-            return th.Join(180000) ? result : timeout;
+            var until = DateTime.UtcNow.AddMinutes(3);
+            while (DateTime.UtcNow < until && !(stop != null && stop()))
+                if (th.Join(200)) return result;
+            return timeout;
         }
 
         static string EnableProtectionNow()
@@ -335,10 +343,11 @@ namespace DriveUp
         /// After Create failed. Where System Protection is simply off, offers to turn it on and makes the point;
         /// otherwise (or if the user says no) asks whether to go on without one. True = go on;
         /// <paramref name="ok"/> and <paramref name="why"/> then tell how it ended.
+        /// stop: the person has already called the job off: nothing is asked, and the caller ends it.
         /// </summary>
-        public static bool Resolve(Func<Func<bool>, bool> onUi, IWin32Window owner, string description, ref string why, ref bool ok)
+        public static bool Resolve(Func<Func<bool>, bool> onUi, IWin32Window owner, string description, ref string why, ref bool ok, Func<bool> stop = null)
         {
-            if (ok || Unsupported) return true;
+            if (ok || Unsupported || (stop != null && stop())) return true;
             if (!OffByPolicy && ProtectionOff)
             {
                 string drive = SystemDrive.TrimEnd('\\');
@@ -347,14 +356,14 @@ namespace DriveUp
                     L.T(" выключена защита системы (так бывает на новых компьютерах).", " (common on new computers).") + "\n\n" +
                     L.T("Включить её и создать точку? Windows будет хранить точки на диске ", "Turn it on and create the point? Windows keeps the points on drive ") + drive +
                     L.T(" и сама удалять старые. Выключить можно в «Свойства системы → Защита системы».", " and removes old ones by itself. It can be turned off under System Properties → System Protection."),
-                    L.T("Включить и создать", "Turn on and create"), "\uE72E", false));
+                    L.T("Включить и создать", "Turn on and create"), "@lock", false));
                 if (yes)
                 {
-                    string error = EnableProtection();
+                    string error = EnableProtection(stop);
                     if (error == null)
                     {
                         bool made;
-                        string note = Create(description, out made);
+                        string note = Create(description, out made, stop);
                         if (made) { ok = true; why = note; return true; }
                         why = note;
                     }
@@ -362,6 +371,7 @@ namespace DriveUp
                 }
             }
             else if (OffByPolicy) why = L.T("восстановление системы отключено политикой организации", "System Restore is turned off by your organisation's policy");
+            if (stop != null && stop()) return true;
             return ContinueWithout(onUi, owner, why);
         }
 
@@ -376,7 +386,7 @@ namespace DriveUp
                 L.T("Не удалось создать точку восстановления", "Could not create a restore point") + (string.IsNullOrEmpty(why) ? "" : ": " + why) + ".\n\n" +
                 L.T("Без неё изменения нельзя будет откатить через «Восстановление системы». Продолжить без точки?",
                     "Without it the changes cannot be rolled back with System Restore. Go on without one?"),
-                L.T("Продолжить", "Go on"), "\uE768", true));
+                L.T("Продолжить", "Go on"), "@play", true));
         }
 
         /// <summary>Sequence number and time of the newest restore point (0 when there is none).</summary>

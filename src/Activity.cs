@@ -27,6 +27,8 @@ namespace DriveUp
             this.cancel = cancel;
         }
 
+        public readonly double Began = Anim.Now;
+
         /// <summary>A background job the person did not start: shown only when nothing else runs.</summary>
         public bool Quiet;
 
@@ -66,12 +68,6 @@ namespace DriveUp
         public void Say(string text)
         {
             lock (sync) if (!cancelAsked) this.text = text;
-        }
-
-        /// <summary>The way to stop it is known only later (or no longer exists). cancel returns false when the person changed their mind.</summary>
-        public void SetCancel(Func<bool> cancel)
-        {
-            lock (sync) this.cancel = cancel;
         }
 
         /// <summary>The person called it off by other means (declined a dialog): it ends without a tick and without red.</summary>

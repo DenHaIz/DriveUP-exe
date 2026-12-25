@@ -72,7 +72,7 @@ namespace DriveUp
             Prefix = prefix;
             Id = "app." + prefix.TrimEnd('_');
             Category = TuneCat.Apps;
-            Glyph = "\uE74D";
+            Glyph = "@trash";
             Name = () => title;
         }
 
@@ -130,30 +130,14 @@ namespace DriveUp
                 Appx.Changed();
                 return;
             }
-            // For every user of the PC (as administrator); unelevated (the test build) only for this account.
-            bool elevated = SafePath.Elevated;
-            string all = elevated ? " -AllUsers" : "";
-            // An app shipped as a bundle is removed by its bundle: removing only its main package with -AllUsers
-            // fails with 0x80073D19 (Windows' text says "a user was logged off", which is not what happened).
-            // What -AllUsers still leaves (an app being updated by the Store meanwhile, an account Windows will not
-            // touch that way) is removed account by account. Exit 2 = Windows still has it installed for someone.
-            string pick = "function Pk { $b = @(Get-AppxPackage" + all + " -PackageTypeFilter Bundle | Where-Object { $_.PackageFamilyName -eq $f }); " +
-                          "if ($b.Count -gt 0) { $b } else { @(Get-AppxPackage" + all + " | Where-Object { $_.PackageFamilyName -eq $f }) } }; ";
-            string script =
-                "$ErrorActionPreference = 'Stop'; $f = '" + f + "'; $first = $null; " + pick +
-                "foreach ($p in @(Pk)) { try { Remove-AppxPackage -Package $p.PackageFullName" + all + " } catch { if (-not $first) { $first = $_.Exception.Message } } }; " +
-                (elevated
-                    ? "foreach ($p in @(Pk)) { foreach ($u in @($p.PackageUserInformation | Where-Object { $_.InstallState -eq 'Installed' })) { " +
-                      "try { Remove-AppxPackage -Package $p.PackageFullName -User $u.UserSecurityId.Sid } catch { if (-not $first) { $first = $_.Exception.Message } } } }; "
-                    : "") +
-                "if (@(Get-AppxPackage" + all + " | Where-Object { $_.PackageFamilyName -eq $f " + Appx.InstalledFilter(elevated) + " }).Count -gt 0) { " +
-                "if ($first) { [Console]::Error.WriteLine($first); exit 1 }; exit 2 }";
-            string err;
-            int code = Appx.PowerShell(script, out err);
+            string error = null;
+            Appx.Remove(new[] { f }, () => false, x => { }, (x, e) => error = e);
             Appx.Changed();
-            if (code == 0) return;
-            throw new InvalidOperationException(Appx.Explain(err, code));
+            if (error != null) throw new InvalidOperationException(error);
         }
+
+        /// <summary>The installed package family, or null (also when Windows could not list its apps: see <see cref="Appx.Known"/>).</summary>
+        public string Installed { get { return Family(); } }
 
         public override string Describe(string value) { return value == "1" ? L.T("установлено", "installed") : L.T("удалено", "removed"); }
     }
@@ -183,11 +167,35 @@ namespace DriveUp
 
         public static bool Has(string family) { return List().ContainsKey(family); }
 
+        static volatile Dictionary<string, string> folders;
+
+        /// <summary>
+        /// An ordinary desktop program in a Store package (Spotify, Telegram, Teams): Windows' background permission does not
+        /// apply to it, its startup entry does. Told by its manifest: every program in it has full trust and none registers
+        /// a background task.
+        /// </summary>
+        public static bool DesktopProgram(string family)
+        {
+            var at = folders;
+            string dir;
+            if (at == null || !at.TryGetValue(family, out dir)) return false;
+            try
+            {
+                string x = System.IO.File.ReadAllText(System.IO.Path.Combine(dir, "AppxManifest.xml"));
+                int apps = Regex.Matches(x, @"<Application\s").Count, full = Regex.Matches(x, @"<Application\s[^>]*(EntryPoint=""Windows\.FullTrustApplication""|TrustLevel=""mediumIL"")", RegexOptions.IgnoreCase).Count;
+                return apps > 0 && full >= apps && x.IndexOf("windows.backgroundTasks", StringComparison.OrdinalIgnoreCase) < 0;
+            }
+            catch { return false; }
+        }
+
         public static bool Removable(string family)
         {
             bool r;
             return List().TryGetValue(family, out r) && r;
         }
+
+        /// <summary>The last list came from Windows itself (not guessed from the registry after PowerShell failed).</summary>
+        public static volatile bool Known = true;
 
         /// <summary>After installing or removing: the next question asks Windows again.</summary>
         public static void Changed() { lock (sync) cache = null; }
@@ -201,6 +209,7 @@ namespace DriveUp
                 // One question per plan (a second or two), not one per app.
                 if (cache != null && (DateTime.UtcNow - cachedAt).TotalSeconds < 60) return cache;
                 var q = Query();
+                Known = q != null;
                 if (q != null)
                 {
                     cache = q;
@@ -233,19 +242,22 @@ namespace DriveUp
             try
             {
                 code = Run("Get-AppxPackage" + (all ? " -AllUsers" : "") +
-                           " | Where-Object { -not $_.IsFramework " + InstalledFilter(all) + " } | ForEach-Object { $_.PackageFamilyName + '|' + $_.NonRemovable }", out output, out err);
+                           " | Where-Object { -not $_.IsFramework " + InstalledFilter(all) + " } | ForEach-Object { $_.PackageFamilyName + '|' + $_.NonRemovable + '|' + $_.InstallLocation }", out output, out err);
             }
             catch { return null; }
             if (code != 0) return null;
             var d = new Dictionary<string, bool>(StringComparer.OrdinalIgnoreCase);
+            var at = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
             foreach (var line in output.Split('\n'))
             {
                 var p = line.Trim().Split('|');
-                if (p.Length != 2 || !ValidFamily(p[0])) continue;
+                if (p.Length < 2 || !ValidFamily(p[0])) continue;
+                if (p.Length > 2 && p[2].Length > 3) at[p[0]] = p[2];
                 bool removable = !p[1].Equals("True", StringComparison.OrdinalIgnoreCase);
                 bool was;
                 d[p[0]] = d.TryGetValue(p[0], out was) ? was && removable : removable;
             }
+            folders = at;
             // Every Windows has some packages: an empty answer means the question failed, not "nothing installed".
             return d.Count > 0 ? d : null;
         }
@@ -317,6 +329,83 @@ namespace DriveUp
                 output = o.Result;
                 err = e.Result;
                 return p.ExitCode;
+            }
+        }
+
+        /// <summary>
+        /// Removes these families one after another in a single PowerShell (starting one takes seconds on a slow PC):
+        /// <paramref name="started"/> and <paramref name="done"/> (null, or why not) are called for each, on this thread.
+        /// Stopping lets the one being removed finish for up to 20 seconds; the rest get no answer.
+        /// </summary>
+        public static void Remove(IList<string> families, Func<bool> stop, Action<string> started, Action<string, string> done)
+        {
+            var names = families.Where(ValidFamily).ToList();
+            if (names.Count == 0) return;
+            // For every user of the PC (as administrator); unelevated (the test build) only for this account.
+            bool elevated = SafePath.Elevated;
+            string all = elevated ? " -AllUsers" : "";
+            // An app shipped as a bundle is removed by its bundle: removing only its main package with -AllUsers
+            // fails with 0x80073D19 (Windows' text says "a user was logged off", which is not what happened).
+            // What -AllUsers still leaves (an app being updated by the Store meanwhile, an account Windows will not
+            // touch that way) is removed account by account. Code 2 = Windows still has it installed for someone.
+            string script =
+                "$ErrorActionPreference = 'Stop'; " +
+                "function Pk($f) { $n = $f.Substring(0, $f.LastIndexOf('_')); $b = @(Get-AppxPackage -Name $n" + all + " -PackageTypeFilter Bundle | Where-Object { $_.PackageFamilyName -eq $f }); " +
+                "if ($b.Count -gt 0) { $b } else { @(Get-AppxPackage -Name $n" + all + " | Where-Object { $_.PackageFamilyName -eq $f }) } }; " +
+                "foreach ($f in @('" + string.Join("','", names) + "')) { [Console]::Out.WriteLine('<|' + $f); $first = $null; $code = 0; try { " +
+                "foreach ($p in @(Pk $f)) { try { Remove-AppxPackage -Package $p.PackageFullName" + all + " } catch { if (-not $first) { $first = $_.Exception.Message } } }; " +
+                (elevated
+                    ? "foreach ($p in @(Pk $f)) { foreach ($u in @($p.PackageUserInformation | Where-Object { $_.InstallState -eq 'Installed' })) { " +
+                      "try { Remove-AppxPackage -Package $p.PackageFullName -User $u.UserSecurityId.Sid } catch { if (-not $first) { $first = $_.Exception.Message } } } }; "
+                    : "") +
+                "if (@(Get-AppxPackage -Name $f.Substring(0, $f.LastIndexOf('_'))" + all + " | Where-Object { $_.PackageFamilyName -eq $f " + InstalledFilter(elevated) + " }).Count -gt 0) { " +
+                "if ($first) { $code = 1 } else { $code = 2 } } } catch { $code = 1; $first = $_.Exception.Message }; " +
+                "[Console]::Out.WriteLine('>|' + $f + '|' + $code + '|' + [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes([string]$first))) }";
+            var psi = new ProcessStartInfo(PowerShellExe, Args(script))
+            {
+                UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true, RedirectStandardError = true, WorkingDirectory = Environment.SystemDirectory,
+                StandardOutputEncoding = System.Text.Encoding.UTF8, StandardErrorEncoding = System.Text.Encoding.UTF8,
+            };
+            var lines = new System.Collections.Concurrent.BlockingCollection<string>();
+            var left = new HashSet<string>(names, StringComparer.OrdinalIgnoreCase);
+            using (var p = Process.Start(psi))
+            {
+                p.OutputDataReceived += (s, e) => { if (e.Data != null) lines.Add(e.Data); else lines.CompleteAdding(); };
+                p.BeginOutputReadLine();
+                var err = p.StandardError.ReadToEndAsync();
+                DateTime last = DateTime.UtcNow;
+                DateTime? stopped = null;
+                string late = null;
+                while (!lines.IsCompleted)
+                {
+                    string line;
+                    if (!lines.TryTake(out line, 200))
+                    {
+                        if (stopped == null && stop()) stopped = DateTime.UtcNow;
+                        if (stopped != null && (DateTime.UtcNow - stopped.Value).TotalSeconds > 20) break;
+                        if ((DateTime.UtcNow - last).TotalSeconds < 180) continue;
+                        late = L.T("Windows не ответила за 3 минуты", "Windows did not answer in 3 minutes");
+                        break;
+                    }
+                    last = DateTime.UtcNow;
+                    var part = line.Trim().Split('|');
+                    if (part.Length == 2 && part[0] == "<") started(part[1]);
+                    else if (part.Length == 4 && part[0] == ">" && left.Remove(part[1]))
+                    {
+                        string text = "";
+                        try { text = System.Text.Encoding.UTF8.GetString(Convert.FromBase64String(part[3])); } catch (FormatException) { }
+                        int code;
+                        int.TryParse(part[2], out code);
+                        done(part[1], code == 0 ? null : Explain(text, code));
+                        if (stop()) break;
+                    }
+                }
+                bool ended = lines.IsCompleted;
+                if (!ended || !p.WaitForExit(5000)) try { p.Kill(); } catch { }
+                if (stopped != null || stop()) return;
+                // PowerShell ended or hung before these: each one is told why.
+                if (late == null) late = Explain(err.Wait(2000) ? err.Result : "", 1);
+                foreach (var f in left) done(f, late);
             }
         }
 
@@ -443,10 +532,10 @@ namespace DriveUp
                 double d = b - a;
                 if (Math.Abs(d) < 0.05) return "";
                 string sign = d < 0 ? "−" : "+";
-                return "  (" + sign + Math.Abs(Math.Round(d, 1)).ToString(CultureInfo.CurrentCulture) + ((d < 0) == lowerBetter ? " ✓" : "") + ")";
+                return "  (" + sign + Math.Abs(Math.Round(d, 1)).ToString(L.Culture) + ((d < 0) == lowerBetter ? " ✓" : "") + ")";
             };
             Action<string, double, double, string> line = (name, a, b, unit) =>
-                lines.Add(name + ": " + (before != null ? a.ToString("0.#", CultureInfo.CurrentCulture) + unit + " → " : "") + b.ToString("0.#", CultureInfo.CurrentCulture) + unit +
+                lines.Add(name + ": " + (before != null ? a.ToString("0.#", L.Culture) + unit + " → " : "") + b.ToString("0.#", L.Culture) + unit +
                           (before != null ? diff(a, b, true) : ""));
             var b0 = before ?? now;
             line(L.T("Процессов", "Processes"), b0.Processes, now.Processes, "");

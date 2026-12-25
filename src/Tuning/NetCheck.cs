@@ -28,6 +28,8 @@ namespace DriveUp
         /// <summary>Round trips (ms, NaN = lost) for the little chart, added while measuring. Read under lock.</summary>
         public readonly List<double> Samples = new List<double>();
         public bool Chart;
+        /// <summary>A long result: the whole line of a list in columns.</summary>
+        public bool Wide;
         /// <summary>When the newest sample came (Anim clock, ms): the chart's last segment grows in from there.</summary>
         public double SampleAt;
         /// <summary>The chart's scale as drawn (ms at the top): follows the samples smoothly.</summary>
@@ -40,7 +42,15 @@ namespace DriveUp
         public double ScaleAt;
         /// <summary>The details panel: what it means in full, how it was measured (with the norms), and what to do.</summary>
         public Func<string> More, How;
-        public readonly List<NetAdvice> Advice = new List<NetAdvice>();
+        /// <summary>Never changed in place: the window may be going through it.</summary>
+        public volatile List<NetAdvice> Advice = new List<NetAdvice>();
+
+        public void Advise(int at, NetAdvice a)
+        {
+            var all = new List<NetAdvice>(Advice);
+            all.Insert(at, a);
+            Advice = all;
+        }
         /// <summary>A page the row's button opens (instead of a tab of DriveUP).</summary>
         public string Url;
 
@@ -64,7 +74,11 @@ namespace DriveUp
     {
         readonly string ru, en, ruText, enText;
         public string Command, Url;
-        public bool Auto;
+        /// <summary>DriveUP itself can do it. With <see cref="Fixes"/>: set at the end, when it is known what is offered.</summary>
+        public volatile bool Auto;
+        /// <summary>The fixes this is about (starts of their ids), and what DriveUP does then, added to the text.</summary>
+        public string[] Fixes = new string[0];
+        public string RuFix = "", EnFix = "";
 
         public NetAdvice(string ru, string en, string ruText, string enText)
         {
@@ -75,7 +89,7 @@ namespace DriveUp
         }
 
         public string Title { get { return L.T(ru, en); } }
-        public string Text { get { return L.T(ruText, enText); } }
+        public string Text { get { return L.T(ruText, enText) + (Auto && RuFix.Length > 0 ? " " + L.T(RuFix, EnFix) : ""); } }
     }
 
     /// <summary>Round trips to one host: ms per sample, NaN for a lost one, with when each was taken.</summary>
@@ -92,7 +106,13 @@ namespace DriveUp
         List<double> Ok { get { lock (All) return All.Where(x => !double.IsNaN(x)).ToList(); } }
         public int Count { get { lock (All) return All.Count; } }
         public int Received { get { return Ok.Count; } }
+        public int Lost { get { lock (All) return All.Count(double.IsNaN); } }
         public double Loss { get { lock (All) return All.Count == 0 ? 0 : All.Count(double.IsNaN) * 100.0 / All.Count; } }
+        /// <summary>
+        /// At least that much loss, and more than chance: in a minute's worth of samples one or two lost ones are already
+        /// over 1 %, and a router drops a ping now and then on a healthy network.
+        /// </summary>
+        public bool Loses(double pct) { return Lost >= 3 && Loss >= pct; }
         public double Median { get { return Pct(50); } }
         public double Max { get { var s = Ok; return s.Count == 0 ? double.NaN : s.Max(); } }
 
@@ -142,8 +162,9 @@ namespace DriveUp
         public bool Virtual;
         public long Speed;
         public int Index;
-        public IPAddress Gateway;
-        public List<IPAddress> Dns = new List<IPAddress>();
+        /// <summary>The router over IPv4, and over IPv6 (all there is on an IPv6-only network).</summary>
+        public IPAddress Gateway, Gateway6;
+        public List<IPAddress> Dns = new List<IPAddress>(), Dns6 = new List<IPAddress>();
         public bool GlobalV6;
         public DateTime DriverDate;
         public string DriverVersion = "", Provider = "";
@@ -163,6 +184,11 @@ namespace DriveUp
         /// <summary>DOT11_AUTH_ALGORITHM and DOT11_CIPHER_ALGORITHM of the connection (0 = unknown / open).</summary>
         public int Auth, Cipher;
         public bool Secured;
+        /// <summary>
+        /// Windows 11 24H2 and newer keep the connection's details back while Location is off: only the signal and the
+        /// channel are known then. <see cref="NoScan"/>: the networks around are not known either way.
+        /// </summary>
+        public bool Denied, NoScan;
 
         /// <summary>WEP or TKIP: 802.11n and newer fall back to 54 Mbit/s with them.</summary>
         public bool WeakCipher { get { return Cipher == 1 || Cipher == 2 || Cipher == 5 || Cipher == 0x101; } }
@@ -208,6 +234,20 @@ namespace DriveUp
             return (mhz - 5950) / 5;
         }
 
+        /// <summary>
+        /// A channel's frequency, or 0 where the number alone does not tell the band: 6 GHz (Wi-Fi 6E / 7) numbers its
+        /// channels 1, 5, 9 … 233 and shares some with 2.4 and 5 GHz. Older standards (phy 4–8) know no 6 GHz.
+        /// </summary>
+        public static int FreqOf(int channel, int phy)
+        {
+            if (channel <= 0) return 0;
+            bool old = phy >= 4 && phy <= 8;
+            if (!old && (channel % 4 == 1 || channel == 2)) return 0;
+            if (channel == 14) return 2484;
+            if (channel < 14) return 2407 + 5 * channel;
+            return channel >= 36 && channel <= 177 ? 5000 + 5 * channel : 0;
+        }
+
         public string Generation
         {
             get
@@ -241,6 +281,7 @@ namespace DriveUp
         [DllImport("wlanapi.dll")] static extern void WlanFreeMemory(IntPtr p);
 
         const int OpCurrentConnection = 7, OpChannel = 8, OpRssi = 0x10000102;
+        const int AccessDenied = 5;
 
         static string Mac(IntPtr p, int at)
         {
@@ -287,9 +328,10 @@ namespace DriveUp
 
                 int size;
                 IntPtr data;
-                if (WlanQueryInterface(h, ref want, OpCurrentConnection, IntPtr.Zero, out size, out data, IntPtr.Zero) != 0) return null;
-                var w = new WifiInfo();
-                try
+                int err = WlanQueryInterface(h, ref want, OpCurrentConnection, IntPtr.Zero, out size, out data, IntPtr.Zero);
+                if (err != 0 && err != AccessDenied) return null;
+                var w = new WifiInfo { Denied = err != 0 };
+                if (!w.Denied) try
                 {
                     // WLAN_CONNECTION_ATTRIBUTES: state, mode, WCHAR[256] profile, then WLAN_ASSOCIATION_ATTRIBUTES at 520.
                     if (Marshal.ReadInt32(data, 0) != 1 /* connected */) return null;
@@ -318,7 +360,8 @@ namespace DriveUp
 
                 // The networks heard on the last scan (no new scan is started): our own frequency and the neighbours.
                 IntPtr bss;
-                if (WlanGetNetworkBssList(h, ref want, IntPtr.Zero, 3 /* any */, false, IntPtr.Zero, out bss) == 0)
+                w.NoScan = WlanGetNetworkBssList(h, ref want, IntPtr.Zero, 3 /* any */, false, IntPtr.Zero, out bss) != 0;
+                if (!w.NoScan)
                 {
                     try
                     {
@@ -337,8 +380,9 @@ namespace DriveUp
                     }
                     finally { WlanFreeMemory(bss); }
                 }
-                if (w.FreqMhz == 0 && w.Channel > 0)
-                    w.FreqMhz = w.Channel <= 14 ? (w.Channel == 14 ? 2484 : 2407 + 5 * w.Channel) : 5000 + 5 * w.Channel;
+                // Not in the list (Wi-Fi 7 may use several links at once): from the channel, where that is certain.
+                if (w.FreqMhz == 0) w.FreqMhz = WifiInfo.FreqOf(w.Channel, w.Phy);
+                if (w.Denied && w.Rssi != int.MinValue) w.Signal = Math.Max(0, Math.Min(100, (w.Rssi + 100) * 2));
                 if (w.Channel == 0 && w.FreqMhz > 0) w.Channel = WifiInfo.ChannelOf(w.FreqMhz);
                 return w;
             }
@@ -515,6 +559,16 @@ namespace DriveUp
         public DnsResult SystemDns;
         public readonly List<DnsResult> PublicDns = new List<DnsResult>();
         public bool V6Broken, Online, Metered, Vpn;
+        /// <summary>The direct way out is closed, but the proxy from Windows' settings leads to the internet.</summary>
+        public bool Proxied;
+        /// <summary>A Wi-Fi adapter is there, connected or not.</summary>
+        public bool HasWifi;
+        /// <summary>At least one popular service answered.</summary>
+        public bool ServicesAnswer;
+        /// <summary>The DNS servers of the connection, as asked.</summary>
+        public List<IPAddress> AskedDns = new List<IPAddress>();
+        /// <summary>Why the check broke off (an error in it, not a stop), or null. Its report is then not complete.</summary>
+        public volatile string Failed;
         public int? Ipv6Components;
         public string AutoTuning = "";
         public bool RssOff;
@@ -558,31 +612,32 @@ namespace DriveUp
         }
 
         static readonly IPAddress[] Anycast = { IPAddress.Parse("1.1.1.1"), IPAddress.Parse("8.8.8.8"), IPAddress.Parse("9.9.9.9") };
+        static readonly IPAddress[] Anycast6 = { IPAddress.Parse("2606:4700:4700::1111"), IPAddress.Parse("2001:4860:4860::8888") };
 
         static string Ms(double v)
         {
             if (double.IsNaN(v)) return "—";
-            return (v < 10 ? v.ToString("0.#", CultureInfo.CurrentCulture) : Math.Round(v).ToString(CultureInfo.CurrentCulture)) + L.T(" мс", " ms");
+            return (v < 10 ? v.ToString("0.#", L.Culture) : Math.Round(v).ToString(L.Culture)) + L.T(" мс", " ms");
         }
 
         static string Mbps(double v)
         {
             if (double.IsNaN(v)) return "—";
-            return (v < 10 ? v.ToString("0.#", CultureInfo.CurrentCulture) : Math.Round(v).ToString(CultureInfo.CurrentCulture)) + L.T(" Мбит/с", " Mbit/s");
+            return (v < 10 ? v.ToString("0.#", L.Culture) : Math.Round(v).ToString(L.Culture)) + L.T(" Мбит/с", " Mbit/s");
         }
 
-        static string Pct(double v) { return (v < 1 && v > 0 ? v.ToString("0.#", CultureInfo.CurrentCulture) : Math.Round(v).ToString(CultureInfo.CurrentCulture)) + " %"; }
+        static string Pct(double v) { return (v < 1 && v > 0 ? v.ToString("0.#", L.Culture) : Math.Round(v).ToString(L.Culture)) + " %"; }
 
         public static string LinkText(long bps)
         {
             if (bps <= 0) return "";
-            if (bps >= 1000000000) return (bps / 1e9).ToString("0.#", CultureInfo.CurrentCulture) + L.T(" Гбит/с", " Gbit/s");
-            return (bps / 1000000).ToString(CultureInfo.CurrentCulture) + L.T(" Мбит/с", " Mbit/s");
+            if (bps >= 1000000000) return (bps / 1e9).ToString("0.#", L.Culture) + L.T(" Гбит/с", " Gbit/s");
+            return (bps / 1000000).ToString(L.Culture) + L.T(" Мбит/с", " Mbit/s");
         }
 
-        NetFinding Add(string id, TuneCat group, string glyph, Func<string> title)
+        NetFinding Add(string id, TuneCat group, string glyph, Func<string> title, bool wide = false)
         {
-            var f = new NetFinding { Id = id, Group = group, Glyph = glyph, Title = title, Value = () => L.T("измеряю…", "measuring…") };
+            var f = new NetFinding { Id = id, Group = group, Glyph = glyph, Title = title, Wide = wide, Value = () => L.T("измеряю…", "measuring…") };
             lock (Findings) Findings.Add(f);
             if (Added != null) Added(f);
             return f;
@@ -603,13 +658,58 @@ namespace DriveUp
         {
             f.More = more;
             f.How = how;
-            f.Advice.Clear();
-            f.Advice.AddRange(advice.Where(a => a != null));
+            f.Advice = advice.Where(a => a != null).ToList();
         }
+
+        /// <summary>The page of Windows' settings by its own name.</summary>
+        static string PrivacyRu { get { return "Параметры → " + (OsInfo.Build >= 22000 ? "Конфиденциальность и защита" : "Конфиденциальность"); } }
+        static string PrivacyEn { get { return "Settings → " + (OsInfo.Build >= 22000 ? "Privacy & security" : "Privacy"); } }
 
         static NetAdvice Tip(string ru, string en, string ruText, string enText, string command = null, string url = null, bool auto = false)
         {
             return new NetAdvice(ru, en, ruText, enText) { Command = command, Url = url, Auto = auto };
+        }
+
+        /// <summary>
+        /// Advice about something DriveUP can fix: the general text always, and what DriveUP does (the "fix" text) only
+        /// when that fix is really offered (<see cref="MarkFixes"/>). Ids are separated by spaces.
+        /// </summary>
+        static NetAdvice Fix(string ids, string ru, string en, string ruText, string enText, string ruFix, string enFix, string command = null, string url = null)
+        {
+            return new NetAdvice(ru, en, ruText, enText) { Fixes = ids.Split(' '), RuFix = ruFix, EnFix = enFix, Command = command, Url = url };
+        }
+
+        /// <summary>At the end: which advice DriveUP does itself, from the fixes it really offers.</summary>
+        void MarkFixes()
+        {
+            List<string> offered;
+            try { offered = NetFix.Offered(this); }
+            catch { return; }
+            foreach (var f in Findings.ToList())
+            {
+                bool any = false;
+                foreach (var a in f.Advice.Where(x => x.Fixes.Length > 0))
+                {
+                    a.Auto = Covers(a.Fixes, offered);
+                    any |= a.Auto;
+                }
+                if (any && Updated != null) Updated(f);
+            }
+        }
+
+        public static bool Covers(string[] fixes, List<string> offered)
+        {
+            return fixes.Any(x => offered.Any(id => id.StartsWith(x, StringComparison.OrdinalIgnoreCase)));
+        }
+
+        /// <summary>Waits for threads, but not after a stop.</summary>
+        const string SignInUrl = "http://www.msftconnecttest.com/redirect";
+
+        void Wait(List<Thread> threads, int ms)
+        {
+            var sw = Stopwatch.StartNew();
+            foreach (var t in threads)
+                while (!Cancel && sw.ElapsedMilliseconds < ms && !t.Join(100)) { }
         }
 
         /// <summary>A grade letter as a rank (A+ = 0 … F = 5), and back: the worse of two grades wins.</summary>
@@ -618,6 +718,20 @@ namespace DriveUp
 
         /// <summary>The whole check, in order; each step adds its lines as it finishes. Call off the UI thread.</summary>
         public void Run()
+        {
+            try
+            {
+                Measure();
+                if (!Cancel) MarkFixes();
+            }
+            catch (Exception ex)
+            {
+                Failed = NetError.Describe(ex);
+                throw;
+            }
+        }
+
+        void Measure()
         {
             Say(L.T("Смотрю подключение…", "Looking at the connection…"));
             ReadAdapters();
@@ -652,8 +766,11 @@ namespace DriveUp
 
         static readonly Regex PppoeName = new Regex(@"PPPoE", RegexOptions.IgnoreCase);
         static readonly Regex HyperVName = new Regex(@"Hyper-V|vEthernet", RegexOptions.IgnoreCase);
-        static readonly Regex VirtualName = new Regex(@"VPN|TAP-|Tunnel|WireGuard|Wintun|Tailscale|ZeroTier|OpenVPN|AnyConnect|Fortinet|GlobalProtect|Hyper-V|vEthernet|VirtualBox|VMware|Virtual|Npcap|Loopback|Pseudo|WAN Miniport|Teredo|isatap|Bluetooth",
+        static readonly Regex VirtualName = new Regex(@"VPN|TAP-|Tunnel|WireGuard|Wintun|Tailscale|ZeroTier|OpenVPN|AnyConnect|Fortinet|GlobalProtect|Hyper-V|vEthernet|VirtualBox|VMware|Virtual|Npcap|Loopback|Pseudo|WAN Miniport|Teredo|isatap",
             RegexOptions.IgnoreCase);
+        static readonly Regex BluetoothName = new Regex(@"Bluetooth", RegexOptions.IgnoreCase);
+        /// <summary>A phone (or a modem) sharing its mobile internet over USB: to Windows it is an Ethernet card.</summary>
+        static readonly Regex TetherName = new Regex(@"Internet Sharing Device|Apple Mobile Device", RegexOptions.IgnoreCase);
 
         const string NetClass = @"SYSTEM\CurrentControlSet\Control\Class\{4d36e972-e325-11ce-bfc1-08002be10318}";
 
@@ -673,6 +790,13 @@ namespace DriveUp
             return null;
         }
 
+        /// <summary>GUIDs of every network card Windows has a driver installed for (plugged in or not).</summary>
+        public static List<string> CardGuids()
+        {
+            return Reg.SubKeyNames(true, NetClass).Where(s => s.Length == 4)
+                .Select(s => Reg.Get(true, NetClass + "\\" + s, "NetCfgInstanceId") as string).Where(g => g != null).ToList();
+        }
+
         void ReadAdapters()
         {
             uint best = 0;
@@ -682,6 +806,7 @@ namespace DriveUp
             catch { all = new NetworkInterface[0]; }
             foreach (var nic in all)
             {
+                if (nic.NetworkInterfaceType == NetworkInterfaceType.Wireless80211) HasWifi = true;
                 if (nic.OperationalStatus != OperationalStatus.Up || nic.NetworkInterfaceType == NetworkInterfaceType.Loopback) continue;
                 var a = new NetAdapter { Guid = nic.Id, Name = nic.Name, Description = nic.Description, Nic = nic };
                 try { a.Speed = nic.Speed; } catch { }
@@ -697,7 +822,8 @@ namespace DriveUp
                     case NetworkInterfaceType.Wwanpp2: a.Kind = LinkKind.Mobile; break;
                     default: a.Kind = LinkKind.Other; break;
                 }
-                a.Virtual = a.Kind == LinkKind.Other || VirtualName.IsMatch(a.Description) || VirtualName.IsMatch(a.Name);
+                if (a.Kind == LinkKind.Ethernet && TetherName.IsMatch(a.Description)) a.Kind = LinkKind.Mobile;
+                a.Virtual = a.Kind == LinkKind.Other || VirtualName.IsMatch(a.Description) || VirtualName.IsMatch(a.Name) || IsBluetooth(a);
                 if (a.Kind == LinkKind.WiFi) a.Virtual = false;
                 // PPPoE (still common with providers): "WAN Miniport (PPPOE)" IS the internet link, not a VPN; the
                 // Ethernet card under it has no gateway. (PPTP / L2TP / SSTP miniports stay VPNs.)
@@ -709,15 +835,23 @@ namespace DriveUp
                 try
                 {
                     var ip = nic.GetIPProperties();
-                    var v4 = ip.GetIPv4Properties();
-                    if (v4 != null) a.Index = v4.Index;
+                    // Fails on an adapter without IPv4: the rest is still read.
+                    try { var v4 = ip.GetIPv4Properties(); if (v4 != null) a.Index = v4.Index; }
+                    catch (NetworkInformationException) { }
                     a.Gateway = ip.GatewayAddresses.Select(g => g.Address)
                         .FirstOrDefault(g => g.AddressFamily == AddressFamily.InterNetwork && !g.Equals(IPAddress.Any));
+                    a.Gateway6 = ip.GatewayAddresses.Select(g => g.Address)
+                        .FirstOrDefault(g => g.AddressFamily == AddressFamily.InterNetworkV6 && !g.Equals(IPAddress.IPv6Any));
                     a.Dns = ip.DnsAddresses.Where(d => d.AddressFamily == AddressFamily.InterNetwork).Take(3).ToList();
+                    // fec0:…: what Windows fills in when nobody gave a server.
+                    a.Dns6 = ip.DnsAddresses.Where(d => d.AddressFamily == AddressFamily.InterNetworkV6 && !d.IsIPv6SiteLocal).Take(3).ToList();
                     a.GlobalV6 = ip.UnicastAddresses.Any(u => u.Address.AddressFamily == AddressFamily.InterNetworkV6 &&
                         !u.Address.IsIPv6LinkLocal && !u.Address.IsIPv6SiteLocal && (u.Address.GetAddressBytes()[0] & 0xE0) == 0x20);
                 }
                 catch { }
+                // A Hyper-V switch bound to a real card, or the card of a virtual machine: with a router behind it, it is the link
+                // itself. (The "Default Switch" and WSL's have no gateway.)
+                if (a.Kind == LinkKind.Ethernet && (a.Gateway != null || a.Gateway6 != null) && HyperVName.IsMatch(a.Description + " " + a.Name)) a.Virtual = false;
                 a.ClassKey = ClassKeyOf(a.Guid);
                 if (a.ClassKey != null)
                 {
@@ -730,11 +864,19 @@ namespace DriveUp
                 Adapters.Add(a);
                 if (a.Index == best && best != 0) Main = a;
             }
-            if (Main == null) Main = Adapters.FirstOrDefault(a => a.Gateway != null && !a.Virtual) ?? Adapters.FirstOrDefault(a => a.Gateway != null);
+            if (Main == null) Main = Adapters.FirstOrDefault(a => a.Gateway != null && !a.Virtual) ?? Adapters.FirstOrDefault(a => a.Gateway != null)
+                                  ?? Adapters.FirstOrDefault(a => a.Gateway6 != null && !a.Virtual);
+            // A phone sharing its internet over Bluetooth: the link itself when nothing else leads to a router.
+            var phone = Adapters.FirstOrDefault(a => a.Kind == LinkKind.Ethernet && a.Gateway != null && IsBluetooth(a));
+            if (phone != null && (phone == Main || !Adapters.Any(a => !a.Virtual && a.Gateway != null)))
+            {
+                phone.Kind = LinkKind.Mobile;
+                phone.Virtual = false;
+            }
             Vpn = Main != null && Main.Virtual;
             // Through a VPN the real link is still the adapter that reaches the router.
             Physical = Main != null && !Main.Virtual ? Main
-                : Adapters.Where(a => !a.Virtual && a.Gateway != null).OrderBy(a => a.Kind == LinkKind.Ethernet ? 0 : 1).FirstOrDefault();
+                : Adapters.Where(a => !a.Virtual && (a.Gateway != null || a.Gateway6 != null)).OrderBy(a => a.Gateway != null ? 0 : 1).ThenBy(a => a.Kind == LinkKind.Ethernet ? 0 : 1).FirstOrDefault();
             // A Hyper-V external switch: the internet goes through "vEthernet (…)" and the card under it has no address.
             // That adapter is the link (not a VPN), or the whole check would say "no connection" on a working PC.
             if (Physical == null && Main != null && Main.Kind == LinkKind.Ethernet && HyperVName.IsMatch(Main.Description + " " + Main.Name))
@@ -743,16 +885,19 @@ namespace DriveUp
                 Vpn = false;
             }
             if (Physical != null && Physical.Kind == LinkKind.WiFi) Wifi = Wlan.Read(Physical.Guid);
-            Metered = NetCost.Metered();
+            // Mobile internet counts as metered whatever Windows says: it rarely knows about a phone's plan.
+            Metered = NetCost.Metered() || Physical != null && Physical.Kind == LinkKind.Mobile;
         }
+
+        static bool IsBluetooth(NetAdapter a) { return BluetoothName.IsMatch(a.Description + " " + a.Name); }
 
         void ReadConnection()
         {
-            var link = Add("link", TuneCat.NetLink, "\uE839", () => L.T("Подключение", "Connection"));
+            var link = Add("link", TuneCat.NetLink, "@cable", () => L.T("Подключение", "Connection"));
             var p = Physical;
             // An adapter that got no address from the router gives itself 169.254.x.x.
             var noAddress = Adapters.FirstOrDefault(a => !a.Virtual && a.Gateway == null && a.Nic != null && Apipa(a.Nic));
-            if (p == null && noAddress != null)
+            if (noAddress != null && (p == null || p == noAddress))
             {
                 Done(link, NetLevel.Bad, () => L.T("роутер не выдал адрес", "no address from the router") + " · " + noAddress.Description,
                     () => L.T("Связь с роутером есть, но адрес он не выдал (169.254.x.x). Перезагрузите роутер; если не поможет — проверьте, не задан ли адрес вручную.",
@@ -766,7 +911,7 @@ namespace DriveUp
                               "No network adapter is connected to a network with a router. Check the cable or Wi-Fi."));
                 return;
             }
-            link.Glyph = p.Kind == LinkKind.WiFi ? "\uE701" : p.Kind == LinkKind.Mobile ? "\uEC3B" : "\uE839";
+            link.Glyph = p.Kind == LinkKind.WiFi ? "@wifi" : p.Kind == LinkKind.Mobile ? "@mobile" : "@cable";
             string kind = p.Kind == LinkKind.WiFi ? "Wi-Fi" : p.Kind == LinkKind.Mobile ? L.T("мобильная сеть", "mobile network") : L.T("кабель (Ethernet)", "cable (Ethernet)");
             try
             {
@@ -794,11 +939,12 @@ namespace DriveUp
             {
                 Done(link, NetLevel.Bad, value, () => L.T("Полудуплекс: карта и роутер передают по очереди — потери и низкая скорость. Почти всегда скорость задана вручную на одной из сторон.",
                                                           "Half duplex: the card and the router take turns — loss and low speed. Almost always the speed is set by hand on one side."));
-                link.Advice.Insert(0, Tip("Вернуть автосогласование", "Back to auto-negotiation",
-                    "Скорость и дуплекс должны быть «Авто» и на карте, и на порте роутера/коммутатора. Если на карте задано вручную — DriveUP вернёт «Авто» (ниже, в исправлениях).",
-                    "Speed and duplex must be Auto both on the card and on the router/switch port. If the card has it set by hand, DriveUP sets Auto back (below, among the fixes).",
-                    null, null, true));
-                link.Advice.Insert(1, Tip("Проверить кабель", "Check the cable",
+                link.Advise(0, Fix("net.nic.duplex", "Вернуть автосогласование", "Back to auto-negotiation",
+                    "Скорость и дуплекс должны быть «Авто» и на карте, и на порте роутера/коммутатора.",
+                    "Speed and duplex must be Auto both on the card and on the router/switch port.",
+                    "На карте задано вручную — DriveUP вернёт «Авто» (ниже, в исправлениях).",
+                    "The card has it set by hand — DriveUP sets Auto back (below, among the fixes)."));
+                link.Advise(1, Tip("Проверить кабель", "Check the cable",
                     "Если везде «Авто», а дуплекс всё равно половинный — кабель или разъём: попробуйте другой кабель (Cat5e/Cat6) и другой порт.",
                     "If both are on Auto and duplex is still half, it is the cable or a plug: try another cable (Cat5e/Cat6) and another port."));
             }
@@ -811,13 +957,14 @@ namespace DriveUp
                           " — usually the cable (Cat5e or better, all 8 wires), a plug or the router port. If the card's speed is set by hand, DriveUP sets it back to Auto.")
                     : L.T("Связь установилась на ", "The link came up at ") + LinkText(p.Speed) +
                       L.T(": если тариф быстрее, проверьте кабель и порт роутера.", ": if your plan is faster, check the cable and the router port."));
-                link.Advice.Insert(0, Tip("Кабель и разъёмы", "Cable and plugs",
+                link.Advise(0, Tip("Кабель и разъёмы", "Cable and plugs",
                     "100 Мбит/с вместо гигабита — классический признак того, что из 4 пар кабеля работают 2: перебит кабель, плохо обжат разъём (жилы 4-5 и 7-8) или порт старый. Замените патч-корд на Cat5e/Cat6 и включите в другой порт роутера.",
                     "100 Mbit/s instead of gigabit is the classic sign that only 2 of the cable's 4 pairs work: a damaged cable, a badly crimped plug (wires 4-5 and 7-8) or an old port. Replace the patch cord with Cat5e/Cat6 and use another router port."));
-                link.Advice.Insert(1, Tip("Скорость карты — «Авто»", "Card speed on Auto",
-                    "Если в свойствах карты скорость задана вручную, DriveUP вернёт «Авто» (ниже, в исправлениях). Порт коммутатора тоже должен быть в «Авто».",
-                    "If the card's speed is set by hand, DriveUP sets Auto back (below, among the fixes). The switch port must be on Auto as well.",
-                    null, null, true));
+                link.Advise(1, Fix("net.nic.duplex", "Скорость карты — «Авто»", "Card speed on Auto",
+                    "Скорость должна быть «Авто» и в свойствах карты, и на порте роутера или коммутатора.",
+                    "The speed must be on Auto both in the card's properties and on the router or switch port.",
+                    "На карте она задана вручную — DriveUP вернёт «Авто» (ниже, в исправлениях).",
+                    "The card has it set by hand — DriveUP sets Auto back (below, among the fixes)."));
             }
             else Done(link, NetLevel.Good, value, () => p.Kind == LinkKind.WiFi
                 ? L.T("Беспроводное подключение: его качество — ниже", "Wireless connection: its quality is below")
@@ -827,7 +974,7 @@ namespace DriveUp
             var wired = Adapters.FirstOrDefault(a => a.Kind == LinkKind.Ethernet && !a.Virtual && a.Gateway != null);
             if (p.Kind == LinkKind.WiFi && wired != null)
             {
-                var both = Add("both", TuneCat.NetLink, "\uE839", () => L.T("Кабель подключён, но интернет идёт по Wi-Fi", "Cable connected, but the traffic goes over Wi-Fi"));
+                var both = Add("both", TuneCat.NetLink, "@cable", () => L.T("Кабель подключён, но интернет идёт по Wi-Fi", "Cable connected, but the traffic goes over Wi-Fi"));
                 Done(both, NetLevel.Warn, () => wired.Description,
                     () => L.T("Windows выбрала Wi-Fi: обычно кабель подключён к сети без интернета. Отключите Wi-Fi, если кабель ведёт к тому же роутеру.",
                               "Windows chose Wi-Fi: the cable usually leads to a network without internet. Turn Wi-Fi off if the cable goes to the same router."));
@@ -843,10 +990,10 @@ namespace DriveUp
 
             if (Vpn)
             {
-                var vpn = Add("vpn", TuneCat.NetLink, "\uE72E", () => L.T("Трафик идёт через VPN", "Traffic goes through a VPN"));
+                var vpn = Add("vpn", TuneCat.NetLink, "@lock", () => L.T("Трафик идёт через VPN", "Traffic goes through a VPN"));
                 Done(vpn, NetLevel.Info, () => Main.Description,
-                    () => L.T("Задержка и скорость ниже измерены вместе с VPN: без него они могут быть лучше. DNS и сетевые настройки при VPN DriveUP не меняет.",
-                              "The delay and speed below include the VPN: without it they can be better. With a VPN DriveUP does not change DNS or network settings."));
+                    () => L.T("Задержка и скорость ниже измерены вместе с VPN: без него они могут быть лучше. DNS при VPN DriveUP не меняет.",
+                              "The delay and speed below include the VPN: without it they can be better. With a VPN DriveUP does not change DNS."));
                 Explain(vpn,
                     () => L.T("Маршрут в интернет идёт через виртуальный адаптер VPN. Всё, что измерено ниже (задержка, скорость, DNS), — вместе с VPN: шифрование, путь до его сервера и его загрузка входят в цифры. Чтобы понять, виновата ли сама сеть, повторите проверку с выключенным VPN.",
                               "The route to the internet goes through the VPN's virtual adapter. Everything below (delay, speed, DNS) includes the VPN: encryption, the way to its server and its load are in the figures. To tell whether the network itself is at fault, check again with the VPN off."),
@@ -855,7 +1002,8 @@ namespace DriveUp
                         "Turn the VPN off and press Check again: the difference in delay and speed is what the VPN costs."));
             }
 
-            if (Wifi != null) ReadWifi();
+            if (Wifi != null && Wifi.Denied) ReadWifiDenied();
+            if (Wifi != null && !(Wifi.Denied && Wifi.Rssi == int.MinValue)) ReadWifi();
             ReadDrops(p);
         }
 
@@ -864,7 +1012,7 @@ namespace DriveUp
         {
             try { Drops.AddRange(NetEvents.Reconnects(p.Guid, 7)); } catch { }
             try { IpConflicts = NetEvents.IpConflicts(7); } catch { }
-            var f = Add("drops", TuneCat.NetLink, "\uE9D9", () => L.T("Обрывы связи за неделю", "Connection drops this week"));
+            var f = Add("drops", TuneCat.NetLink, "@pulse", () => L.T("Обрывы связи за неделю", "Connection drops this week"));
             int n = Drops.Count;
             // A laptop also joins other networks (home, office, a phone): those count too, so it takes more to worry.
             int warnAt = Pc.Laptop ? 5 : 3, badAt = Pc.Laptop ? 15 : 10;
@@ -872,7 +1020,7 @@ namespace DriveUp
             if (IpConflicts > 0 && lv < NetLevel.Warn) lv = NetLevel.Warn;
             bool wifi = p.Kind == LinkKind.WiFi;
             Done(f, lv,
-                () => (n == 0 ? L.T("не было", "none") : L.Count(n, "раз", "раза", "раз", "time", "times") + L.T(" · последний ", " · last ") + Drops[n - 1].ToString("g", CultureInfo.CurrentCulture)) +
+                () => (n == 0 ? L.T("не было", "none") : L.Count(n, "раз", "раза", "раз", "time", "times") + L.T(" · последний ", " · last ") + Drops[n - 1].ToString("g", L.Culture)) +
                       (IpConflicts > 0 ? L.T(" · конфликт IP-адреса: ", " · IP address conflict: ") + IpConflicts : ""),
                 () =>
                 {
@@ -895,10 +1043,10 @@ namespace DriveUp
                 tips.Add(Tip("Кабель, разъёмы, порт", "Cable, plugs, port",
                     "Чаще всего обрывы по кабелю — физика: перегнутый или пережатый кабель, разболтанный разъём, плохой порт. Замените патч-корд и включите в другой порт роутера или коммутатора.",
                     "Most wired drops are physical: a kinked or pinched cable, a loose plug, a bad port. Replace the patch cord and use another port on the router or switch."));
-                tips.Add(Tip("Энергосбережение карты", "The card's power saving",
-                    "Energy-Efficient Ethernet / «Зелёный Ethernet» и разрешение Windows отключать карту ради экономии энергии — известная причина обрывов у Realtek и Intel I225/I226. DriveUP выключит их (ниже, в исправлениях).",
-                    "Energy-Efficient Ethernet / Green Ethernet and Windows being allowed to turn the card off to save power are a known cause of drops on Realtek and Intel I225/I226. DriveUP turns them off (below, among the fixes).",
-                    null, null, true));
+                tips.Add(Fix("net.nic.eee net.pnp", "Энергосбережение карты", "The card's power saving",
+                    "Energy-Efficient Ethernet / «Зелёный Ethernet» и разрешение Windows отключать карту ради экономии энергии — известная причина обрывов у Realtek и Intel I225/I226.",
+                    "Energy-Efficient Ethernet / Green Ethernet and Windows being allowed to turn the card off to save power are a known cause of drops on Realtek and Intel I225/I226.",
+                    "DriveUP выключит то, что включено (ниже, в исправлениях).", "DriveUP turns off what is on (below, among the fixes)."));
             }
             if (n >= warnAt && wifi)
             {
@@ -906,10 +1054,10 @@ namespace DriveUp
                     "Windows сама пишет подробный отчёт о каждом отключении Wi-Fi за 3 дня, с причиной (роуминг, сигнал, драйвер). Откройте созданный HTML-файл:",
                     "Windows writes a detailed report of every Wi-Fi disconnection over 3 days, with the reason (roaming, signal, driver). Open the HTML file it makes:",
                     "netsh wlan show wlanreport"));
-                tips.Add(Tip("Энергосбережение адаптера", "The adapter's power saving",
-                    "От сети адаптер не должен дремать между пакетами — DriveUP переключит схему питания Wi-Fi на максимальную производительность (ниже, в исправлениях).",
-                    "On mains the adapter should not doze between packets — DriveUP sets the Wi-Fi power plan to maximum performance (below, among the fixes).",
-                    null, null, true));
+                tips.Add(Fix("net.wifipower net.pnp", "Энергосбережение адаптера", "The adapter's power saving",
+                    "От сети адаптер не должен дремать между пакетами, а Windows — отключать его ради экономии.",
+                    "On mains the adapter should not doze between packets, nor should Windows turn it off to save power.",
+                    "DriveUP это исправит (ниже, в исправлениях).", "DriveUP fixes that (below, among the fixes)."));
             }
             if (n >= warnAt)
                 tips.Add(Tip("Драйвер", "The driver", "Новые драйверы часто лечат именно обрывы. Строка «Драйвер сетевой карты» ниже скажет, нашёл ли DriveUP версию новее.",
@@ -923,9 +1071,9 @@ namespace DriveUp
                           "Короткий обрыв рвёт звонки, игровые сессии и загрузки, даже если интернет потом «сам вернулся».",
                           "How many times over the last 7 days the connection went away and came back. Start-ups, restarts, waking from sleep and from modern standby do not count — the adapter always connects anew then. " +
                           "A short drop breaks calls, game sessions and downloads, even if the internet \"came back by itself\"."),
-                () => L.T("Журнал Microsoft-Windows-NetworkProfile/Operational: событие 4001 (адаптер опознаёт сеть) для этого адаптера; события в первые 4 минуты после загрузки (Kernel-General 12), выхода из сна (Kernel-Power 107, Power-Troubleshooter 1) и ожидания (Kernel-Power 507) пропускаются. " +
+                () => L.T("Журнал Microsoft-Windows-NetworkProfile/Operational: событие 4001 (адаптер опознаёт сеть) для этого адаптера; события в первые 4 минуты после загрузки (Kernel-General 12), выхода из сна (Kernel-Power 107, Power-Troubleshooter 1) и ожидания (Kernel-Power 507), а также после перезапуска карты самим DriveUP пропускаются. " +
                           "Конфликты адресов — Tcpip 4199 в журнале «Система». Норма: 0. Кабель, вынутый руками, и переход между сетями Wi-Fi тоже попадут в счёт.",
-                          "The Microsoft-Windows-NetworkProfile/Operational log: event 4001 (the adapter identifies its network) for this adapter; events in the first 4 minutes after start-up (Kernel-General 12), resume (Kernel-Power 107, Power-Troubleshooter 1) and standby (Kernel-Power 507) are left out. " +
+                          "The Microsoft-Windows-NetworkProfile/Operational log: event 4001 (the adapter identifies its network) for this adapter; events in the first 4 minutes after start-up (Kernel-General 12), resume (Kernel-Power 107, Power-Troubleshooter 1) and standby (Kernel-Power 507), and those after DriveUP's own restart of the card, are left out. " +
                           "Address conflicts are Tcpip 4199 in the System log. Normal: 0. A cable pulled by hand and moving between Wi-Fi networks count too."),
                 tips.ToArray());
         }
@@ -939,11 +1087,27 @@ namespace DriveUp
             catch { return false; }
         }
 
+        /// <summary>Windows 11 24H2 and newer tell programs about Wi-Fi only while Location is on: say so, not nothing.</summary>
+        void ReadWifiDenied()
+        {
+            var f = Add("wifiloc", TuneCat.NetLink, "@wifi", () => L.T("Сведения о Wi-Fi", "Wi-Fi details"));
+            f.Url = "ms-settings:privacy-location";
+            f.ActionText = () => L.T("Параметры", "Settings");
+            Done(f, NetLevel.Info, () => L.T("скрыты Windows: выключено «Местоположение»", "hidden by Windows: Location is off"),
+                () => L.T("Диапазон, защиту и соседние сети Windows показывает только при включённом «Местоположении». На работу Wi-Fi это не влияет", "Windows shows the band, security and neighbour networks only while Location is on. Wi-Fi itself works the same"));
+            Explain(f,
+                () => L.T("По списку сетей вокруг можно узнать, где находится компьютер, поэтому Windows 11 24H2 и новее отдаёт его и подробности подключения только программам, которым разрешено местоположение. Без него проверка не видит диапазон, шифрование, стандарт Wi-Fi и загруженность канала.",
+                          "The list of networks around gives away where the computer is, so Windows 11 24H2 and newer hands it and the connection's details only to programs allowed to know the location. Without it the check cannot see the band, the security, the Wi-Fi standard and how busy the channel is."),
+                () => L.T("WLAN API Windows ответил «доступ запрещён» (WlanQueryInterface, код 5).", "Windows' WLAN API answered \"access denied\" (WlanQueryInterface, code 5)."),
+                Tip("Включить на время проверки", "Turn it on for the check", "" + PrivacyRu + " → Расположение: включите службы и доступ для классических приложений, затем нажмите «Проверить снова». После проверки можно выключить.",
+                    "" + PrivacyEn + " → Location: turn on the services and access for desktop apps, then press Check again. It can go off again afterwards.", null, "ms-settings:privacy-location"));
+        }
+
         void ReadWifi()
         {
             var w = Wifi;
             int dbm = w.Dbm;
-            var sig = Add("wifi", TuneCat.NetLink, "\uE701", () => L.T("Сигнал Wi-Fi", "Wi-Fi signal"));
+            var sig = Add("wifi", TuneCat.NetLink, "@wifi", () => L.T("Сигнал Wi-Fi", "Wi-Fi signal"));
             string band = w.Band == 2.4 ? L.T("2,4 ГГц", "2.4 GHz") : w.Band == 5 ? L.T("5 ГГц", "5 GHz") : w.Band == 6 ? L.T("6 ГГц", "6 GHz") : "";
             NetLevel lv = dbm >= -67 ? NetLevel.Good : dbm >= -72 ? NetLevel.Info : dbm >= -80 ? NetLevel.Warn : NetLevel.Bad;
             Done(sig, lv,
@@ -981,9 +1145,9 @@ namespace DriveUp
                 tips.ToArray());
 
             // A cipher that holds the whole link back, or none at all.
-            if (w.WeakCipher || !w.Secured)
+            if (!w.Denied && (w.WeakCipher || !w.Secured))
             {
-                var fs = Add("wifisec", TuneCat.NetLink, "\uE72E", () => L.T("Защита Wi-Fi", "Wi-Fi security"));
+                var fs = Add("wifisec", TuneCat.NetLink, "@lock", () => L.T("Защита Wi-Fi", "Wi-Fi security"));
                 bool weak = w.WeakCipher;
                 Done(fs, weak ? NetLevel.Warn : NetLevel.Info, () => w.Security,
                     () => weak ? L.T("Устаревшее шифрование (WEP/TKIP) ограничивает Wi-Fi 54 Мбит/с — даже на Wi-Fi 5/6", "Outdated encryption (WEP/TKIP) caps Wi-Fi at 54 Mbit/s — even on Wi-Fi 5/6")
@@ -1002,7 +1166,7 @@ namespace DriveUp
             if (w.Band == 2.4)
             {
                 var faster = w.Around.Where(n => n.Item3 == w.Ssid && n.Item3.Length > 0 && n.Item1 >= 5000 && n.Item2 >= -70).OrderByDescending(n => n.Item2).FirstOrDefault();
-                var b = Add("band", TuneCat.NetLink, "\uE701", () => L.T("Диапазон Wi-Fi", "Wi-Fi band"));
+                var b = Add("band", TuneCat.NetLink, "@wifi", () => L.T("Диапазон Wi-Fi", "Wi-Fi band"));
                 if (faster != null)
                     Done(b, NetLevel.Warn, () => L.T("2,4 ГГц, хотя эта же сеть есть на 5 ГГц (", "2.4 GHz, though this network is also on 5 GHz (") + faster.Item2 + L.T(" дБм)", " dBm)"),
                         () => L.T("2,4 ГГц медленнее и шумнее. Если роутер раздаёт одну сеть на оба диапазона, разделите их (разные имена) и подключитесь к 5 ГГц.",
@@ -1025,11 +1189,11 @@ namespace DriveUp
             }
 
             // Neighbours on the same (or, at 2.4 GHz, an overlapping) channel.
-            if (w.Channel > 0 && w.FreqMhz > 0)
+            if (w.Channel > 0 && w.FreqMhz > 0 && !w.NoScan)
             {
                 int near = w.Around.Count(n => n.Item2 >= -82 && n.Item3 != w.Ssid &&
                     (w.Band == 2.4 ? n.Item1 < 3000 && Math.Abs(WifiInfo.ChannelOf(n.Item1) - w.Channel) <= 4 : Math.Abs(n.Item1 - w.FreqMhz) < 10));
-                var ch = Add("channel", TuneCat.NetLink, "\uE704", () => L.T("Соседние сети на канале", "Neighbour networks on the channel"));
+                var ch = Add("channel", TuneCat.NetLink, "@antenna", () => L.T("Соседние сети на канале", "Neighbour networks on the channel"));
                 NetLevel lv2 = near >= (w.Band == 2.4 ? 8 : 5) ? NetLevel.Warn : NetLevel.Good;
                 Done(ch, lv2, () => L.Count(near, "сеть", "сети", "сетей", "network", "networks") + L.T(" рядом на канале ", " near channel ") + w.Channel,
                     () => lv2 == NetLevel.Good
@@ -1065,6 +1229,73 @@ namespace DriveUp
             }
         }
 
+        Prober FindProbe(IPAddress[] hosts)
+        {
+            foreach (var ip in hosts)
+                if (!Cancel && Prober.Echoes(ip)) return new Prober(ip, false);
+            foreach (var ip in hosts)
+                if (!Cancel && !double.IsNaN(Prober.Handshake(ip, 443, 1500))) return new Prober(ip, true);
+            return null;
+        }
+
+        /// <summary>The proxy Windows' settings (or their script) name for the internet, "host:port", or null.</summary>
+        static string SystemProxy()
+        {
+            try
+            {
+                var uri = new Uri(TraceUrl);
+                var proxy = WebRequest.DefaultWebProxy;
+                if (proxy == null || proxy.IsBypassed(uri)) return null;
+                var at = proxy.GetProxy(uri);
+                return at == null || at == uri ? null : at.Authority;
+            }
+            catch { return null; }
+        }
+
+        /// <summary>Whether the internet answers through the proxy; two servers, as a company proxy may close one of them.</summary>
+        bool ThroughProxy(out string error)
+        {
+            error = null;
+            foreach (var url in new[] { TraceUrl, "http://www.msftconnecttest.com/connecttest.txt" })
+            {
+                if (Cancel) return false;
+                try { ReadTrace(url, 10000); return true; }
+                catch (Exception ex) { if (error == null) error = NetError.Describe(ex); }
+            }
+            return false;
+        }
+
+        /// <summary>
+        /// A network that wants a sign-in first (a hotel, a cafe, an unpaid provider) answers instead of Microsoft's test page.
+        /// Only when a secure page does not open either: a filter may close just the one address.
+        /// </summary>
+        bool AsksToSignIn()
+        {
+            if (SystemProxy() != null) return false;
+            try
+            {
+                var req = (HttpWebRequest)WebRequest.Create("http://www.msftconnecttest.com/connecttest.txt");
+                req.UserAgent = "DriveUP network check";
+                req.Timeout = req.ReadWriteTimeout = 5000;
+                req.AllowAutoRedirect = false;
+                req.Proxy = null;
+                using (var resp = (HttpWebResponse)req.GetResponse())
+                using (var r = new StreamReader(resp.GetResponseStream()))
+                {
+                    var head = new char[2000];
+                    if (!SignInPage((int)resp.StatusCode, new string(head, 0, r.ReadBlock(head, 0, head.Length)))) return false;
+                }
+            }
+            catch { return false; }
+            try { ReadTrace(TraceUrl, 5000); return false; }
+            catch { return !Cancel; }
+        }
+
+        public static bool SignInPage(int status, string text)
+        {
+            return status >= 300 && status < 400 || status == 511 || status == 200 && text.IndexOf("Microsoft Connect Test", StringComparison.OrdinalIgnoreCase) < 0;
+        }
+
         void MeasureLatency()
         {
             var gw = Physical != null ? Physical.Gateway : null;
@@ -1073,20 +1304,27 @@ namespace DriveUp
             Gateway = new Rtt();
             if (gw != null)
             {
-                fg = Add("gateway", TuneCat.NetLatency, Physical.Kind == LinkKind.WiFi ? "\uE701" : "\uE839", () => L.T("Задержка до роутера", "Delay to the router"));
+                fg = Add("gateway", TuneCat.NetLatency, Physical.Kind == LinkKind.WiFi ? "@wifi" : "@cable", () => L.T("Задержка до роутера", "Delay to the router"));
                 fg.Chart = true;
                 pg = new Prober(gw, false);
             }
-            fi = Add("internet", TuneCat.NetLatency, "\uE774", () => L.T("Задержка до интернета", "Delay to the internet"));
+            fi = Add("internet", TuneCat.NetLatency, "@globe", () => L.T("Задержка до интернета", "Delay to the internet"));
             fi.Chart = true;
 
             // A host that answers pings; where ICMP is blocked, the time a TCP connection takes to open (one round trip).
-            foreach (var ip in Anycast)
-                if (Prober.Echoes(ip)) { InternetProbe = new Prober(ip, false); break; }
-            if (InternetProbe == null)
-                foreach (var ip in Anycast)
-                    if (!double.IsNaN(Prober.Handshake(ip, 443, 1500))) { InternetProbe = new Prober(ip, true); break; }
+            InternetProbe = FindProbe(Anycast);
+            if (InternetProbe == null && Adapters.Any(a => a.GlobalV6)) InternetProbe = FindProbe(Anycast6);
             Online = InternetProbe != null;
+            string proxy = Online ? null : SystemProxy(), proxyError = null;
+            if (proxy != null) Proxied = ThroughProxy(out proxyError);
+            if (Cancel) return;
+            bool portal = false;
+            Thread ts = null;
+            if (Physical != null)
+            {
+                ts = new Thread(() => { portal = AsksToSignIn(); }) { IsBackground = true, Name = "net portal" };
+                ts.Start();
+            }
 
             Internet = new Rtt();
             const double Secs = 12;
@@ -1116,10 +1354,13 @@ namespace DriveUp
             TcpDiag = "idle: works=" + watch.Works + " err=" + watch.LastError + " programs=" + IdleShares.Count;
             var t1 = TcpTotals();
             if (t0 != null && t1 != null) { IdleSent = t1.Item1 - t0.Item1; IdleResent = t1.Item2 - t0.Item2; }
+            // Without the internet there was no quiet measurement to wait for the answer in.
+            if (ts != null) Wait(new List<Thread> { ts }, 12000);
+            if (Cancel) return;
 
             if (fg != null)
             {
-                bool wifi = Physical.Kind == LinkKind.WiFi;
+                bool wifi = Physical.Kind == LinkKind.WiFi, mobile = Physical.Kind == LinkKind.Mobile, air = wifi || mobile;
                 if (Gateway.Received == 0)
                     Done(fg, NetLevel.Info, () => L.T("роутер не отвечает на ping", "the router does not answer pings"),
                         () => L.T("Некоторые роутеры не отвечают на ping — это не ошибка, если интернет работает", "Some routers ignore pings — not a problem if the internet works"));
@@ -1127,11 +1368,13 @@ namespace DriveUp
                 {
                     double med = Gateway.Median, jit = Gateway.Jitter, p95 = Gateway.Pct(95), loss = Gateway.Loss;
                     NetLevel lv = NetLevel.Good;
-                    if (loss >= 3 || med > (wifi ? 40 : 10) || p95 > (wifi ? 150 : 30)) lv = NetLevel.Bad;
-                    else if (loss >= 1 || med > (wifi ? 12 : 3) || jit > (wifi ? 10 : 2) || p95 > (wifi ? 60 : 10)) lv = NetLevel.Warn;
+                    if (Gateway.Loses(3) || med > (air ? 40 : 10) || p95 > (air ? 150 : 30)) lv = NetLevel.Bad;
+                    else if (Gateway.Loses(1) || med > (air ? 12 : 3) || jit > (air ? 10 : 2) || p95 > (air ? 60 : 10)) lv = NetLevel.Warn;
                     Done(fg, lv, () => Ms(med) + L.T(" · разброс ", " · jitter ") + Ms(jit) + L.T(" · потери ", " · loss ") + Pct(loss),
                         () => lv == NetLevel.Good
-                            ? L.T("Домашняя сеть отвечает быстро и ровно", "The home network answers fast and steadily")
+                            ? L.T("Домашняя сеть отвечает быстро и ровно", "The home network answers fast and steadily") + (loss > 0 ? Chance() : "")
+                            : mobile
+                                ? L.T("Задержка скачет уже до телефона или модема, который раздаёт интернет: подвиньте его ближе или подключите по USB", "The delay jumps already on the way to the phone or modem that shares the internet: move it closer or connect it over USB")
                             : wifi
                                 ? L.T("Задержка скачет уже до роутера — дело в Wi-Fi: сигнал, помехи или энергосбережение адаптера",
                                       "The delay jumps already on the way to the router — it is the Wi-Fi: signal, interference or the adapter's power saving")
@@ -1142,22 +1385,22 @@ namespace DriveUp
 
             if (fg != null)
             {
-                bool wifi = Physical.Kind == LinkKind.WiFi;
+                bool wifi = Physical.Kind == LinkKind.WiFi, mobile = Physical.Kind == LinkKind.Mobile;
                 var tips = new List<NetAdvice>();
                 if (fg.Problem && wifi)
                 {
                     tips.Add(Tip("Сигнал и помехи", "Signal and interference", "Задержка до роутера по Wi-Fi растёт от слабого сигнала и занятого канала — см. строки «Сигнал Wi-Fi» и «Соседние сети» выше.",
                         "The delay to the router over Wi-Fi grows with a weak signal and a busy channel — see \"Wi-Fi signal\" and \"Neighbour networks\" above."));
-                    tips.Add(Tip("Энергосбережение адаптера", "The adapter's power saving", "Адаптер, который дремлет между пакетами, отвечает рывками. От сети DriveUP это выключит (ниже, в исправлениях).",
-                        "An adapter that dozes between packets answers in bursts. On mains DriveUP turns that off (below, among the fixes).", null, null, true));
+                    tips.Add(Fix("net.wifipower net.pnp", "Энергосбережение адаптера", "The adapter's power saving", "Адаптер, который дремлет между пакетами, отвечает рывками.",
+                        "An adapter that dozes between packets answers in bursts.", "DriveUP это исправит (ниже, в исправлениях).", "DriveUP fixes that (below, among the fixes)."));
                     tips.Add(Tip("Кабель", "A cable", "Для игр и звонков кабель убирает все эти скачки сразу.", "For games and calls a cable removes all of these jumps at once."));
                 }
-                else if (fg.Problem)
+                else if (fg.Problem && !mobile)
                 {
                     tips.Add(Tip("Кабель, порт, коммутатор", "Cable, port, switch", "По кабелю роутер отвечает за доли миллисекунды и без потерь. Иначе — плохой кабель или порт, перегруженный коммутатор между компьютером и роутером, или сам роутер занят (торрент, скачивание на другом устройстве).",
                         "Over a cable the router answers in a fraction of a millisecond without loss. If not — a bad cable or port, a busy switch between the computer and the router, or the router itself is loaded (torrents, a download on another device)."));
-                    tips.Add(Tip("Энергосбережение карты", "The card's power saving", "Energy-Efficient Ethernet добавляет пробуждение карты к каждой паузе. При потерях и скачках DriveUP выключит его (ниже, в исправлениях).",
-                        "Energy-Efficient Ethernet adds a wake-up to every pause. With loss and jumps DriveUP turns it off (below, among the fixes).", null, null, true));
+                    tips.Add(Fix("net.nic.eee", "Энергосбережение карты", "The card's power saving", "Energy-Efficient Ethernet добавляет пробуждение карты к каждой паузе.",
+                        "Energy-Efficient Ethernet adds a wake-up to every pause.", "DriveUP выключит его (ниже, в исправлениях).", "DriveUP turns it off (below, among the fixes)."));
                 }
                 tips.Add(Tip("Повторить замер самому", "Measure it yourself", "100 пингов до роутера: смотрите на потери и разброс (Максимальное − Минимальное):",
                     "100 pings to the router: look at the loss and the spread (Maximum − Minimum):", "ping -n 100 " + gw));
@@ -1167,20 +1410,51 @@ namespace DriveUp
                               "How fast the router answers — what the home network itself adds. Everything above that comes from the provider and the long way. " +
                               "If the delay jumps already here, changing DNS or \"boosting\" the internet is pointless: the trouble is the cable, the Wi-Fi or the router."),
                     () => L.T("ICMP echo к шлюзу каждые 200 мс в течение 12 с (около 60 замеров), с повышенным приоритетом. Разброс — среднее изменение между соседними замерами (RFC 3550). " +
-                              "Нормы по кабелю: медиана до 3 мс, разброс до 2 мс, 95-й процентиль до 10 мс, потерь нет. По Wi-Fi: до 12 мс, 10 мс, 60 мс, потери меньше 1 %.",
+                              "Нормы по кабелю: медиана до 3 мс, разброс до 2 мс, 95-й процентиль до 10 мс, потерь нет. По Wi-Fi: до 12 мс, 10 мс, 60 мс, потери меньше 1 %. Один-два потерянных ответа считаются случайностью.",
                               "An ICMP echo to the gateway every 200 ms for 12 s (about 60 samples), at a raised priority. Jitter is the mean change between neighbouring samples (RFC 3550). " +
-                              "Norms over a cable: median up to 3 ms, jitter up to 2 ms, 95th percentile up to 10 ms, no loss. Over Wi-Fi: up to 12 ms, 10 ms, 60 ms, loss under 1 %."),
+                              "Norms over a cable: median up to 3 ms, jitter up to 2 ms, 95th percentile up to 10 ms, no loss. Over Wi-Fi: up to 12 ms, 10 ms, 60 ms, loss under 1 %. One or two lost answers count as chance."),
                     tips.ToArray());
             }
 
+            if (portal)
+            {
+                Online = false;
+                fi.ActionText = () => L.T("Войти в сеть", "Sign in");
+                fi.Url = SignInUrl;
+                Explain(fi,
+                    () => L.T("Вместо тестовой страницы Microsoft сеть прислала свою: так делают гостиницы, кафе и провайдеры, пока не введён код, не приняты условия или не оплачен счёт. До входа ни сайты, ни программы не работают.",
+                              "Instead of Microsoft's test page the network sent its own: hotels, cafes and providers do that until a code is entered, the terms are accepted or the bill is paid. Until then neither sites nor programs work."),
+                    () => L.T("Запрос к www.msftconnecttest.com/connecttest.txt без переадресаций (так же проверяет Windows), затем защищённая страница: обе не открылись как должны.",
+                              "A request to www.msftconnecttest.com/connecttest.txt without redirects (Windows checks the same way), then a secure page: neither opened as it should."),
+                    Tip("Открыть страницу входа", "Open the sign-in page", "Браузер откроет страницу этой сети. После входа проверьте снова.", "The browser opens this network's own page. Check again after signing in.", null, SignInUrl),
+                    Tip("Если это домашний интернет", "If this is the internet at home", "Провайдер показывает такую страницу, когда закончились деньги на счёте или подключено новое устройство.", "A provider shows such a page when the account ran out of money or a new device was connected."));
+                Done(fi, NetLevel.Bad, () => L.T("сеть просит войти", "the network asks to sign in"),
+                    () => L.T("Подключение есть, но сеть ждёт входа на своей странице", "Connected, but the network waits for a sign-in on its own page"));
+                return;
+            }
+            if (!Online && proxy != null)
+            {
+                Explain(fi,
+                    () => L.T("Напрямую из этой сети в интернет не выйти: ping и соединения с публичными серверами закрыты. В настройках Windows указан прокси-сервер — так обычно устроено в организациях. Браузеры и большинство программ ходят через него; игры, звонки и программы без поддержки прокси могут не работать.",
+                              "This network does not let anyone out directly: pings and connections to public servers are closed. Windows' settings name a proxy server — the usual setup in an organisation. Browsers and most programs go through it; games, calls and programs that know no proxies may not work."),
+                    () => L.T("ICMP и TCP 443 к публичным серверам, затем запрос через прокси ", "ICMP and TCP 443 to public servers, then a request through the proxy ") + proxy + ".",
+                    Tip("Настройки прокси", "The proxy settings", "Параметры → Сеть и Интернет → Прокси-сервер. В сети организации адрес прокси знает администратор.", "Settings → Network & internet → Proxy. In an organisation the administrator knows the proxy's address.", null, "ms-settings:network-proxy"));
+                if (Proxied)
+                    Done(fi, NetLevel.Info, () => L.T("напрямую закрыт, работает через прокси ", "closed directly, works through the proxy ") + proxy,
+                        () => L.T("Интернет есть, но только через прокси: задержку до серверов отсюда не измерить", "The internet is there, but only through the proxy: the delay to servers cannot be measured from here"));
+                else
+                    Done(fi, NetLevel.Bad, () => L.T("интернет недоступен", "no internet"),
+                        () => L.T("Напрямую выход закрыт, а через прокси не получилось: ", "The direct way is closed, and the proxy did not work: ") + proxyError);
+                return;
+            }
             if (!Online)
             {
                 Explain(fi,
                     () => L.T("Ни один из публичных серверов (1.1.1.1, 8.8.8.8, 9.9.9.9) не ответил ни на ping, ни на попытку соединения по порту 443.", "None of the public servers (1.1.1.1, 8.8.8.8, 9.9.9.9) answered either a ping or a connection attempt on port 443."),
                     () => L.T("ICMP, затем TCP 443 к трём адресам.", "ICMP, then TCP 443 to three addresses."),
                     Tip("Роутер и провайдер", "The router and the provider", "Перезагрузите роутер; если индикатор интернета на нём не горит — проблема у провайдера.", "Restart the router; if its internet light is off, the trouble is at the provider."),
-                    Tip("Сбросить сетевые настройки Windows", "Reset Windows' network settings", "Если с другими устройствами интернет есть, а с этим нет — сбросьте стек TCP/IP и Winsock (нужна перезагрузка):",
-                        "If other devices are online and this one is not, reset the TCP/IP stack and Winsock (needs a restart):", "netsh winsock reset; netsh int ip reset; ipconfig /flushdns"));
+                    Tip("Сбросить сетевые настройки Windows", "Reset Windows' network settings", "Если с другими устройствами интернет есть, а с этим нет — сбросьте стек TCP/IP и Winsock (нужна перезагрузка). Адреса и DNS, заданные вручную, тоже сбросятся — запишите их:",
+                        "If other devices are online and this one is not, reset the TCP/IP stack and Winsock (needs a restart). Addresses and DNS set by hand are reset too — write them down:", "netsh winsock reset; netsh int ip reset; ipconfig /flushdns"));
                 Done(fi, NetLevel.Bad, () => L.T("интернет недоступен", "no internet"),
                     () => L.T("Ни 1.1.1.1, ни 8.8.8.8, ни 9.9.9.9 не отвечают. Проверьте подключение роутера к провайдеру.",
                               "Neither 1.1.1.1, 8.8.8.8 nor 9.9.9.9 answers. Check the router's connection to the provider."));
@@ -1189,26 +1463,27 @@ namespace DriveUp
             double m = Internet.Median, j = Internet.Jitter, l = Internet.Loss, p = Internet.Pct(95);
             int spikes = Internet.Spikes().Count;
             NetLevel li = NetLevel.Good;
-            if (l >= 3 || m > 150 || j > 30) li = NetLevel.Bad;
-            else if (l >= 1 || m > 80 || j > 12 || spikes * 100.0 / Math.Max(1, Internet.Count) > 4) li = NetLevel.Warn;
+            if (Internet.Loses(3) || m > 150 || j > 30) li = NetLevel.Bad;
+            else if (Internet.Loses(1) || m > 80 || j > 12 || spikes * 100.0 / Math.Max(1, Internet.Count) > 4) li = NetLevel.Warn;
             string via = InternetProbe.Ip + (InternetProbe.Tcp ? L.T(", через TCP: ping закрыт", ", over TCP: pings are blocked") : "");
             Done(fi, li, () => Ms(m) + L.T(" · разброс ", " · jitter ") + Ms(j) + L.T(" · потери ", " · loss ") + Pct(l) + L.T(" · пик ", " · peak ") + Ms(Internet.Max),
                 () =>
                 {
                     string s = "(" + via + ") ";
-                    if (li == NetLevel.Good) return s + L.T("Ровная задержка без потерь — для игр и звонков отлично", "A steady delay without loss — great for games and calls");
-                    bool local = Gateway.Received > 0 && (Gateway.Loss >= 1 || Gateway.Jitter > (Physical.Kind == LinkKind.WiFi ? 10 : 2));
+                    if (li == NetLevel.Good) return s + (l > 0 ? L.T("Ровная задержка — для игр и звонков отлично", "A steady delay — great for games and calls") + Chance()
+                                                               : L.T("Ровная задержка без потерь — для игр и звонков отлично", "A steady delay without loss — great for games and calls"));
+                    bool local = Gateway.Received > 0 && (Gateway.Loses(1) || Gateway.Jitter > (Physical.Kind == LinkKind.WiFi ? 10 : 2));
                     if (local) return s + L.T("Проблема уже в домашней сети (см. задержку до роутера)", "The problem is already in the home network (see the router delay)");
-                    return s + L.T("До роутера всё ровно, а дальше — потери или скачки: это канал провайдера или загрузка сети другими устройствами",
-                                   "Steady up to the router, losses or jumps beyond it: the provider's line, or other devices loading the network");
+                    return s + L.T("До роутера ровно, дальше — потери или скачки: провайдер или другие устройства",
+                                   "Steady up to the router, losses or jumps beyond it: the provider or other devices");
                 });
             var itips = new List<NetAdvice>();
             if (li != NetLevel.Good)
             {
                 itips.Add(Tip("Долгий замер", "The long check", "Включите «Долгий замер» и проверьте снова: 2 минуты покажут, постоянны ли потери и есть ли регулярные всплески.",
                     "Turn on \"Long check\" and check again: 2 minutes show whether the loss is steady and whether spikes come at regular times."));
-                itips.Add(Tip("Найти, где теряется", "Find where it is lost", "pathping 100 секунд опрашивает каждый узел маршрута и показывает, с какого начинаются потери. Потери только на промежуточном узле — не страшно (роутеры отвечают на ping неохотно); страшно, если они тянутся до конца.",
-                    "pathping probes every hop of the route for 100 seconds and shows where the loss begins. Loss on a middle hop only is harmless (routers answer pings reluctantly); loss that carries on to the end is real.",
+                itips.Add(Tip("Найти, где теряется", "Find where it is lost", "pathping шлёт каждому узлу маршрута 100 запросов (всего несколько минут) и показывает, с какого начинаются потери. Потери только на промежуточном узле — не страшно (роутеры отвечают на ping неохотно); страшно, если они тянутся до конца.",
+                    "pathping sends every hop of the route 100 queries (a few minutes in all) and shows where the loss begins. Loss on a middle hop only is harmless (routers answer pings reluctantly); loss that carries on to the end is real.",
                     "pathping -n " + InternetProbe.Ip));
                 itips.Add(Tip("К провайдеру — с цифрами", "To the provider — with figures", "Если до роутера всё ровно, а дальше нет, — сохраните отчёт pathping и время замеров: с ними провайдер не отделается советом «перезагрузите роутер».",
                     "If it is steady up to the router and not beyond, keep the pathping report and the times: with them the provider cannot get away with \"restart your router\"."));
@@ -1220,11 +1495,14 @@ namespace DriveUp
                           "The delay to the nearest node of a large network (Cloudflare, Google or Quad9) — nearly the same as to game servers and services in your city. " +
                           "For games the spread and peaks matter as much as the median: a steady 40 ms beats 15 ms with jumps to 200. Even 1–2 % loss shows in games and calls."),
                 () => L.T("ICMP echo каждые 200 мс в течение 12 с; если ping закрыт — время установки TCP-соединения на порт 443 (один круг). Всплеск — замер больше 3 медиан и на 25 мс. " +
-                          "Нормы: потери меньше 1 %, медиана до 80 мс, разброс до 12 мс, всплесков не больше 4 %. Плохо: потери от 3 %, медиана больше 150 мс или разброс больше 30 мс.",
+                          "Нормы: потери меньше 1 % (один-два потерянных ответа — случайность), медиана до 80 мс, разброс до 12 мс, всплесков не больше 4 %. Плохо: потери от 3 %, медиана больше 150 мс или разброс больше 30 мс.",
                           "An ICMP echo every 200 ms for 12 s; where pings are blocked, the time a TCP connection to port 443 takes to open (one round trip). A spike is a sample over 3 medians and 25 ms more. " +
-                          "Norms: loss under 1 %, median up to 80 ms, jitter up to 12 ms, at most 4 % spikes. Poor: loss from 3 %, median over 150 ms or jitter over 30 ms."),
+                          "Norms: loss under 1 % (one or two lost answers are chance), median up to 80 ms, jitter up to 12 ms, at most 4 % spikes. Poor: loss from 3 %, median over 150 ms or jitter over 30 ms."),
                 itips.ToArray());
         }
+
+        /// <summary>One or two samples lost: said, but not held against the network (<see cref="Rtt.Loses"/>).</summary>
+        static string Chance() { return L.T(". Единичная потеря — случайность", ". A single loss is chance"); }
 
         /// <summary>Windows' own count of TCP segments sent and sent again (IPv4 + IPv6), or null.</summary>
         static Tuple<long, long> TcpTotals()
@@ -1247,30 +1525,47 @@ namespace DriveUp
         // Zones without DNSSEC: a made-up name under them cannot be answered from a cached "no such names" proof.
         static readonly string[] ColdZones = { "google.com", "microsoft.com", "amazon.com", "youtube.com" };
 
-        static DnsResult AskAll(IPAddress server, string name)
+        DnsResult AskAll(IPAddress server, string name)
         {
             var r = new DnsResult { Server = server, Name = name };
+            // A server silent three times in a row is given up on: the rest would only be waited for.
+            int silent = 0;
             foreach (var n in Names)
             {
-                double ms = DnsProbe.Query(server, n);
+                if (Cancel || silent >= 3) return r;
+                double ms = Ask(server, n, 1500, ref silent);
                 if (double.IsNaN(ms)) r.Failed++;
                 r.Ms.Add(ms);
             }
             var rnd = new Random(Guid.NewGuid().GetHashCode());
             foreach (var z in ColdZones)
-                r.Cold.Add(DnsProbe.Query(server, "dup" + rnd.Next(100000, 999999) + rnd.Next(1000, 9999) + "." + z, 2500));
+            {
+                if (Cancel || silent >= 3) return r;
+                r.Cold.Add(Ask(server, "dup" + rnd.Next(100000, 999999) + rnd.Next(1000, 9999) + "." + z, 2500, ref silent));
+            }
             return r;
+        }
+
+        /// <summary>One query; <paramref name="silent"/> counts those in a row nobody answered (a refusal is an answer).</summary>
+        static double Ask(IPAddress server, string name, int timeout, ref int silent)
+        {
+            var sw = Stopwatch.StartNew();
+            double ms = DnsProbe.Query(server, name, timeout);
+            silent = double.IsNaN(ms) && sw.ElapsedMilliseconds >= timeout - 100 ? silent + 1 : 0;
+            return ms;
         }
 
         void CheckDns()
         {
             var main = Main ?? Physical;
             if (main == null) return;
-            var f = Add("dns", TuneCat.NetDns, "\uE8B9", () => L.T("DNS вашей сети", "Your network's DNS"));
+            var f = Add("dns", TuneCat.NetDns, "@book", () => L.T("DNS вашей сети", "Your network's DNS"));
             // The servers Windows asks: the internet adapter's (a VPN may have none of its own), else the real link's.
             var servers = main.Dns.Take(2).ToList();
             if (servers.Count == 0 && Physical != null) servers = Physical.Dns.Take(2).ToList();
+            if (servers.Count == 0) servers = main.Dns6.Take(2).ToList();
             if (servers.Count == 0) servers = Adapters.SelectMany(a => a.Dns).Distinct().Take(2).ToList();
+            AskedDns = servers;
             if (servers.Count == 0)
             {
                 Done(f, NetLevel.Bad, () => L.T("DNS-сервер не задан", "no DNS server set"),
@@ -1291,17 +1586,21 @@ namespace DriveUp
                 threads.Add(new Thread(() => { var r = AskAll(IPAddress.Parse(p.Item1), p.Item2); lock (PublicDns) PublicDns.Add(r); }) { IsBackground = true });
             }
             foreach (var t in threads) t.Start();
-            foreach (var t in threads) t.Join();
+            foreach (var t in threads) t.Join();   // each sees a stop after the query it is in
+            if (Cancel) return;
             SystemDns = results.Where(r => r.Works).OrderBy(r => r.Median).FirstOrDefault() ?? results.FirstOrDefault();
             if (SystemDns == null) return;
             double med = SystemDns.Median, cold = SystemDns.ColdMedian;
             int failed = results.Sum(r => r.Failed), asked = results.Sum(r => r.Ms.Count);
             bool slowCold = !double.IsNaN(cold) && cold > 400;
-            NetLevel lv = !SystemDns.Works ? NetLevel.Bad : failed * 100 / Math.Max(1, asked) >= 20 ? NetLevel.Warn : med > 150 || slowCold ? NetLevel.Warn : NetLevel.Good;
+            // Behind a proxy it is the proxy that looks names up: the network's own DNS often knows only the inner ones.
+            bool byProxy = Proxied && !SystemDns.Works;
+            NetLevel lv = byProxy ? NetLevel.Info : !SystemDns.Works ? NetLevel.Bad : failed * 100 / Math.Max(1, asked) >= 20 ? NetLevel.Warn : med > 150 || slowCold ? NetLevel.Warn : NetLevel.Good;
             Done(f, lv, () => string.Join(", ", servers.Select(s => s.ToString())) + " · " + (SystemDns.Works ? Ms(med) : L.T("не отвечает", "no answer")) +
                               (SystemDns.Works && !double.IsNaN(cold) ? L.T(" · новые имена ", " · new names ") + Ms(cold) : "") +
                               (failed > 0 ? L.T(" · без ответа: ", " · unanswered: ") + failed + L.T(" из ", " of ") + asked : ""),
-                () => lv == NetLevel.Good
+                () => byProxy ? L.T("Имена сайтов в этой сети находит прокси-сервер — это не мешает", "In this network the proxy looks site names up — no harm done")
+                    : lv == NetLevel.Good
                     ? L.T("Имена сайтов находятся быстро", "Site names resolve quickly")
                     : slowCold && med <= 150 && SystemDns.Works
                         ? L.T("Знакомые имена — быстро, а новые сервер ищет долго: каждый новый сайт начинает грузиться с задержкой", "Known names are quick, but the server looks new ones up slowly: every new site starts loading late")
@@ -1313,9 +1612,10 @@ namespace DriveUp
                     "The network's DNS is a server of its own (an organisation's domain, a VPN, a home Pi-hole / AdGuard): it knows internal names a public DNS does not, so DriveUP leaves it alone. If new names resolve slowly, it is that server's setup: forwarders to a fast upstream DNS, reaching the root servers, the cache and the load.",
                     "Get-DnsServerForwarder; Get-DnsServerRecursion   # Windows DNS server"));
             else if (SlowDns)
-                dtips.Add(Tip("Перейти на быстрый публичный DNS", "Switch to a fast public DNS",
-                    "DriveUP предложит самый быстрый из проверенных (ниже, в исправлениях); вернуть — одной кнопкой на вкладке «Изменено».",
-                    "DriveUP offers the fastest of those tested (below, among the fixes); it goes back with one button under Changed.", null, null, true));
+                dtips.Add(Fix("net.dns.", "Перейти на быстрый публичный DNS", "Switch to a fast public DNS",
+                    "Публичный DNS из строки ниже отвечает заметно быстрее вашего.", "The public DNS in the row below answers clearly faster than yours.",
+                    "DriveUP предложит самый быстрый из проверенных (в исправлениях); вернуть — одной кнопкой на вкладке «Изменено».",
+                    "DriveUP offers the fastest of those tested (among the fixes); it goes back with one button under Changed."));
             dtips.Add(Tip("Сбросить кеш DNS", "Flush the DNS cache", "Если сайт переехал или открывается «старая» версия:", "If a site moved or an old copy opens:", "ipconfig /flushdns"));
             dtips.Add(Tip("Сравнить серверы самому", "Compare servers yourself", "Время ответа конкретного сервера на конкретное имя:", "How long a given server takes for a given name:",
                 "Measure-Command { Resolve-DnsName example.com -Server " + servers[0] + " -DnsOnly -QuickTimeout }"));
@@ -1331,7 +1631,7 @@ namespace DriveUp
                 dtips.ToArray());
 
             var best = PublicDns.Where(r => r.Works).OrderBy(r => r.Median).FirstOrDefault();
-            var pf = Add("dnspub", TuneCat.NetDns, "\uE774", () => L.T("Публичные DNS для сравнения", "Public DNS for comparison"));
+            var pf = Add("dnspub", TuneCat.NetDns, "@globe", () => L.T("Публичные DNS для сравнения", "Public DNS for comparison"));
             if (best == null)
                 Done(pf, NetLevel.Info, () => L.T("не отвечают из этой сети", "do not answer from this network"),
                     () => L.T("Сеть пропускает DNS только к своему серверу — так бывает в офисах и у некоторых провайдеров", "The network only lets DNS go to its own server — usual at work and with some providers"));
@@ -1339,7 +1639,9 @@ namespace DriveUp
                 Done(pf, NetLevel.Info, () => string.Join(" · ", PublicDns.OrderBy(r => r.Works ? r.Median : 9999).Select(r => r.Name + " " + (r.Works ? Ms(r.Median) : "—"))),
                     () => SlowDns
                         ? (Pc.Managed || InternalDns ? L.T("Быстрее, но ваш DNS — внутренний сервер сети, его не заменить — см. подробности", "Faster, but your DNS is the network's own server and is not replaced — see the details")
-                                      : L.T("Быстрее вашего DNS — можно переключиться (ниже, в исправлениях)", "Faster than your DNS — you can switch (below, among the fixes)"))
+                                      : CanSwitchDns ? L.T("Быстрее вашего DNS — можно переключиться (ниже, в исправлениях)", "Faster than your DNS — you can switch (below, among the fixes)")
+                                      : !Vpn ? L.T("Быстрее вашего DNS, но роутер раздаёт ещё и DNS по IPv6: менять нужно в роутере", "Faster than your DNS, but the router also gives DNS servers over IPv6: change it in the router")
+                                      : L.T("Быстрее вашего DNS, но при VPN DriveUP его не меняет", "Faster than your DNS, but with a VPN DriveUP does not change it"))
                         : L.T("Ваш DNS не медленнее — менять незачем", "Your DNS is no slower — no reason to change it"));
             Explain(pf,
                 () => L.T("Те же запросы к Cloudflare (1.1.1.1), Google (8.8.8.8) и Quad9 (9.9.9.9) — чтобы было с чем сравнить. Публичный DNS имеет смысл, только если он заметно быстрее или ваш отказывает: «самый быстрый DNS» сам по себе интернет не ускоряет.",
@@ -1353,15 +1655,28 @@ namespace DriveUp
 
         /// <summary>
         /// The network's DNS is a server of its own: a private address that is not the router (an office, a VPN, a home
-        /// server like Pi-hole). Replacing it with a public one would lose the names only it knows.
+        /// server like Pi-hole), or a filter on this very PC (AdGuard Home, dnscrypt-proxy). Replacing it with a public
+        /// one would lose the names only it knows, or go around the filter. One such server among them is enough.
         /// </summary>
         public bool InternalDns
         {
             get
             {
-                if (SystemDns == null || SystemDns.Server == null) return false;
-                var gw = Physical != null ? Physical.Gateway : null;
-                return IsPrivate(SystemDns.Server) && gw != null && !SystemDns.Server.Equals(gw);
+                var asked = AskedDns.ToList();
+                if (SystemDns != null && SystemDns.Server != null) asked.Add(SystemDns.Server);
+                var p = Physical;
+                return asked.Any(s => IsInternal(s) && !(p != null && (s.Equals(p.Gateway) || s.Equals(p.Gateway6))));
+            }
+        }
+
+        /// <summary>The DNS fix may be offered: a clearly better public one, and nobody's own server or VPN in the way.</summary>
+        public bool CanSwitchDns
+        {
+            get
+            {
+                var main = Main ?? Physical;
+                // (Servers given over IPv6 are asked first: new IPv4 ones would change nothing.)
+                return SlowDns && BestPublic != null && main != null && main == Physical && main.Dns6.Count == 0 && !Pc.Managed && !Vpn && !InternalDns;
             }
         }
 
@@ -1388,7 +1703,7 @@ namespace DriveUp
             // IPv6: an address from the provider that does not reach anywhere makes programs wait before falling back.
             try { Ipv6Components = Reg.Dword(true, @"SYSTEM\CurrentControlSet\Services\Tcpip6\Parameters", "DisabledComponents"); } catch { }
             var main = Main ?? Physical;
-            var f6 = Add("ipv6", TuneCat.NetPath, "\uE774", () => "IPv6");
+            var f6 = Add("ipv6", TuneCat.NetPath, "@globe", () => "IPv6");
             bool off = Ipv6Components.HasValue && (Ipv6Components.Value & 0xFF) == 0xFF;
             if (off)
                 Done(f6, NetLevel.Warn, () => L.T("отключён в реестре", "disabled in the registry"),
@@ -1397,24 +1712,31 @@ namespace DriveUp
                 Done(f6, NetLevel.Info, () => L.T("провайдер не выдал адрес IPv6", "no IPv6 address from the provider"), () => L.T("Работает IPv4 — это нормально", "IPv4 is used — that is normal"));
             else
             {
+                // Already told to prefer IPv4 (the fix, or by hand): broken IPv6 holds nobody up any more.
+                bool eased = (Ipv6Components ?? 0) != 0 && (Ipv6Components.Value & 0x20) != 0;
                 bool works = new[] { "2606:4700:4700::1111", "2001:4860:4860::8888" }.Any(a => !double.IsNaN(Prober.Handshake(IPAddress.Parse(a), 443, 1500)));
                 V6Broken = !works;
-                Done(f6, works ? NetLevel.Good : NetLevel.Warn, () => works ? L.T("работает", "works") : L.T("адрес есть, но интернет по IPv6 не работает", "there is an address, but the IPv6 internet does not work"),
+                Done(f6, works ? NetLevel.Good : eased ? NetLevel.Info : NetLevel.Warn, () => works ? L.T("работает", "works") : L.T("адрес есть, но интернет по IPv6 не работает", "there is an address, but the IPv6 internet does not work"),
                     () => works ? L.T("Сайты открываются и по IPv6", "Sites open over IPv6 too")
+                        : eased ? L.T("Windows уже предпочитает IPv4 (после перезагрузки), поэтому сайты его не ждут. Сообщите провайдеру, что IPv6 не работает", "Windows already prefers IPv4 (after a restart), so sites do not wait for it. Tell your provider that IPv6 does not work")
                         : L.T("Программы сначала пробуют IPv6 и теряют на этом время. Windows можно велеть предпочитать IPv4 (ниже), а провайдеру — сообщить.",
                               "Programs try IPv6 first and lose time on it. Windows can be told to prefer IPv4 (below); tell your provider too."));
             }
             Explain(f6,
-                () => L.T("Если провайдер выдал адрес IPv6, программы сначала пробуют его. Когда IPv6 «есть, но не работает», каждое новое соединение ждёт, пока попытка не сорвётся, и только потом идёт по IPv4 — сайты открываются с задержкой в секунды. " +
+                () => L.T("Если провайдер выдал адрес IPv6, программы сначала пробуют его. Когда IPv6 «есть, но не работает», браузеры теряют на каждом соединении доли секунды, а программы без быстрого перехода на IPv4 — секунды. " +
                           "Полностью отключать IPv6 в реестре Microsoft не рекомендует: на нём держатся части Windows; правильнее велеть предпочитать IPv4.",
-                          "If the provider gave an IPv6 address, programs try it first. When IPv6 is \"there but broken\", every new connection waits for the attempt to fail and only then goes over IPv4 — sites open seconds late. " +
+                          "If the provider gave an IPv6 address, programs try it first. When IPv6 is \"there but broken\", browsers lose a fraction of a second on every connection, and programs without a quick way back to IPv4 lose seconds. " +
                           "Microsoft advises against switching IPv6 off in the registry: parts of Windows rely on it; telling Windows to prefer IPv4 is the right way."),
                 () => L.T("Глобальный адрес IPv6 на адаптере; соединение по TCP 443 к 2606:4700:4700::1111 и 2001:4860:4860::8888; значение DisabledComponents в Tcpip6\\Parameters.",
                           "A global IPv6 address on the adapter; a TCP 443 connection to 2606:4700:4700::1111 and 2001:4860:4860::8888; DisabledComponents under Tcpip6\\Parameters."),
-                V6Broken || off ? Tip("Предпочитать IPv4 вместо отключения", "Prefer IPv4 instead of disabling",
-                    "Значение 0x20 — рекомендация Microsoft: IPv6 остаётся, но в интернет программы идут по IPv4. DriveUP сделает это (ниже, в исправлениях), нужна перезагрузка.",
-                    "The value 0x20 is Microsoft's advice: IPv6 stays, but programs go online over IPv4. DriveUP does it (below, among the fixes); a restart is needed.",
-                    null, "https://learn.microsoft.com/troubleshoot/windows-server/networking/configure-ipv6-in-windows", true) : null,
+                off ? Fix("net.ipv6", "Вернуть IPv6 как в Windows", "IPv6 back as Windows has it",
+                    "IPv6 отключён значением DisabledComponents; без него всё работает как задумано.", "IPv6 is disabled by the DisabledComponents value; without it everything works as intended.",
+                    "DriveUP удалит это значение (ниже, в исправлениях), нужна перезагрузка.", "DriveUP deletes that value (below, among the fixes); a restart is needed.",
+                    null, "https://learn.microsoft.com/troubleshoot/windows-server/networking/configure-ipv6-in-windows") : null,
+                V6Broken ? Fix("net.ipv6", "Предпочитать IPv4 вместо отключения", "Prefer IPv4 instead of disabling",
+                    "Значение 0x20 — рекомендация Microsoft: IPv6 остаётся, но в интернет программы идут по IPv4.", "The value 0x20 is Microsoft's advice: IPv6 stays, but programs go online over IPv4.",
+                    "DriveUP сделает это (ниже, в исправлениях), нужна перезагрузка.", "DriveUP does it (below, among the fixes); a restart is needed.",
+                    null, "https://learn.microsoft.com/troubleshoot/windows-server/networking/configure-ipv6-in-windows") : null,
                 V6Broken ? Tip("Роутер и провайдер", "The router and the provider", "IPv6 без связи — обычно сбой настроек IPv6 на роутере (режим, делегирование префикса) или у провайдера. Сообщите им — тогда предпочтение IPv4 можно будет вернуть.",
                     "IPv6 without connectivity is usually a broken IPv6 setup in the router (mode, prefix delegation) or at the provider. Tell them — then the IPv4 preference can go back.") : null,
                 Tip("Проверить самому", "Check it yourself", "Соединение по IPv6 до Cloudflare:", "A connection over IPv6 to Cloudflare:", "Test-NetConnection 2606:4700:4700::1111 -Port 443"));
@@ -1422,14 +1744,23 @@ namespace DriveUp
             CheckRoute();
 
             // The largest packet that passes without being split (only where pings are answered).
-            if (InternetProbe == null || InternetProbe.Tcp) return;
+            if (InternetProbe == null || InternetProbe.Tcp || InternetProbe.Ip.AddressFamily != AddressFamily.InterNetwork) return;
             int lo = 1200, hi = 1472;
             using (var ping = new Ping())
             {
+                int patience = (int)Math.Max(400, Math.Min(800, Internet.Median * 4 + 200));
+                // Three tries: one answer lost by chance must not make the packet look too big.
                 Func<int, bool> passes = size =>
                 {
-                    try { return ping.Send(InternetProbe.Ip, 800, new byte[size], new PingOptions(64, true)).Status == IPStatus.Success; }
-                    catch { return false; }
+                    for (int i = 0; i < 3 && !Cancel; i++)
+                        try
+                        {
+                            var s = ping.Send(InternetProbe.Ip, patience, new byte[size], new PingOptions(64, true)).Status;
+                            if (s == IPStatus.Success) return true;
+                            if (s == IPStatus.PacketTooBig) return false;
+                        }
+                        catch { return false; }
+                    return false;
                 };
                 if (!passes(lo)) return;
                 if (passes(hi)) lo = hi;
@@ -1440,8 +1771,9 @@ namespace DriveUp
                         if (passes(mid)) lo = mid; else hi = mid;
                     }
             }
+            if (Cancel) return;
             PathMtu = lo + 28;
-            var fm = Add("mtu", TuneCat.NetPath, "\uE9D2", () => L.T("Размер пакета (MTU)", "Packet size (MTU)"));
+            var fm = Add("mtu", TuneCat.NetPath, "@packet", () => L.T("Размер пакета (MTU)", "Packet size (MTU)"));
             Done(fm, PathMtu >= 1400 ? NetLevel.Good : NetLevel.Info, () => PathMtu.ToString(CultureInfo.InvariantCulture) + L.T(" байт", " bytes"),
                 () => PathMtu >= 1500 ? L.T("Полный размер — пакеты не дробятся", "Full size — packets are not split")
                     : PathMtu >= 1480 ? L.T("Чуть меньше 1500 — так у PPPoE и некоторых провайдеров, это нормально", "A bit under 1500 — usual with PPPoE and some providers")
@@ -1455,6 +1787,15 @@ namespace DriveUp
                           "Pings with Don't Fragment set to " + InternetProbe.Ip + ", a halving search between 1200 and 1472 bytes of payload (+28 bytes of headers)."),
                 Tip("Проверить самому", "Check it yourself", "Пакет 1472 + 28 = 1500 байт без дробления; если «Требуется фрагментация» — уменьшайте:",
                     "A 1472 + 28 = 1500 byte packet without fragmenting; if it says \"needs to be fragmented\", go lower:", "ping -f -l 1472 " + InternetProbe.Ip));
+        }
+
+        /// <summary>An address no provider gives out as its DNS: this PC, the local network, a provider's or VPN's inner range.</summary>
+        public static bool IsInternal(IPAddress a)
+        {
+            if (IPAddress.IsLoopback(a) || a.IsIPv6LinkLocal) return true;
+            var b = a.GetAddressBytes();
+            if (b.Length == 16) return (b[0] & 0xFE) == 0xFC;   // fc00::/7, IPv6's private addresses
+            return IsPrivate(a) || IsCgNat(a) || b[0] == 169 && b[1] == 254;
         }
 
         static bool IsPrivate(IPAddress a)
@@ -1476,7 +1817,7 @@ namespace DriveUp
         /// </summary>
         void CheckRoute()
         {
-            if (InternetProbe == null || InternetProbe.Tcp || Vpn || Physical == null || Physical.Gateway == null) return;
+            if (InternetProbe == null || InternetProbe.Tcp || InternetProbe.Ip.AddressFamily != AddressFamily.InterNetwork || Vpn || Physical == null || Physical.Gateway == null) return;
             var hops = new List<Tuple<int, IPAddress, double>>();
             using (var ping = new Ping())
                 for (int ttl = 1; ttl <= 8 && !Cancel; ttl++)
@@ -1484,7 +1825,7 @@ namespace DriveUp
                     IPAddress at = null;
                     double best = double.NaN;
                     bool reached = false;
-                    for (int k = 0; k < 3; k++)
+                    for (int k = 0; k < 3 && !Cancel; k++)
                     {
                         try
                         {
@@ -1503,14 +1844,14 @@ namespace DriveUp
                     hops.Add(Tuple.Create(ttl, at, best));
                     if (reached) break;
                 }
-            if (hops.Count == 0 || hops[0].Item2 == null) return;
+            if (Cancel || hops.Count == 0 || hops[0].Item2 == null) return;
             // Hops before the first public address.
             var inner = hops.TakeWhile(h => h.Item2 == null || IsPrivate(h.Item2) || IsCgNat(h.Item2)).Where(h => h.Item2 != null).ToList();
             CgNat = inner.Any(h => IsCgNat(h.Item2));
             int privateHops = inner.Count(h => IsPrivate(h.Item2));
             DoubleNat = !CgNat && privateHops >= 2;
             var firstPublic = hops.FirstOrDefault(h => h.Item2 != null && !IsPrivate(h.Item2) && !IsCgNat(h.Item2));
-            var f = Add("route", TuneCat.NetPath, "\uE707", () => L.T("Маршрут и NAT", "Route and NAT"));
+            var f = Add("route", TuneCat.NetPath, "@route", () => L.T("Маршрут и NAT", "Route and NAT"));
             string path = string.Join(" → ", hops.Take(Math.Min(hops.Count, (firstPublic != null ? firstPublic.Item1 : hops.Count) + 1))
                 .Select(h => h.Item2 == null ? "*" : h.Item2.ToString()));
             bool office = Pc.Managed && DoubleNat;
@@ -1522,15 +1863,15 @@ namespace DriveUp
                       (firstPublic != null && !double.IsNaN(firstPublic.Item3) ? L.T(" · до провайдера ", " · to the provider ") + Ms(firstPublic.Item3) : ""),
                 () => CgNat ? L.T("Вы выходите в интернет через общий адрес провайдера: входящие соединения (хост в играх, торренты, удалённый доступ) не работают", "You go online through the provider's shared address: incoming connections (game hosting, torrents, remote access) do not work")
                     : office ? L.T("Сеть организации: до интернета несколько внутренних узлов — для офиса это обычно", "An organisation's network: several internal hops before the internet — usual for an office")
-                    : DoubleNat ? L.T("Между компьютером и интернетом больше одной частной сети: два роутера подряд или сеть организации", "There is more than one private network between the computer and the internet: two routers in a row, or an organisation's network")
+                    : DoubleNat ? L.T("Между компьютером и интернетом больше одной частной сети: второй роутер или внутренняя сеть провайдера. На скорость это не влияет", "There is more than one private network between the computer and the internet: a second router, or the provider's inner network. Speed is not affected")
                     : L.T("Обычная схема: компьютер → роутер → провайдер", "The usual layout: computer → router → provider"));
             var tips = new List<NetAdvice>();
             if (CgNat)
                 tips.Add(Tip("Попросить белый IP", "Ask for a public IP", "У провайдера обычно можно заказать «белый» (публичный) IP-адрес — часто бесплатно или за небольшую плату. Без него не помогут ни проброс портов, ни UPnP.",
                     "Providers usually offer a public (\"white\") IP address — often free or cheap. Without it neither port forwarding nor UPnP help."));
             if (DoubleNat && !Pc.Managed)
-                tips.Add(Tip("Один роутер вместо двух", "One router instead of two", "Если перед вашим роутером стоит роутер провайдера (оптический терминал, модем), переведите его в режим моста (bridge) или ваш — в режим точки доступа. Тогда NAT будет один, и игры перестанут жаловаться на «строгий NAT».",
-                    "If the provider's router (an optical terminal, a modem) sits in front of yours, put it into bridge mode, or yours into access-point mode. Then there is one NAT and games stop complaining about \"strict NAT\"."));
+                tips.Add(Tip("Если дома два роутера", "If there are two routers at home", "Второй частный адрес часто принадлежит сети провайдера — тогда делать ничего не нужно. Но если перед вашим роутером стоит ещё один (оптический терминал, модем), переведите его в режим моста (bridge) или ваш — в режим точки доступа. Тогда NAT будет один, и игры перестанут жаловаться на «строгий NAT».",
+                    "The second private address often belongs to the provider's network — then there is nothing to do. But if another router (an optical terminal, a modem) sits in front of yours, put it into bridge mode, or yours into access-point mode. Then there is one NAT and games stop complaining about \"strict NAT\"."));
             tips.Add(Tip("Весь маршрут", "The whole route", "Все узлы до " + InternetProbe.Ip + " с задержкой до каждого:", "Every hop to " + InternetProbe.Ip + " with the delay to each:", "tracert -d " + InternetProbe.Ip));
             Explain(f,
                 () => L.T("Маршрут: ", "Route: ") + path + ". " +
@@ -1552,7 +1893,7 @@ namespace DriveUp
         void CheckServices()
         {
             if (!Online) return;
-            var f = Add("services", TuneCat.NetPath, "\uE909", () => L.T("Популярные сервисы", "Popular services"));
+            var f = Add("services", TuneCat.NetPath, "@cloud", () => L.T("Популярные сервисы", "Popular services"), true);
             var times = new double[Services.Length];
             var threads = new List<Thread>();
             for (int i = 0; i < Services.Length; i++)
@@ -1564,9 +1905,10 @@ namespace DriveUp
                     double best = double.NaN;
                     try
                     {
-                        var ip = Dns.GetHostAddresses(Services[k][1]).FirstOrDefault(a => a.AddressFamily == AddressFamily.InterNetwork);
+                        // Over the protocol that is known to work here (IPv4, but for an IPv6-only network).
+                        var ip = Dns.GetHostAddresses(Services[k][1]).FirstOrDefault(a => a.AddressFamily == InternetProbe.Ip.AddressFamily);
                         if (ip != null)
-                            for (int n = 0; n < 3; n++)
+                            for (int n = 0; n < 3 && !Cancel; n++)
                             {
                                 double ms = Prober.Handshake(ip, 443, 2500);
                                 if (!double.IsNaN(ms) && (double.IsNaN(best) || ms < best)) best = ms;
@@ -1578,12 +1920,15 @@ namespace DriveUp
                 threads.Add(t);
                 t.Start();
             }
-            foreach (var t in threads) t.Join(12000);
+            Wait(threads, 12000);
+            if (Cancel) return;
             int down = times.Count(double.IsNaN);
+            ServicesAnswer = down < Services.Length;
             Done(f, down == Services.Length ? NetLevel.Bad : NetLevel.Info,
                 () => string.Join(" · ", Services.Select((s, i) => s[0] + " " + (double.IsNaN(times[i]) ? L.T("нет ответа", "no answer") : Ms(times[i])))),
                 () => down == 0 ? L.T("Время, за которое открывается соединение: чем меньше, тем быстрее начинают грузиться страницы и игры",
                                       "How long a connection takes to open: the less, the sooner pages and games start loading")
+                    : down == Services.Length ? L.T("Ни один сервис не отвечает, хотя связь с интернетом есть: не работает DNS, или сеть пропускает не всё", "None of the services answers though the internet is there: DNS does not work, or the network lets only some traffic through")
                     : L.T("«Нет ответа» — сервис недоступен из этой сети (блокировка, фильтр или сбой у провайдера); остальные работают",
                           "“No answer” — the service cannot be reached from this network (a block, a filter or a provider fault); the others work"));
             Explain(f,
@@ -1605,53 +1950,52 @@ namespace DriveUp
         /// <summary>The last HTTP status the speed test server gave instead of data (429: too many tests), 0 = none.</summary>
         public volatile int LoadStatus;
 
-        /// <summary>Which Cloudflare site serves this connection (IATA code and country), for the speed rows.</summary>
-        void ReadColo()
+        /// <summary>Asks a small page; Cloudflare's says which of its sites serves this connection (IATA code and country).</summary>
+        void ReadTrace(string url, int timeout)
         {
-            try
+            var req = (HttpWebRequest)WebRequest.Create(url);
+            req.UserAgent = "DriveUP network check";
+            req.Timeout = timeout;
+            req.ReadWriteTimeout = timeout;
+            using (var resp = req.GetResponse())
+            using (var r = new StreamReader(resp.GetResponseStream()))
             {
-                var req = (HttpWebRequest)WebRequest.Create(TraceUrl);
-                req.UserAgent = "DriveUP network check";
-                req.Timeout = 5000;
-                req.ReadWriteTimeout = 5000;
-                using (var resp = req.GetResponse())
-                using (var r = new StreamReader(resp.GetResponseStream()))
+                string colo = "", loc = "";
+                foreach (var line in r.ReadToEnd().Split('\n'))
                 {
-                    string colo = "", loc = "";
-                    foreach (var line in r.ReadToEnd().Split('\n'))
-                    {
-                        if (line.StartsWith("colo=")) colo = line.Substring(5).Trim();
-                        else if (line.StartsWith("loc=")) loc = line.Substring(4).Trim();
-                    }
-                    if (Regex.IsMatch(colo, "^[A-Z]{3}$")) Colo = colo + (Regex.IsMatch(loc, "^[A-Z]{2}$") ? ", " + loc : "");
+                    if (line.StartsWith("colo=")) colo = line.Substring(5).Trim();
+                    else if (line.StartsWith("loc=")) loc = line.Substring(4).Trim();
                 }
+                if (Regex.IsMatch(colo, "^[A-Z]{3}$")) Colo = colo + (Regex.IsMatch(loc, "^[A-Z]{2}$") ? ", " + loc : "");
             }
-            catch { }
         }
 
         void MeasureLoad()
         {
-            if (!Online) return;
+            if (!Online && !Proxied) return;
             if (Metered)
             {
-                var fm = Add("speed", TuneCat.NetSpeed, "\uE896", () => L.T("Скорость и задержка под нагрузкой", "Speed and delay under load"));
-                Done(fm, NetLevel.Info, () => L.T("пропущено: подключение лимитное", "skipped: the connection is metered"),
-                    () => L.T("Замер скачал бы сотни мегабайт — на лимитном подключении DriveUP его не делает", "The test would download hundreds of megabytes — DriveUP skips it on a metered connection"));
+                var fm = Add("speed", TuneCat.NetSpeed, "@download", () => L.T("Скорость и задержка под нагрузкой", "Speed and delay under load"));
+                bool mobile = Physical != null && Physical.Kind == LinkKind.Mobile;
+                Done(fm, NetLevel.Info, () => mobile ? L.T("пропущено: мобильный интернет", "skipped: mobile internet") : L.T("пропущено: подключение лимитное", "skipped: the connection is metered"),
+                    () => L.T("Замер скачал бы сотни мегабайт — на мобильном и лимитном подключении DriveUP его не делает", "The test would download hundreds of megabytes — DriveUP skips it on mobile and metered connections"));
                 Explain(fm,
-                    () => L.T("Windows считает это подключение лимитным (мобильный интернет, раздача с телефона или так задано в параметрах сети). Замер скорости скачал бы до 1 ГБ и отправил до 300 МБ.",
-                              "Windows counts this connection as metered (mobile data, a phone hotspot, or set so in the network settings). The speed test would download up to 1 GB and upload up to 300 MB."),
-                    () => L.T("INetworkCostManager: стоимость подключения не «без ограничений».", "INetworkCostManager: the connection cost is not \"unrestricted\"."),
-                    Tip("Если подключение на самом деле безлимитное", "If the connection is actually unlimited",
+                    () => L.T("Это мобильный интернет, раздача с телефона, роуминг или подключение, отмеченное в Windows как лимитное. Замер скорости скачал бы до 1 ГБ и отправил до 300 МБ.",
+                              "This is mobile data, a phone sharing its internet, roaming or a connection marked as metered in Windows. The speed test would download up to 1 GB and upload up to 300 MB."),
+                    () => L.T("INetworkCostManager: стоимость подключения не «без ограничений» или роуминг; либо адаптер — модем или телефон.", "INetworkCostManager: the connection cost is not \"unrestricted\", or roaming; or the adapter is a modem or a phone."),
+                    mobile ? null : Tip("Если подключение на самом деле безлимитное", "If the connection is actually unlimited",
                         "Параметры → Сеть и Интернет → свойства подключения → «Лимитное подключение» — выключите и проверьте снова.",
                         "Settings → Network & internet → the connection's properties → \"Metered connection\" — turn it off and check again.",
                         null, "ms-settings:network-status"));
                 return;
             }
-            ReadColo();
+            if (Colo.Length == 0) try { ReadTrace(TraceUrl, 5000); } catch { }
+            if (Cancel) return;
             Say(L.T("Скорость загрузки (до 1 ГБ)…", "Download speed (up to 1 GB)…"));
-            var fd = Add("down", TuneCat.NetSpeed, "\uE896", () => L.T("Скачивание", "Download"));
-            var fl = Add("bloat", TuneCat.NetSpeed, "\uE916", () => L.T("Задержка во время скачивания", "Delay while downloading"));
-            fl.Chart = true;
+            var fd = Add("down", TuneCat.NetSpeed, "@download", () => L.T("Скачивание", "Download"));
+            // Behind a proxy there is nothing to ping: the speed alone.
+            var fl = InternetProbe == null ? null : Add("bloat", TuneCat.NetSpeed, "@timer", () => L.T("Задержка во время скачивания", "Delay while downloading"));
+            if (fl != null) fl.Chart = true;
             BloatDownRow = fl;
             LoadDown = new Rtt();
             LoadDownTcp = new Rtt();
@@ -1665,9 +2009,9 @@ namespace DriveUp
             Report(fd, fl, DownMbps, true);
 
             Say(L.T("Скорость отдачи (до 300 МБ)…", "Upload speed (up to 300 MB)…"));
-            var fu = Add("up", TuneCat.NetSpeed, "\uE898", () => L.T("Отдача", "Upload"));
-            var flu = Add("bloatup", TuneCat.NetSpeed, "\uE916", () => L.T("Задержка во время отдачи", "Delay while uploading"));
-            flu.Chart = true;
+            var fu = Add("up", TuneCat.NetSpeed, "@upload", () => L.T("Отдача", "Upload"));
+            var flu = InternetProbe == null ? null : Add("bloatup", TuneCat.NetSpeed, "@timer", () => L.T("Задержка во время отдачи", "Delay while uploading"));
+            if (flu != null) flu.Chart = true;
             BloatUpRow = flu;
             LoadUp = new Rtt();
             LoadUpTcp = new Rtt();
@@ -1726,19 +2070,42 @@ namespace DriveUp
             return g;
         }
 
+        /// <summary>
+        /// Under load the router dropped nearly every ping while connections to the same host kept opening: the pings say
+        /// nothing about real traffic, the connections do.
+        /// </summary>
+        public static bool TcpInstead(Rtt ping, Rtt tcp)
+        {
+            return tcp != null && tcp.Received >= 5 && ping.Count >= 5 && ping.Received < 5;
+        }
+
+        /// <summary>
+        /// How the speed row looks. No figure while other servers answer is the test server's trouble (some providers
+        /// block or slow Cloudflare down), not the network's.
+        /// </summary>
+        public static NetLevel SpeedLevel(double mbps, bool down, bool portBound, bool othersAnswer, int status)
+        {
+            if (double.IsNaN(mbps)) return status == 429 || othersAnswer ? NetLevel.Info : NetLevel.Warn;
+            return mbps < (down ? 10 : 2) || portBound ? NetLevel.Warn : NetLevel.Info;
+        }
+
         void Report(NetFinding speed, NetFinding bloat, double mbps, bool down)
         {
             double link = Physical != null && Physical.Kind == LinkKind.Ethernet && Physical.Speed > 0 ? Physical.Speed / 1e6 : double.NaN;
             bool portBound = !double.IsNaN(link) && !double.IsNaN(mbps) && link < 1000 && mbps > link * 0.85;
             bool wifiBound = Wifi != null && Wifi.RxKbps > 0 && !double.IsNaN(mbps) && mbps > Math.Max(Wifi.RxKbps, Wifi.TxKbps) / 1000.0 * 0.6;
-            Done(speed, double.IsNaN(mbps) ? (LoadStatus == 429 ? NetLevel.Info : NetLevel.Warn) : mbps < (down ? 10 : 2) || portBound ? NetLevel.Warn : NetLevel.Info, () => Mbps(mbps),
+            bool others = ServicesAnswer || Proxied, slow = mbps < (down ? 10 : 2);
+            Done(speed, SpeedLevel(mbps, down, portBound, others, LoadStatus), () => double.IsNaN(mbps) ? L.T("не измерено", "not measured") : Mbps(mbps),
                 () =>
                 {
                     if (double.IsNaN(mbps) && LoadStatus == 429)
                         return L.T("Сервер замера ограничил частые проверки с вашего адреса — повторите через 5–10 минут", "The test server limits frequent tests from your address — try again in 5–10 minutes");
-                    if (double.IsNaN(mbps)) return L.T("Замер не удался: сервер speed.cloudflare.com не ответил", "The test failed: speed.cloudflare.com did not answer");
+                    if (double.IsNaN(mbps)) return others
+                        ? L.T("Сервер замера speed.cloudflare.com отсюда недоступен, а остальной интернет работает — это не проблема вашей сети", "The test server speed.cloudflare.com cannot be reached from here, while the rest of the internet works — not a problem of your network")
+                        : L.T("Замер не удался: сервер speed.cloudflare.com не ответил", "The test failed: speed.cloudflare.com did not answer");
                     string s = L.T("Замер через speed.cloudflare.com", "Measured via speed.cloudflare.com") + (Colo.Length > 0 ? " (" + Colo + ")" : "") + L.T(", 4 потока", ", 4 streams");
                     if (portBound) s += L.T(". Упирается в скорость порта ", ". Limited by the port speed, ") + LinkText(Physical.Speed);
+                    else if (slow) s += L.T(". Это скорость только до этого сервера: некоторые провайдеры его замедляют — сравните с другим замером", ". This is the speed to this server only: some providers slow it down — compare with another test");
                     else if (wifiBound) s += L.T(". Упирается в скорость Wi-Fi (", ". Limited by the Wi-Fi link (") + LinkText(Math.Max(Wifi.RxKbps, Wifi.TxKbps) * 1000) + ")";
                     return s;
                 });
@@ -1759,19 +2126,29 @@ namespace DriveUp
                           "4 parallel HTTPS streams to speed.cloudflare.com" + (Colo.Length > 0 ? " (site " + Colo + ")" : "") + (down ? ", 9 s or up to 1 GB" : ", 7 s or up to 300 MB") + "; the first 1.5 s (TCP ramp-up) do not count. Under " + (down ? "10" : "2") + " Mbit/s is flagged."),
                 stips.ToArray());
 
+            if (bloat == null) return;
             var r = down ? LoadDown : LoadUp;
             double added = down ? BloatDown : BloatUp, peak = down ? PeakDown : PeakUp, loss = r.Loss;
             // Lost pings while TCP gets through: the router answers pings last when busy — the real loss is the TCP one.
             var rt = down ? LoadDownTcp : LoadUpTcp;
             double pingLoss = loss;
-            bool pingOnly = rt != null && rt.Count >= 10 && loss >= 1 && rt.Loss < loss / 2;
+            bool byTcp = TcpInstead(r, rt) && !double.IsNaN(mbps);
+            bool pingOnly = byTcp || rt != null && rt.Count >= 10 && loss >= 1 && rt.Loss < loss / 2;
             if (pingOnly) loss = rt.Loss;
-            string g = Grade(added, peak, loss);
+            if (byTcp)
+            {
+                added = AddedDelay(rt);
+                peak = PeakDelay(rt);
+                if (down) { BloatDown = added; PeakDown = peak; } else { BloatUp = added; PeakUp = peak; }
+            }
+            // One or two lost answers are chance here too.
+            double held = (pingOnly ? rt : r).Lost >= 3 ? loss : 0;
+            string g = Grade(added, peak, held);
             // Loaded, and the answers stopped coming: the worst case of all, not "no figure".
-            bool drowned = g == "" && !double.IsNaN(mbps) && r.Count >= 5 && r.Received < 5;
+            bool drowned = !byTcp && g == "" && !double.IsNaN(mbps) && r.Count >= 5 && r.Received < 5;
             if (drowned) { g = "F"; if (down) BloatDown = 1000; else BloatUp = 1000; }
             string byDelay = Grade(added);
-            bool lossLed = !drowned && g != "" && Array.IndexOf(Grades, g) > Array.IndexOf(Grades, byDelay) && loss >= 1;
+            bool lossLed = !drowned && g != "" && Array.IndexOf(Grades, g) > Array.IndexOf(Grades, byDelay) && held >= 1;
             NetLevel lv = g == "" ? NetLevel.Info : g == "A+" || g == "A" ? NetLevel.Good : g == "B" ? NetLevel.Info : g == "C" ? NetLevel.Warn : NetLevel.Bad;
             Done(bloat, lv,
                 () => drowned ? L.T("ответы пропадают (оценка F)", "answers get lost (grade F)") : g == "" ? "—"
@@ -1780,14 +2157,15 @@ namespace DriveUp
                 () =>
                 {
                     if (g == "" && !drowned) return L.T("Замер скорости не удался — сравнить не с чем", "The speed test failed — nothing to compare with");
-                    if (drowned) return L.T("Пока канал занят, ответы перестают приходить совсем: игры и звонки обрываются во время загрузок", "With the line busy, answers stop coming at all: games and calls break during downloads");
+                    if (drowned) return L.T("Пока канал занят, ответы перестают приходить совсем: игры и звонки обрываются", "With the line busy, answers stop coming at all: games and calls break");
                     if (lossLed) return L.T("Задержка почти не растёт, но пока канал занят, пакеты теряются — для игр и звонков это хуже лишних миллисекунд", "The delay barely grows, but packets get lost while the line is busy — worse for games and calls than extra milliseconds");
                     if (pingOnly && lv == NetLevel.Good) return L.T("Под нагрузкой роутер отвечает на ping в последнюю очередь, но настоящий трафик (TCP) доходит без потерь — всё в порядке", "Under load the router answers pings last, but real traffic (TCP) gets through without loss — all fine");
+                    if (lv == NetLevel.Good && loss > 0) return L.T("Когда канал занят, задержка почти не растёт — игры и звонки не страдают от загрузок", "With the line busy the delay barely grows — downloads do not hurt games and calls") + Chance();
                     if (lv == NetLevel.Good) return L.T("Когда канал занят, задержка почти не растёт и пакеты не теряются — игры и звонки не страдают от загрузок", "With the line busy the delay barely grows and nothing is lost — downloads do not hurt games and calls");
                     if (lv == NetLevel.Info) return down ? L.T("Задержка немного растёт, пока что-то качается", "The delay grows a little while something downloads")
                                                          : L.T("Задержка немного растёт, пока что-то отправляется", "The delay grows a little while something uploads");
-                    return L.T("Пока что-то качается, задержка сильно растёт (bufferbloat). Лечится в роутере: SQM / Smart Queue / QoS (fq_codel или cake) с лимитом ~90 % скорости тарифа.",
-                               "While something downloads the delay grows a lot (bufferbloat). The cure is in the router: SQM / Smart Queue / QoS (fq_codel or cake) at ~90 % of your plan.");
+                    return (down ? L.T("Пока что-то качается", "While something downloads") : L.T("Пока что-то отправляется", "While something uploads")) + L.T(", задержка сильно растёт (bufferbloat). Лечится в роутере: SQM / Smart Queue / QoS (fq_codel или cake) с лимитом ~90 % скорости тарифа.",
+                               ", the delay grows a lot (bufferbloat). The cure is in the router: SQM / Smart Queue / QoS (fq_codel or cake) at ~90 % of your plan.");
                 });
             var tips = new List<NetAdvice>();
             if (lv == NetLevel.Warn || lv == NetLevel.Bad)
@@ -1802,10 +2180,10 @@ namespace DriveUp
                         "Когда очередь переполняется, роутер или провайдер отбрасывает пакеты. Если по кабелю до роутера потерь нет (см. «Задержка до роутера»), это ограничитель скорости у провайдера: SQM на роутере с лимитом чуть ниже тарифа убирает и эти потери. По Wi-Fi — сначала сигнал.",
                         "When the queue overflows, the router or the provider drops packets. If there is no loss to the router over a cable (see \"Delay to the router\"), it is the provider's rate limiter: SQM in the router set slightly under the plan removes this loss too. Over Wi-Fi — the signal first."));
                 }
-                tips.Add(Tip("Фоновые загрузки Windows", "Windows' background downloads",
-                    "Обновления Windows и Store качаются в фоне на всю ширину канала. DriveUP ограничит их 30 % канала (ниже, в исправлениях; на Windows Home — Параметры → Центр обновления → Оптимизация доставки).",
-                    "Windows and Store updates download in the background at full width. DriveUP caps them at 30 % of the line (below, among the fixes; on Windows Home — Settings → Windows Update → Delivery Optimization).",
-                    null, null, true));
+                if (down) tips.Add(Fix("net.dolimit", "Фоновые загрузки Windows", "Windows' background downloads",
+                    "Обновления Windows и Store качаются в фоне на всю ширину канала. Ограничить их можно в Параметры → Центр обновления Windows → Дополнительные параметры → Оптимизация доставки.",
+                    "Windows and Store updates download in the background at full width. Settings → Windows Update → Advanced options → Delivery Optimization can limit them.",
+                    "DriveUP ограничит их 30 % канала (ниже, в исправлениях).", "DriveUP caps them at 30 % of the line (below, among the fixes)."));
                 tips.Add(Tip("Другие устройства и торренты", "Other devices and torrents", "Тот же эффект дают облака, торренты и видео на других устройствах сети. Лимит скорости в торрент-клиенте (80 % канала) заметно спасает игры.",
                     "Cloud sync, torrents and video on other devices have the same effect. A speed cap in the torrent client (80 % of the line) helps games a lot."));
             }
@@ -1815,9 +2193,9 @@ namespace DriveUp
                           "Плохой канал выдаёт себя ещё и потерями: переполненная очередь отбрасывает пакеты. Именно это, а не «пинг в простое», чувствуется в играх, когда дома кто-то смотрит видео.",
                           "How much the delay grows while the line is busy (someone downloads, streams or syncs a cloud). The router's and the provider's buffers fill up, and every game or call packet waits in the queue — that is bufferbloat. " +
                           "A poor line also gives itself away by loss: an overflowing queue drops packets. That, not the idle ping, is what you feel in games when someone at home watches video."),
-                () => L.T("Пинг каждые 200 мс к " + (InternetProbe != null ? InternetProbe.Ip.ToString() : "1.1.1.1") + " во время замера скорости, параллельно — TCP-соединение к нему же каждые 400 мс: роутеры под нагрузкой отвечают на ping в последнюю очередь, поэтому если TCP доходит, а пинги теряются, потерями считается TCP. Прирост — медиана под нагрузкой минус медиана в простое; пики — 95-й процентиль минус медиана в простое. " +
+                () => L.T("Пинг каждые 200 мс к " + (InternetProbe != null ? InternetProbe.Ip.ToString() : "1.1.1.1") + " во время замера скорости, параллельно — TCP-соединение к нему же каждые 400 мс: роутеры под нагрузкой отвечают на ping в последнюю очередь, поэтому если TCP доходит, а пинги теряются, потерями считается TCP (а когда на ping почти нет ответов — и задержка по TCP). Прирост — медиана под нагрузкой минус медиана в простое; пики — 95-й процентиль минус медиана в простое. " +
                           "Оценка по приросту, как у Waveform: A+ < 5 мс, A < 30, B < 60, C < 200, D < 400, иначе F. DriveUP понижает её за пики (≥ 100 мс — не выше B, ≥ 200 — C, ≥ 400 — D) и за потери (≥ 1 % — не выше B, ≥ 3 % — C, ≥ 10 % — D).",
-                          "A ping every 200 ms to " + (InternetProbe != null ? InternetProbe.Ip.ToString() : "1.1.1.1") + " during the speed test, and a TCP connection to it every 400 ms: routers answer pings last when busy, so if TCP gets through while pings are lost, the TCP loss counts. Added delay is the loaded median minus the quiet median; peaks are the 95th percentile minus the quiet median. " +
+                          "A ping every 200 ms to " + (InternetProbe != null ? InternetProbe.Ip.ToString() : "1.1.1.1") + " during the speed test, and a TCP connection to it every 400 ms: routers answer pings last when busy, so if TCP gets through while pings are lost, the TCP loss counts (and the TCP delay too when hardly any ping is answered). Added delay is the loaded median minus the quiet median; peaks are the 95th percentile minus the quiet median. " +
                           "The grade by added delay, as Waveform's: A+ < 5 ms, A < 30, B < 60, C < 200, D < 400, else F. DriveUP lowers it for peaks (≥ 100 ms — at best B, ≥ 200 — C, ≥ 400 — D) and for loss (≥ 1 % — at best B, ≥ 3 % — C, ≥ 10 % — D)."),
                 tips.ToArray());
         }
@@ -1827,11 +2205,11 @@ namespace DriveUp
         {
             Retransmit = UpResent * 100.0 / UpSent;
             double pct = Retransmit;
-            var f = Add("retrans", TuneCat.NetSpeed, "\uE898", () => L.T("Повторные отправки при отдаче", "Resends while uploading"));
+            var f = Add("retrans", TuneCat.NetSpeed, "@upload", () => L.T("Повторные отправки при отдаче", "Resends while uploading"));
             NetLevel lv = pct >= 10 ? NetLevel.Bad : pct >= 3 ? NetLevel.Warn : pct >= 1 ? NetLevel.Info : NetLevel.Good;
             bool wifi = Physical != null && Physical.Kind == LinkKind.WiFi;
             Done(f, lv,
-                () => Pct(pct) + " (" + UpResent.ToString("N0", CultureInfo.CurrentCulture) + L.T(" из ", " of ") + UpSent.ToString("N0", CultureInfo.CurrentCulture) + L.T(" сегментов)", " segments)"),
+                () => Pct(pct) + " (" + UpResent.ToString("N0", L.Culture) + L.T(" из ", " of ") + UpSent.ToString("N0", L.Culture) + L.T(" сегментов)", " segments)"),
                 () => lv == NetLevel.Good ? L.T("Отдача идёт чисто — пакеты по пути почти не теряются", "The upload goes clean — hardly anything is lost on the way")
                     : lv == NetLevel.Info ? L.T("Немного повторов — для загруженного канала это нормально", "A few resends — normal for a busy line")
                     : wifi ? L.T("Пакеты теряются на пути наружу: слабый сигнал или помехи Wi-Fi, перегруженный роутер или ограничение провайдера", "Packets get lost on the way out: weak or noisy Wi-Fi, an overloaded router or the provider's limiter")
@@ -1842,8 +2220,8 @@ namespace DriveUp
                 tips.Add(Tip("Где теряется", "Where it is lost", "Сравните с «Задержкой до роутера»: потери уже там — домашняя сеть (кабель, Wi-Fi, роутер); там чисто — путь за роутером. SQM на роутере убирает потери от переполнения очереди.",
                     "Compare with \"Delay to the router\": loss already there means the home network (cable, Wi-Fi, router); clean there means beyond the router. SQM in the router removes loss from queue overflow."));
                 if (!wifi)
-                    tips.Add(Tip("Энергосбережение карты", "The card's power saving", "При потерях по кабелю DriveUP выключит Energy-Efficient Ethernet (ниже, в исправлениях).",
-                        "With loss over a cable DriveUP turns Energy-Efficient Ethernet off (below, among the fixes).", null, null, true));
+                    tips.Add(Fix("net.nic.eee", "Энергосбережение карты", "The card's power saving", "Потери по кабелю бывают и от Energy-Efficient Ethernet: карта засыпает между пакетами.",
+                        "Loss over a cable can also come from Energy-Efficient Ethernet: the card sleeps between packets.", "DriveUP выключит его (ниже, в исправлениях).", "DriveUP turns it off (below, among the fixes)."));
             }
             tips.Add(Tip("Счётчики Windows", "Windows' counters", "Общие счётчики TCP с момента загрузки (в них попадают все программы и все неудачные соединения — поэтому DriveUP мерит отдельно):",
                 "TCP totals since start-up (they include every program and every failed connection — which is why DriveUP measures on its own):",
@@ -1868,7 +2246,7 @@ namespace DriveUp
             var d = NicCounters.Delta(NicLoadFrom, NicLoadTo);
             var now = NicLoadTo ?? NicCounters.Read(Physical != null ? Physical.Nic : null);
             if (d == null || now == null || d.Packets < 1000) return;
-            var f = Add("nicerr", TuneCat.NetSpeed, "\uE839", () => L.T("Ошибки и отброшенные пакеты карты", "Card errors and dropped packets"));
+            var f = Add("nicerr", TuneCat.NetSpeed, "@cable", () => L.T("Ошибки и отброшенные пакеты карты", "Card errors and dropped packets"));
             // Wi-Fi drivers count interference and frames for other stations as errors and drops: only a lot of them matters there.
             bool wifiNic = Physical.Kind == LinkKind.WiFi;
             bool errBad = !wifiNic && d.ErrorPct >= 0.1 && d.Errors >= 20;
@@ -1897,15 +2275,17 @@ namespace DriveUp
                         if (Updated != null) Updated(row);
                     }
             Done(f, lv,
-                () => L.T("за замер: ошибок ", "during the test: errors ") + d.Errors.ToString("N0", CultureInfo.CurrentCulture) + L.T(", отброшено ", ", dropped ") + d.InDiscards.ToString("N0", CultureInfo.CurrentCulture) +
-                      L.T(" из ", " of ") + d.Packets.ToString("N0", CultureInfo.CurrentCulture) +
-                      L.T(" · с подключения: ошибок ", " · since connected: errors ") + now.Errors.ToString("N0", CultureInfo.CurrentCulture) + L.T(", отброшено ", ", dropped ") + now.InDiscards.ToString("N0", CultureInfo.CurrentCulture) +
+                () => L.T("за замер: ошибок ", "during the test: errors ") + d.Errors.ToString("N0", L.Culture) + L.T(", отброшено ", ", dropped ") + d.InDiscards.ToString("N0", L.Culture) +
+                      L.T(" из ", " of ") + d.Packets.ToString("N0", L.Culture) +
+                      L.T(" · с подключения: ошибок ", " · since connected: errors ") + now.Errors.ToString("N0", L.Culture) + L.T(", отброшено ", ", dropped ") + now.InDiscards.ToString("N0", L.Culture) +
                       (now.InDiscards > 0 ? " (" + Pct(now.DiscardPct) + ")" : ""),
                 () => lv == NetLevel.Good ? L.T("Карта принимает и отправляет пакеты без ошибок и не теряет их", "The card sends and receives without errors and drops nothing")
                     : errWarn || errBad ? (wifi ? L.T("Пакеты приходят битыми: помехи или слабый сигнал Wi-Fi", "Packets arrive damaged: Wi-Fi interference or a weak signal")
                                                 : L.T("Пакеты приходят битыми (ошибки CRC): почти всегда кабель, разъём или порт", "Packets arrive damaged (CRC errors): almost always the cable, a plug or the port"))
                     : discWarn ? L.T("Под нагрузкой карта не успевает принимать — пакеты отбрасываются: мало буферов приёма или драйвер", "Under load the card cannot keep up and drops packets: too few receive buffers, or the driver")
                     : discSome ? L.T("Под нагрузкой карта изредка отбрасывает пакеты — TCP их переотправляет, на скорость почти не влияет", "Under load the card now and then drops a packet — TCP sends it again, speed is barely affected")
+                    : now.ErrorPct >= 0.01 && now.Errors >= 50 ? (wifi ? L.T("Раньше пакеты приходили битыми, сейчас — нет: помехи Wi-Fi бывают временами", "Packets arrived damaged earlier, not now: Wi-Fi interference comes and goes")
+                                                : L.T("Раньше пакеты приходили битыми (ошибки CRC), сейчас — нет. Если число растёт, проверьте кабель и разъёмы", "Packets arrived damaged earlier (CRC errors), not now. If the number grows, check the cable and the plugs"))
                     : L.T("Карта отбрасывала часть входящих пакетов раньше — под нагрузкой сейчас не отбрасывает. Часто это пакеты чужих протоколов и VLAN, их отбрасывают нарочно", "The card dropped some incoming packets earlier — not under load now. Often those are packets of foreign protocols and VLANs, dropped on purpose"));
             var tips = new List<NetAdvice>();
             if (errWarn || errBad)
@@ -1913,8 +2293,9 @@ namespace DriveUp
                               : Tip("Заменить кабель", "Replace the cable", "Ошибки CRC — это повреждённые по пути кадры. Замените патч-корд (Cat5e/Cat6, не плоский и не самодельный), попробуйте другой порт роутера или коммутатора.",
                                   "CRC errors are frames damaged on the way. Replace the patch cord (Cat5e/Cat6, not flat, not home-made) and try another port on the router or switch."));
             if (discWarn && !RxAtMax && rxMax > 0)
-                tips.Add(Tip("Больше буферов приёма", "More receive buffers", "Карта отбрасывает пакеты, когда ей негде их держать. DriveUP поднимет «Буферы приёма» с " + rxNow + " до максимума драйвера " + rxMax + " (ниже, в исправлениях; карта перезапустится на пару секунд).",
-                    "The card drops packets when it has nowhere to keep them. DriveUP raises \"Receive Buffers\" from " + rxNow + " to the driver's maximum " + rxMax + " (below, among the fixes; the card restarts for a couple of seconds).", null, null, true));
+                tips.Add(Fix("net.nic.rxbuf", "Больше буферов приёма", "More receive buffers", "Карта отбрасывает пакеты, когда ей негде их держать. «Буферы приёма» сейчас " + rxNow + ", драйвер разрешает " + rxMax + ".",
+                    "The card drops packets when it has nowhere to keep them. \"Receive Buffers\" are " + rxNow + " now, the driver allows " + rxMax + ".",
+                    "DriveUP поднимет их до максимума (ниже, в исправлениях); карта перезапустится на пару секунд.", "DriveUP raises them to the maximum (below, among the fixes); the card restarts for a couple of seconds."));
             if (discWarn && RxAtMax)
             {
                 tips.Add(Tip("Буферы уже на максимуме — нужен драйвер", "Buffers are at the maximum — the driver it is",
@@ -2016,16 +2397,16 @@ namespace DriveUp
             }
             // Ping while loaded; the speed row shows the figure as it goes.
             // Above the load threads: a busy processor must not add its own delay to the figures.
-            var pinger = new Thread(() => Sample(InternetProbe, into, chart, seconds + 1, 200, () => stop)) { IsBackground = true, Name = "net load ping", Priority = ThreadPriority.AboveNormal };
+            var pinger = InternetProbe == null ? null : new Thread(() => Sample(InternetProbe, into, chart, seconds + 1, 200, () => stop)) { IsBackground = true, Name = "net load ping", Priority = ThreadPriority.AboveNormal };
             Thread shaker = null;
             var tcpInto = down ? LoadDownTcp : LoadUpTcp;
-            if (!InternetProbe.Tcp && tcpInto != null)
+            if (InternetProbe != null && !InternetProbe.Tcp && tcpInto != null)
             {
                 var tp = new Prober(InternetProbe.Ip, true, 443);
                 shaker = new Thread(() => Sample(tp, tcpInto, null, seconds + 1, 400, () => stop)) { IsBackground = true, Name = "net load tcp", Priority = ThreadPriority.AboveNormal };
                 shaker.Start();
             }
-            pinger.Start();
+            if (pinger != null) pinger.Start();
             if (watch != null) watch.Start();
             double mbps = double.NaN;
             while (!Cancel && sw.Elapsed.TotalSeconds < seconds)
@@ -2052,7 +2433,7 @@ namespace DriveUp
             stop = true;
             lock (reqs) foreach (var r in reqs.ToList()) try { r.Abort(); } catch { }
             foreach (var t in threads) t.Join(3000);
-            pinger.Join(2000);
+            if (pinger != null) pinger.Join(2000);
             if (shaker != null) shaker.Join(2000);
             return counted < 256 * 1024 ? double.NaN : mbps;
         }
@@ -2060,7 +2441,7 @@ namespace DriveUp
         {
             if (!Online) return;
             var gw = Physical != null ? Physical.Gateway : null;
-            var f = Add("quiet", TuneCat.NetLatency, "\uE916", () => L.T("Стабильность за 2 минуты", "Stability over 2 minutes"));
+            var f = Add("quiet", TuneCat.NetLatency, "@timer", () => L.T("Стабильность за 2 минуты", "Stability over 2 minutes"));
             f.Chart = true;
             f.Interval = 250;
             Quiet = new Rtt();
@@ -2083,7 +2464,7 @@ namespace DriveUp
                 }
             }
             double loss = Quiet.Loss;
-            NetLevel lv = loss >= 2 ? NetLevel.Bad : (loss >= 0.5 || period > 0 || spikes.Count > 6) ? NetLevel.Warn : NetLevel.Good;
+            NetLevel lv = loss >= 2 ? NetLevel.Bad : (Quiet.Loses(0.5) || period > 0 || spikes.Count > 6) ? NetLevel.Warn : NetLevel.Good;
             Done(f, lv, () => Ms(Quiet.Median) + L.T(" · всплесков: ", " · spikes: ") + spikes.Count + L.T(" · потери ", " · loss ") + Pct(loss) +
                               (period > 0 ? L.T(" · каждые ~", " · every ~") + Math.Round(period) + L.T(" с", " s") : ""),
                 () =>
@@ -2101,8 +2482,8 @@ namespace DriveUp
                 () => L.T("Пинг каждые 250 мс в течение 120 с — до роутера по Wi-Fi, иначе до интернета. Всплеск — больше 3 медиан и на 25 мс; период — если промежутки между всплесками отличаются меньше чем на 20 %. Норма: потери меньше 0,5 %, не больше 6 всплесков.",
                           "A ping every 250 ms for 120 s — to the router over Wi-Fi, else to the internet. A spike is over 3 medians and 25 ms more; a period is found when the gaps between spikes differ by under 20 %. Normal: loss under 0.5 %, at most 6 spikes."),
                 period > 0 && Physical != null && Physical.Kind == LinkKind.WiFi
-                    ? Tip("Фоновое сканирование Wi-Fi", "Background Wi-Fi scans", "Его запускают службы определения местоположения и программы, которые просят список сетей. Выключите «Определение местоположения» (Параметры → Конфиденциальность) или закройте такие программы; для игр — кабель.",
-                        "Location services and apps that ask for the network list start it. Turn off Location (Settings → Privacy) or close such apps; for games — a cable.", null, "ms-settings:privacy-location") : null,
+                    ? Tip("Фоновое сканирование Wi-Fi", "Background Wi-Fi scans", "Его запускают службы определения местоположения и программы, которые просят список сетей. Выключите «Расположение» (" + PrivacyRu + ") или закройте такие программы; для игр — кабель. Без местоположения Windows 11 показывает DriveUP меньше сведений о Wi-Fi.",
+                        "Location services and apps that ask for the network list start it. Turn off Location (" + PrivacyEn + ") or close such apps; for games — a cable. Without Location Windows 11 tells DriveUP less about Wi-Fi.", null, "ms-settings:privacy-location") : null,
                 Tip("Длинный пинг самому", "A long ping yourself", "Непрерывный пинг; остановить — Ctrl+C, затем смотрите на потери:", "A continuous ping; stop with Ctrl+C and look at the loss:",
                     "ping -t " + (p == InternetProbe ? InternetProbe.Ip.ToString() : Physical.Gateway.ToString())));
         }
@@ -2119,7 +2500,7 @@ namespace DriveUp
         static readonly string[][] NetServices =
         {
             new[] { "Dhcp", "auto" }, new[] { "Dnscache", "auto" }, new[] { "nsi", "auto" }, new[] { "netprofm", "manual" },
-            new[] { "NlaSvc", "manual" }, new[] { "WlanSvc", "auto" }, new[] { "WinHttpAutoProxySvc", "manual" },
+            new[] { "NlaSvc", OsInfo.Build >= 26300 ? "manual" : "auto" }, new[] { "WlanSvc", "auto" }, new[] { "WinHttpAutoProxySvc", "manual" },
         };
 
         public static string CongestionName(int v)
@@ -2149,20 +2530,23 @@ namespace DriveUp
             string instance;
             UsbAdapter = NicValues.TryGetValue("DeviceInstanceID", out instance) && instance.StartsWith("USB\\", StringComparison.OrdinalIgnoreCase);
 
-            if (p != null && p.Kind == LinkKind.Ethernet) ReadEthernet(p);
-            if (p != null && p.Kind == LinkKind.WiFi) ReadWifiPower();
-            if (p != null) ReadAdapterPower(p);
-            ReadTcp();
-            ReadPrograms();
-            ReadServices();
-            ReadProxyAndHosts();
-            if (p != null) ReadDriver(p);
+            var parts = new List<Action>();
+            if (p != null && p.Kind == LinkKind.Ethernet) parts.Add(() => ReadEthernet(p));
+            if (p != null && p.Kind == LinkKind.WiFi) parts.Add(ReadWifiPower);
+            if (p != null) parts.Add(() => ReadAdapterPower(p));
+            parts.AddRange(new Action[] { ReadTcp, ReadPrograms, ReadServices, ReadProxyAndHosts });
+            if (p != null) parts.Add(() => ReadDriver(p));
+            foreach (var part in parts)
+            {
+                if (Cancel) return;
+                part();
+            }
         }
 
         void ReadEthernet(NetAdapter p)
         {
             var eee = SavingKeywords.Where(k => NicValues.ContainsKey(k) && NicValues[k] != "0").ToList();
-            var f = Add("eee", TuneCat.NetSystem, "\uE83E", () => L.T("Энергосбережение Ethernet (EEE)", "Ethernet power saving (EEE)"));
+            var f = Add("eee", TuneCat.NetSystem, "@leaf", () => L.T("Энергосбережение Ethernet (EEE)", "Ethernet power saving (EEE)"));
             bool wiredTrouble = WiredTrouble;
             Done(f, eee.Count == 0 ? NetLevel.Good : wiredTrouble || p.IsIntelI225 ? NetLevel.Warn : NetLevel.Info,
                 () => eee.Count == 0 ? L.T("выключено", "off") : L.T("включено", "on") + " (" + string.Join(", ", eee) + ")",
@@ -2178,16 +2562,17 @@ namespace DriveUp
                 () => L.T("Дополнительные свойства драйвера (раздел карты в классе сетевых адаптеров): ", "The driver's advanced properties (the card's key in the network adapter class): ") + string.Join(", ", SavingKeywords) +
                       L.T(". Выключить предлагается только при обрывах, потерях или ошибках по кабелю, а на I225/I226 — всегда.", ". Turning off is offered only with drops, loss or errors on the cable, and always on I225/I226."),
                 eee.Count > 0 && (wiredTrouble || p.IsIntelI225)
-                    ? Tip("Выключить энергосбережение карты", "Turn the card's power saving off", "DriveUP выключит все такие режимы драйвера (ниже, в исправлениях) и один раз перезапустит карту — связь пропадёт на пару секунд.",
-                        "DriveUP turns all such driver modes off (below, among the fixes) and restarts the card once — the connection drops for a couple of seconds.", null, null, true) : null,
+                    ? Fix("net.nic.eee", "Выключить энергосбережение карты", "Turn the card's power saving off", "Все такие режимы драйвера лучше выключить.", "All such driver modes are best turned off.",
+                        "DriveUP сделает это (ниже, в исправлениях) и один раз перезапустит карту — связь пропадёт на пару секунд.",
+                        "DriveUP does it (below, among the fixes) and restarts the card once — the connection drops for a couple of seconds.") : null,
                 Tip("Посмотреть или поменять вручную", "See or change by hand", "Все режимы энергосбережения карты и их значения:", "All the card's power-saving modes and their values:",
                     "Get-NetAdapterAdvancedProperty -Name '" + p.Name.Replace("'", "''") + "' | Where-Object RegistryKeyword -Match 'EEE|Green|Saving|GigaLite|AutoDisable' | Format-Table DisplayName, DisplayValue, RegistryKeyword"),
-                p.IsIntelI225 ? Tip("Intel о I225/I226", "Intel on I225/I226", "Рекомендация Intel по обрывам этих карт:", "Intel's advice on drops with these cards:", null, "https://www.intel.com/content/www/us/en/support/articles/000091005.html") : null);
+                p.IsIntelI225 ? Tip("Если обрывы останутся", "If the drops go on", "Intel при обрывах I225-V советует чистую переустановку драйвера:", "For I225-V drops Intel advises a clean driver reinstall:", null, "https://www.intel.com/content/www/us/en/support/articles/000091005.html") : null);
 
             string sd;
-            if (NicValues.TryGetValue("*SpeedDuplex", out sd) && sd != "0")
+            if (NicValues.TryGetValue("*SpeedDuplex", out sd) && sd != "0" && NicProperty.HasAutoSpeed(p.ClassKey))
             {
-                var fs = Add("duplex", TuneCat.NetSystem, "\uE839", () => L.T("Скорость и дуплекс карты", "Card speed and duplex"));
+                var fs = Add("duplex", TuneCat.NetSystem, "@cable", () => L.T("Скорость и дуплекс карты", "Card speed and duplex"));
                 Done(fs, NetLevel.Warn, () => L.T("задано вручную", "set by hand") + " (" + sd + ")",
                     () => L.T("Если вторая сторона в «Авто», возможен полудуплекс с потерями и скорость ниже гигабита. Почти всегда правильно «Авто».",
                               "If the other side is on Auto this can end in half duplex with loss and less than gigabit. Auto is almost always right."));
@@ -2197,8 +2582,9 @@ namespace DriveUp
                               "When one side has its speed set by hand, auto-negotiation does not happen and the other side falls back to half duplex as the standard says. The result is collisions, loss and less speed than possible. " +
                               "A fixed speed is only for old equipment that cannot negotiate."),
                     () => L.T("Свойство драйвера *SpeedDuplex: 0 — автосогласование.", "The driver property *SpeedDuplex: 0 is auto-negotiation."),
-                    Tip("Вернуть «Авто»", "Back to Auto", "DriveUP вернёт автосогласование (ниже, в исправлениях); порт коммутатора тоже должен быть в «Авто».",
-                        "DriveUP sets auto-negotiation back (below, among the fixes); the switch port must be on Auto as well.", null, null, true));
+                    Fix("net.nic.duplex", "Вернуть «Авто»", "Back to Auto", "«Авто» должно стоять с обеих сторон: если скорость задана и на порте коммутатора, сначала верните «Авто» там.",
+                        "Auto has to be set on both sides: if the switch port has a fixed speed as well, set Auto there first.",
+                        "DriveUP вернёт автосогласование карты (ниже, в исправлениях).", "DriveUP sets the card's auto-negotiation back (below, among the fixes)."));
             }
 
             // Jumbo frames that the router does not take: large packets on the home network are lost.
@@ -2210,29 +2596,39 @@ namespace DriveUp
                 {
                     using (var ping = new Ping())
                     {
-                        small = ping.Send(p.Gateway, 800, new byte[1472], new PingOptions(64, true)).Status == IPStatus.Success;
-                        big = ping.Send(p.Gateway, 800, new byte[Math.Min(jumbo, 9000) - 64], new PingOptions(64, true)).Status == IPStatus.Success;
+                        // Twice each: one ping lost by chance must not condemn a working setup.
+                        Func<int, bool> passes = size =>
+                        {
+                            for (int i = 0; i < 2; i++)
+                                if (ping.Send(p.Gateway, 800, new byte[size], new PingOptions(64, true)).Status == IPStatus.Success) return true;
+                            return false;
+                        };
+                        small = passes(1472);
+                        big = passes(Math.Min(jumbo, 9000) - 64);
                     }
                 }
                 catch { }
                 JumboBroken = small && !big;
-                var fj = Add("jumbo", TuneCat.NetSystem, "\uE9D2", () => L.T("Большие кадры (Jumbo)", "Jumbo frames"));
+                var fj = Add("jumbo", TuneCat.NetSystem, "@packet", () => L.T("Большие кадры (Jumbo)", "Jumbo frames"));
                 Done(fj, JumboBroken ? NetLevel.Warn : NetLevel.Info, () => jumbo + L.T(" байт", " bytes"),
-                    () => JumboBroken ? L.T("Роутер не принимает большие кадры: крупные пакеты в домашней сети теряются", "The router does not take jumbo frames: large packets on the home network are lost")
+                    () => !small ? L.T("Включены. Проверить их не вышло: роутер не отвечает на ping", "On. They could not be checked: the router does not answer pings")
+                        : JumboBroken ? L.T("Роутер не принимает большие кадры: крупные пакеты в домашней сети теряются", "The router does not take jumbo frames: large packets on the home network are lost")
                                       : L.T("Включены, и роутер их принимает. Для интернета пользы нет — только для NAS в той же сети", "On, and the router takes them. No use for the internet — only for a NAS on the same network"));
                 Explain(fj,
                     () => L.T("Jumbo-кадры (больше 1500 байт) ускоряют только передачу внутри локальной сети, и только если их поддерживает каждое устройство на пути. Интернет их не пропускает. " +
                               "Если роутер или коммутатор их не умеет, большие пакеты молча теряются — подвисают копирование файлов, общие папки и принтеры.",
                               "Jumbo frames (over 1500 bytes) only speed up transfers inside the local network, and only if every device on the way supports them. The internet does not carry them. " +
                               "If the router or switch does not, large packets are silently lost — file copies, shared folders and printers hang."),
-                    () => L.T("Свойство *JumboPacket; ping роутера с запретом фрагментации: 1500 байт и почти полный кадр.", "The *JumboPacket property; pings to the router with Don't Fragment: 1500 bytes and a nearly full frame."),
-                    JumboBroken ? Tip("Вернуть 1514", "Back to 1514", "DriveUP вернёт стандартный размер кадра (ниже, в исправлениях).", "DriveUP sets the standard frame size back (below, among the fixes).", null, null, true) : null);
+                    () => L.T("Свойство *JumboPacket; ping роутера с запретом фрагментации: 1500 байт и почти полный кадр, по две попытки.", "The *JumboPacket property; pings to the router with Don't Fragment: 1500 bytes and a nearly full frame, two tries each."),
+                    JumboBroken ? Fix("net.nic.jumbo", "Вернуть 1514", "Back to 1514", "Если большие кадры включены ради сетевого хранилища (NAS) и копирование на него работает, оставьте как есть. Иначе лучше стандартный размер кадра — 1514.",
+                        "If jumbo frames are on for a network storage (NAS) and copying to it works, leave them. Otherwise the standard frame size, 1514, is better.",
+                        "DriveUP вернёт его, если отметить (ниже, в исправлениях).", "DriveUP sets it back if you tick it (below, among the fixes).") : null);
             }
         }
 
         void ReadWifiPower()
         {
-            var f = Add("wifipower", TuneCat.NetSystem, "\uE83E", () => L.T("Энергосбережение Wi-Fi от сети", "Wi-Fi power saving on mains"));
+            var f = Add("wifipower", TuneCat.NetSystem, "@leaf", () => L.T("Энергосбережение Wi-Fi от сети", "Wi-Fi power saving on mains"));
             uint ac = 99;
             try { ac = PowerApi.Read(PowerApi.Active, NetFix.SubWireless, NetFix.WirelessSaving, true); } catch { }
             if (ac == 99)
@@ -2248,8 +2644,8 @@ namespace DriveUp
                           "The wireless adapter's power-saving mode in the power plan: in saving modes the adapter sleeps between packets and wakes on the router's beacon — the delay grows and jumps, especially in games and calls. On battery it is worth it, on mains it is not."),
                 () => L.T("Схема питания, раздел «Параметры адаптера беспроводной сети», значение от сети. На компьютерах с современным режимом ожидания (S0) этой настройки нет — Windows решает сама.",
                           "The power plan, \"Wireless Adapter Settings\", the mains value. Computers with modern standby (S0) do not have it — Windows decides itself."),
-                ac != 0 && ac != 99 ? Tip("Максимальная производительность от сети", "Maximum performance on mains", "DriveUP переключит значение «от сети» (от батареи останется как было) — ниже, в исправлениях.",
-                    "DriveUP switches the mains value (battery stays as it was) — below, among the fixes.", null, null, true) : null,
+                ac != 0 && ac != 99 ? Fix("net.wifipower", "Максимальная производительность от сети", "Maximum performance on mains", "От сети адаптеру экономить незачем.", "On mains the adapter has nothing to save.",
+                    "DriveUP переключит значение «от сети», от батареи останется как было (ниже, в исправлениях).", "DriveUP switches the mains value, battery stays as it was (below, among the fixes).") : null,
                 Tip("Посмотреть в схеме питания", "See it in the power plan", "Текущие значения от сети и от батареи:", "The current mains and battery values:",
                     "powercfg /query SCHEME_CURRENT 19cbb8fa-5279-450e-9fac-8a3d5fedd0c1"));
         }
@@ -2264,7 +2660,7 @@ namespace DriveUp
             bool mayOff = !(NicValues.TryGetValue("PnPCapabilities", out pnp) && int.TryParse(pnp, out caps) && (caps & 0x18) == 0x18);
             bool trouble = DropTrouble || (p.Kind == LinkKind.WiFi ? WifiTrouble : WiredTrouble);
             if (!suspend && !(mayOff && trouble)) return;
-            var f = Add("nicpower", TuneCat.NetSystem, "\uE83E", () => L.T("Отключение адаптера ради экономии", "Adapter turned off to save power"));
+            var f = Add("nicpower", TuneCat.NetSystem, "@leaf", () => L.T("Отключение адаптера ради экономии", "Adapter turned off to save power"));
             Done(f, trouble ? NetLevel.Warn : NetLevel.Info,
                 () => (suspend ? L.T("USB-адаптер усыпляется (Selective Suspend)", "the USB adapter is suspended (Selective Suspend)") : "") +
                       (suspend && mayOff ? " · " : "") + (mayOff ? L.T("Windows может отключать адаптер", "Windows may turn the adapter off") : ""),
@@ -2277,8 +2673,8 @@ namespace DriveUp
                           "Sometimes the adapter does not wake in time: the link is gone until it reconnects, and after sleep the adapter \"disappears\"."),
                 () => L.T("Значение PnPCapabilities в разделе драйвера (24 — отключать запрещено) и свойство *SelectiveSuspend у USB-адаптеров. Предлагается при обрывах или для USB-адаптера.",
                           "PnPCapabilities in the driver's key (24 — turning off not allowed) and *SelectiveSuspend on USB adapters. Offered with drops, or for a USB adapter."),
-                Tip("Запретить отключение", "Do not allow turning it off", "DriveUP снимет разрешение и выключит усыпление USB (ниже, в исправлениях); карта перезапустится.",
-                    "DriveUP removes the permission and turns USB suspend off (below, among the fixes); the card restarts.", null, null, true),
+                Fix("net.pnp net.nic.suspend", "Запретить отключение", "Do not allow turning it off", "Адаптер, который не засыпает, не теряет связь.", "An adapter that does not sleep does not lose the link.",
+                    "DriveUP запретит его отключать и усыплять (ниже, в исправлениях); карта перезапустится.", "DriveUP forbids turning it off or suspending it (below, among the fixes); the card restarts."),
                 Tip("Вручную", "By hand", "Диспетчер устройств → сетевой адаптер → «Управление электропитанием» → снять «Разрешить отключение этого устройства для экономии энергии».",
                     "Device Manager → the network adapter → Power Management → clear \"Allow the computer to turn off this device to save power\".", "devmgmt.msc"));
         }
@@ -2316,7 +2712,7 @@ namespace DriveUp
             string rssNic;
             bool nicRssOff = NicValues.TryGetValue("*RSS", out rssNic) && rssNic == "0";
             bool congOk = Congestion == "" || Congestion == "cubic" || Congestion == "default";
-            var ft = Add("tcp", TuneCat.NetSystem, "\uE713", () => L.T("Настройки TCP Windows", "Windows TCP settings"));
+            var ft = Add("tcp", TuneCat.NetSystem, "@settings", () => L.T("Настройки TCP Windows", "Windows TCP settings"));
             bool tcpOk = (AutoTuning == "" || AutoTuning == "normal") && !RssOff && !nicRssOff && congOk && TcpLeftovers.Count == 0;
             Done(ft, tcpOk ? NetLevel.Good : NetLevel.Warn,
                 () => L.T("автонастройка окна: ", "window auto-tuning: ") + (AutoTuning == "" ? "?" : AutoTuning) + " · RSS: " + (RssOff || nicRssOff ? L.T("выключен", "off") : L.T("включён", "on")) +
@@ -2327,27 +2723,30 @@ namespace DriveUp
                           "Changed by a \"booster\" or a tweak: such changes do not speed anything up, they cut speed or break connections. Back to Windows defaults — below."));
             var tips = new List<NetAdvice>();
             if (AutoTuning != "" && AutoTuning != "normal")
-                tips.Add(Tip("Автонастройка окна — normal", "Window auto-tuning to normal", "Без неё окно приёма TCP ограничено 64 КБ: на быстрых и дальних соединениях скорость падает в разы (100 Мбит/с при задержке 50 мс требуют окна ~600 КБ). DriveUP вернёт normal.",
-                    "Without it the TCP receive window is capped at 64 KB: fast and distant connections lose most of their speed (100 Mbit/s at 50 ms needs a ~600 KB window). DriveUP sets normal back.", "netsh int tcp set global autotuninglevel=normal", null, true));
+                tips.Add(Fix("net.autotuning", "Автонастройка окна — normal", "Window auto-tuning to normal", "Когда она выключена, окно приёма TCP ограничено 64 КБ, когда урезана — растёт медленнее: на быстрых и дальних соединениях скорость падает в разы (100 Мбит/с при задержке 50 мс требуют окна ~600 КБ).",
+                    "When it is off, the TCP receive window is capped at 64 KB; when restricted, it grows less: fast and distant connections lose most of their speed (100 Mbit/s at 50 ms needs a ~600 KB window).",
+                    "DriveUP вернёт normal.", "DriveUP sets normal back.", "netsh int tcp set global autotuninglevel=normal"));
             if (RssOff || nicRssOff)
-                tips.Add(Tip("Включить RSS", "Turn RSS on", "Receive Side Scaling распределяет приём пакетов по ядрам; без него всё делает одно ядро, и на гигабите оно не успевает. DriveUP включит.",
-                    "Receive Side Scaling spreads packet receiving over the cores; without it one core does it all and cannot keep up at gigabit speed. DriveUP turns it on.", "netsh int tcp set global rss=enabled", null, true));
+                tips.Add(Fix("net.rss net.nic.rss", "Включить RSS", "Turn RSS on", "Receive Side Scaling распределяет приём пакетов по ядрам; без него всё делает одно ядро, и на гигабите оно может не успевать.",
+                    "Receive Side Scaling spreads packet receiving over the cores; without it one core does it all and may not keep up at gigabit speed.",
+                    "DriveUP включит.", "DriveUP turns it on.", "netsh int tcp set global rss=enabled"));
             if (!congOk)
-                tips.Add(Tip("Вернуть CUBIC", "Back to CUBIC", Congestion == "bbr2"
-                        ? "BBR2 в Windows 11 остаётся экспериментальным: после его включения известны зависания соединений (особенно к localhost — WSL, Docker, среды разработки, лаунчеры). Microsoft по умолчанию использует CUBIC. DriveUP вернёт CUBIC."
-                        : "Windows 10/11 по умолчанию используют CUBIC; CTCP, NewReno и прочие советуют старые «оптимизаторы» времён Windows 7 — на современных линиях они медленнее. DriveUP вернёт CUBIC.",
+                tips.Add(Fix("net.congestion", "Вернуть CUBIC", "Back to CUBIC", Congestion == "bbr2"
+                        ? "BBR2 в Windows 11 остаётся экспериментальным: после его включения известны зависания соединений (особенно к localhost — WSL, Docker, среды разработки, лаунчеры). Microsoft по умолчанию использует CUBIC."
+                        : "Windows 10/11 по умолчанию используют CUBIC; CTCP, NewReno и прочие советуют старые «оптимизаторы» времён Windows 7 — на современных линиях они медленнее.",
                     Congestion == "bbr2"
-                        ? "BBR2 is still experimental in Windows 11: connections are known to hang after enabling it (especially to localhost — WSL, Docker, dev tools, launchers). Microsoft uses CUBIC by default. DriveUP sets CUBIC back."
-                        : "Windows 10/11 use CUBIC by default; CTCP, NewReno and the rest come from Windows 7-era \"optimizers\" — on modern lines they are slower. DriveUP sets CUBIC back.",
-                    "netsh int tcp set supplemental template=internet congestionprovider=cubic", null, true));
+                        ? "BBR2 is still experimental in Windows 11: connections are known to hang after enabling it (especially to localhost — WSL, Docker, dev tools, launchers). Microsoft uses CUBIC by default."
+                        : "Windows 10/11 use CUBIC by default; CTCP, NewReno and the rest come from Windows 7-era \"optimizers\" — on modern lines they are slower.",
+                    "DriveUP вернёт CUBIC.", "DriveUP sets CUBIC back.", "netsh int tcp set supplemental template=internet congestionprovider=cubic"));
             foreach (var t in TcpLeftovers)
-                tips.Add(Tip("Убрать " + t.Item1 + "=" + t.Item2, "Remove " + t.Item1 + "=" + t.Item2,
-                    t.Item1 == "EnablePMTUDiscovery" ? "Без поиска MTU пути Windows шлёт в интернет пакеты по 576 байт — больше накладных расходов, медленнее. DriveUP удалит значение (после перезагрузки)."
-                    : t.Item1 == "DisableTaskOffload" ? "Выключает аппаратную разгрузку карты: контрольные суммы и нарезку пакетов считает процессор — выше нагрузка и задержка. DriveUP удалит значение (после перезагрузки)."
-                    : "Слишком малый TTL: пакеты не доживают до дальних серверов. DriveUP удалит значение (после перезагрузки).",
-                    t.Item1 == "EnablePMTUDiscovery" ? "Without path MTU discovery Windows sends 576-byte packets to the internet — more overhead, slower. DriveUP deletes the value (after a restart)."
-                    : t.Item1 == "DisableTaskOffload" ? "Turns the card's hardware offload off: the processor computes checksums and splits packets — more load and delay. DriveUP deletes the value (after a restart)."
-                    : "Too small a TTL: packets do not live long enough to reach distant servers. DriveUP deletes the value (after a restart).", null, null, true));
+                tips.Add(Fix("net.tcp." + t.Item1, "Убрать " + t.Item1 + "=" + t.Item2, "Remove " + t.Item1 + "=" + t.Item2,
+                    t.Item1 == "EnablePMTUDiscovery" ? "Без поиска MTU пути Windows шлёт в интернет пакеты по 576 байт — больше накладных расходов, медленнее."
+                    : t.Item1 == "DisableTaskOffload" ? "Выключает аппаратную разгрузку карты: контрольные суммы и нарезку пакетов считает процессор — выше нагрузка и задержка."
+                    : "Слишком малый TTL: пакеты не доживают до дальних серверов.",
+                    t.Item1 == "EnablePMTUDiscovery" ? "Without path MTU discovery Windows sends 576-byte packets to the internet — more overhead, slower."
+                    : t.Item1 == "DisableTaskOffload" ? "Turns the card's hardware offload off: the processor computes checksums and splits packets — more load and delay."
+                    : "Too small a TTL: packets do not live long enough to reach distant servers.",
+                    "DriveUP удалит значение (подействует после перезагрузки).", "DriveUP deletes the value (it takes effect after a restart)."));
             tips.Add(Tip("Посмотреть всё сразу", "See it all at once", "Глобальные параметры TCP и шаблон для интернета:", "The global TCP parameters and the internet template:",
                 "netsh int tcp show global; Get-NetTCPSetting -SettingName Internet | Format-List CongestionProvider, AutoTuningLevelLocal, EcnCapability"));
             Explain(ft,
@@ -2373,7 +2772,7 @@ namespace DriveUp
                 var top = heavy[0];
                 string path = "";
                 try { using (var pr = Process.GetProcessById(top.Pid)) path = pr.MainModule.FileName; } catch { }
-                var f = Add("tcpapps", TuneCat.NetSystem, "\uE7BA", () => L.T("Программы с потерями TCP", "Programs losing TCP packets"));
+                var f = Add("tcpapps", TuneCat.NetSystem, "@warning", () => L.T("Программы с потерями TCP", "Programs losing TCP packets"));
                 bool warn = heavy.Sum(s => s.Resent) >= 200 || heavy.Sum(s => s.Attempts) >= 20;
                 Done(f, warn ? NetLevel.Warn : NetLevel.Info,
                     () => string.Join(" · ", heavy.Select(s => s.Process + ": " +
@@ -2392,7 +2791,7 @@ namespace DriveUp
                               "Other programs barely suffer, but that is where the \"20 % TCP resends\" in Windows' totals come from; it takes a little of the line and the processor."),
                     () => L.T("За 12 с замера задержки: таблица TCP-соединений раз в секунду (попытки в состоянии SYN_SENT — по программам) и статистика TCP по соединениям (ESTATS: повторы в открытых соединениях). Показаны программы с 10+ зависшими попытками или 30+ повторами (больше 10 %). Всего по Windows за это время: ",
                               "Over the 12 s delay test: the TCP table once a second (attempts in SYN_SENT, per program) and per-connection TCP statistics (ESTATS: resends on open connections). Shown are programs with 10+ hanging attempts or 30+ resends (over 10 %). Windows' total over that time: ") +
-                          (IdleSent > 0 ? Pct(IdleResent * 100.0 / IdleSent) + " (" + IdleResent.ToString("N0", CultureInfo.CurrentCulture) + L.T(" из ", " of ") + IdleSent.ToString("N0", CultureInfo.CurrentCulture) + ")" : "—") +
+                          (IdleSent > 0 ? Pct(IdleResent * 100.0 / IdleSent) + " (" + IdleResent.ToString("N0", L.Culture) + L.T(" из ", " of ") + IdleSent.ToString("N0", L.Culture) + ")" : "—") +
                           (path.Length > 0 ? L.T(". Файл: ", ". File: ") + path : ""),
                     Tip("Нужна ли программа", "Is the program needed", "Если это забытый прокси, VPN или «ускоритель» — закройте его или уберите из автозагрузки и проверьте сеть снова.",
                         "If it is a forgotten proxy, VPN or \"booster\", close it or remove it from start-up and check the network again."),
@@ -2403,7 +2802,7 @@ namespace DriveUp
             var cept = Interceptors.Running();
             if (cept.Count > 0)
             {
-                var f = Add("intercept", TuneCat.NetSystem, "\uE72E", () => L.T("Перехват трафика", "Traffic interception"));
+                var f = Add("intercept", TuneCat.NetSystem, "@lock", () => L.T("Перехват трафика", "Traffic interception"));
                 Done(f, NetLevel.Info, () => string.Join(", ", cept),
                     () => L.T("Программа обхода блокировок пропускает весь трафик через себя: задержка и скорость измерены вместе с ней", "A blocking workaround passes all traffic through itself: the delay and speed were measured with it"));
                 Explain(f,
@@ -2419,7 +2818,7 @@ namespace DriveUp
             foreach (var svc in NetFix.FindOptimizers()) Optimizers.Add(svc);
             if (Optimizers.Count > 0)
             {
-                var fo = Add("optimizers", TuneCat.NetSystem, "\uE7BA", () => L.T("Программы-«ускорители» сети", "Network \"booster\" programs"));
+                var fo = Add("optimizers", TuneCat.NetSystem, "@warning", () => L.T("Программы-«ускорители» сети", "Network \"booster\" programs"));
                 Done(fo, NetLevel.Warn, () => string.Join(", ", Optimizers.Select(o => o.Item2)),
                     () => L.T("Они перехватывают трафик ради «приоритетов» и известны тем, что режут скорость и добавляют задержку (Dell SmartByte, Killer)",
                               "They intercept traffic for \"priorities\" and are known for cutting speed and adding delay (Dell SmartByte, Killer)"));
@@ -2427,31 +2826,35 @@ namespace DriveUp
                     () => L.T("Dell SmartByte, Killer Prioritization Engine / Smart AP, Rivet, cFosSpeed, ASUS GameFirst пропускают трафик через свой фильтр, чтобы «приоритизировать» игры. На деле они известны падением скорости в разы (особенно SmartByte на гигабите) и лишней задержкой; производители сами советуют их отключать при проблемах.",
                               "Dell SmartByte, Killer Prioritization Engine / Smart AP, Rivet, cFosSpeed and ASUS GameFirst pass traffic through their own filter to \"prioritise\" games. In practice they are known for cutting speed several times over (SmartByte at gigabit especially) and adding delay; the makers themselves advise turning them off when there are problems."),
                     () => L.T("Службы с такими именами, не отключённые.", "Services with such names that are not disabled."),
-                    Tip("Отключить службы", "Turn the services off", "DriveUP отключит их службы (ниже, в исправлениях); вернуть — на вкладке «Изменено».", "DriveUP disables their services (below, among the fixes); they go back under Changed.", null, null, true));
+                    Fix("net.svc.", "Отключить службы", "Turn the services off", "Без этих служб трафик идёт напрямую.", "Without these services traffic goes straight through.",
+                        "DriveUP отключит их (ниже, в исправлениях); вернуть — на вкладке «Изменено».", "DriveUP disables them (below, among the fixes); they go back under Changed."));
             }
         }
 
         void ReadServices()
         {
-            bool wifi = Adapters.Any(a => a.Kind == LinkKind.WiFi) || Physical != null && Physical.Kind == LinkKind.WiFi;
             foreach (var s in NetServices)
             {
-                if (s[0] == "WlanSvc" && !wifi) continue;
+                // Without its service Wi-Fi is down, so any Wi-Fi adapter counts, not only a connected one.
+                if (s[0] == "WlanSvc" && !HasWifi) continue;
                 int? start = null;
                 try { start = Reg.Dword(true, @"SYSTEM\CurrentControlSet\Services\" + s[0], "Start"); } catch { }
                 if (start == 4) DeadServices.Add(Tuple.Create(s[0], s[1]));
             }
             if (DeadServices.Count == 0) return;
-            var f = Add("netsvc", TuneCat.NetSystem, "\uE912", () => L.T("Сетевые службы Windows", "Windows network services"));
-            Done(f, NetLevel.Bad, () => L.T("отключены: ", "disabled: ") + string.Join(", ", DeadServices.Select(d => d.Item1)),
-                () => L.T("Без этих служб Windows не получает адрес, не кеширует DNS или не видит интернет — их отключают «оптимизаторы»", "Without these services Windows gets no address, caches no DNS or does not see the internet — \"optimizers\" turn them off"));
+            var f = Add("netsvc", TuneCat.NetSystem, "@server", () => L.T("Сетевые службы Windows", "Windows network services"));
+            bool wifiOnly = WiredOnline && DeadServices.All(d => d.Item1 == "WlanSvc");
+            Done(f, wifiOnly ? NetLevel.Info : NetLevel.Bad, () => L.T("отключены: ", "disabled: ") + string.Join(", ", DeadServices.Select(d => d.Item1)),
+                () => wifiOnly ? L.T("Служба Wi-Fi отключена: по кабелю всё работает, но подключиться к Wi-Fi не получится", "The Wi-Fi service is disabled: the cable works, but joining Wi-Fi does not")
+                    : L.T("Без этих служб Windows не получает адрес, не кеширует DNS или не видит интернет — их отключают «оптимизаторы»", "Without these services Windows gets no address, caches no DNS or does not see the internet — \"optimizers\" turn them off"));
             Explain(f,
                 () => L.T("DHCP-клиент получает адрес от роутера, DNS-клиент кеширует имена, NSI и «Служба списка сетей» определяют сеть и доступ в интернет, WLAN AutoConfig управляет Wi-Fi, WinHTTP — автонастройкой прокси. " +
                           "Их отключают сборки и «оптимизаторы» ради экономии памяти — в итоге подключение «без доступа к интернету», медленные сайты или не работает Wi-Fi.",
                           "The DHCP client gets the address from the router, the DNS client caches names, NSI and Network List detect the network and internet access, WLAN AutoConfig runs Wi-Fi, WinHTTP does proxy auto-config. " +
                           "Custom builds and \"optimizers\" disable them to save memory — and the result is \"no internet access\", slow sites or no Wi-Fi."),
                 () => L.T("Тип запуска служб Dhcp, Dnscache, nsi, netprofm, NlaSvc, WlanSvc, WinHttpAutoProxySvc (4 — отключена).", "Start type of Dhcp, Dnscache, nsi, netprofm, NlaSvc, WlanSvc, WinHttpAutoProxySvc (4 — disabled)."),
-                Tip("Вернуть как в Windows", "Back as in Windows", "DriveUP вернёт обычный тип запуска и запустит нужные (ниже, в исправлениях).", "DriveUP restores the usual start type and starts the ones that should run (below, among the fixes).", null, null, true),
+                Fix("net.svc.", "Вернуть как в Windows", "Back as in Windows", "Эти службы должны запускаться сами или по требованию.", "These services should start by themselves or on demand.",
+                    "DriveUP вернёт обычный тип запуска и запустит их (ниже, в исправлениях).", "DriveUP restores the usual start type and starts them (below, among the fixes)."),
                 Tip("Проверить самому", "Check yourself", "Состояние и тип запуска:", "State and start type:",
                     "Get-Service Dhcp, Dnscache, nsi, netprofm, NlaSvc, WlanSvc, WinHttpAutoProxySvc -ErrorAction SilentlyContinue | Format-Table Name, Status, StartType"));
         }
@@ -2462,20 +2865,33 @@ namespace DriveUp
             try
             {
                 const string Inet = @"Software\Microsoft\Windows\CurrentVersion\Internet Settings";
+                string script = Reg.Get(false, Inet, "AutoConfigURL") as string ?? "";
+                if (Reg.Dword(false, Inet, "ProxyEnable") != 1 && script.Length > 0)
+                {
+                    var fs = Add("proxy", TuneCat.NetSystem, "@globe", () => L.T("Прокси-сервер", "Proxy server"));
+                    Done(fs, NetLevel.Info, () => L.T("по сценарию ", "by script ") + script,
+                        () => L.T("Какой прокси использовать, решает сценарий автонастройки — так обычно делают в организациях", "An auto-configuration script decides which proxy to use — usual in organisations"));
+                    Explain(fs,
+                        () => L.T("В настройках Windows указан сценарий автонастройки (PAC): для каждого адреса он говорит браузеру, идти напрямую или через прокси. Если вы его не задавали и компьютер не рабочий, это повод проверить его: так подменяют трафик вредоносные программы.",
+                                  "Windows' settings name an auto-configuration script (PAC): for every address it tells the browser to go directly or through a proxy. If you did not set it and this is not a work computer, it is a reason to check it: malware redirects traffic this way."),
+                        () => L.T("AutoConfigURL в разделе Internet Settings пользователя; сам сценарий не проверяется.", "AutoConfigURL under the user's Internet Settings; the script itself is not checked."),
+                        Tip("Посмотреть или выключить", "See it or turn it off", "Параметры → Сеть и Интернет → Прокси-сервер → «Использовать сценарий настройки».", "Settings → Network & internet → Proxy → \"Use setup script\".", null, "ms-settings:network-proxy"));
+                }
                 if (Reg.Dword(false, Inet, "ProxyEnable") == 1)
                 {
                     string server = Reg.Get(false, Inet, "ProxyServer") as string ?? "";
-                    var fp = Add("proxy", TuneCat.NetSystem, "\uE774", () => L.T("Прокси-сервер", "Proxy server"));
-                    bool alive = ProxyAlive(server);
+                    var fp = Add("proxy", TuneCat.NetSystem, "@globe", () => L.T("Прокси-сервер", "Proxy server"));
+                    // With a script as well, the script comes first: a silent address there is not yet a broken internet.
+                    bool alive = ProxyAlive(server) || script.Length > 0;
                     Done(fp, alive ? NetLevel.Info : NetLevel.Bad, () => server,
                         () => alive ? L.T("Браузеры ходят в интернет через прокси — задержка и скорость зависят от него", "Browsers go online through the proxy — delay and speed depend on it")
-                            : L.T("Прокси не отвечает: браузеры не откроют сайты. Если вы его не включали, выключите: Параметры → Сеть и Интернет → Прокси.",
+                            : L.T("Прокси не отвечает: браузеры не откроют сайты. Если вы его не включали, выключите: Параметры → Сеть и Интернет → Прокси-сервер.",
                                   "The proxy does not answer: browsers will not open sites. If you did not set it, turn it off: Settings → Network & internet → Proxy."));
                     Explain(fp,
                         () => L.T("В настройках Windows для этого пользователя включён прокси-сервер: браузеры и многие программы ходят в интернет через него. Его ставят VPN-клиенты, «ускорители», антивирусы и, увы, вредоносные программы — если вы его не включали, это повод проверить компьютер.",
                                   "A proxy server is turned on in Windows' settings for this user: browsers and many programs go online through it. VPN clients, \"boosters\", antivirus and, sadly, malware set it — if you did not turn it on, it is a reason to check the computer."),
                         () => L.T("ProxyEnable / ProxyServer в разделе Internet Settings пользователя; проверка — соединение TCP с адресом прокси.", "ProxyEnable / ProxyServer under the user's Internet Settings; checked by a TCP connection to the proxy's address."),
-                        Tip("Выключить", "Turn it off", "Параметры → Сеть и Интернет → Прокси → «Использовать прокси-сервер» — выкл.", "Settings → Network & internet → Proxy → \"Use a proxy server\" — off.", null, "ms-settings:network-proxy"),
+                        Tip("Выключить", "Turn it off", "Параметры → Сеть и Интернет → Прокси-сервер → «Использовать прокси-сервер» — выкл.", "Settings → Network & internet → Proxy → \"Use a proxy server\" — off.", null, "ms-settings:network-proxy"),
                         Tip("Прокси для служб Windows", "The proxy for Windows services", "Отдельный прокси WinHTTP (им пользуется Центр обновления):", "The separate WinHTTP proxy (Windows Update uses it):", "netsh winhttp show proxy"));
                 }
             }
@@ -2503,7 +2919,7 @@ namespace DriveUp
                     }
                 bool huge = fi.Length > 2L << 20 || entries > 20000;
                 if (hijacked.Count == 0 && !huge) return;
-                var fh = Add("hosts", TuneCat.NetSystem, "\uE8A5", () => L.T("Файл hosts", "The hosts file"));
+                var fh = Add("hosts", TuneCat.NetSystem, "@file", () => L.T("Файл hosts", "The hosts file"));
                 Done(fh, hijacked.Count > 0 ? NetLevel.Warn : NetLevel.Info,
                     () => hijacked.Count > 0 ? L.T("перенаправлены: ", "redirected: ") + string.Join(", ", hijacked) : L.Count(entries, "запись", "записи", "записей", "entry", "entries") + " · " + L.Size(fi.Length),
                     () => hijacked.Count > 0 ? L.T("Популярные сайты в hosts ведут на другие адреса: они не откроются или откроются подменённые", "Popular sites are pointed elsewhere in hosts: they will not open, or fakes will")
@@ -2523,7 +2939,7 @@ namespace DriveUp
             if (p.DriverDate <= DateTime.MinValue) return;
             double years = (DateTime.Now - p.DriverDate).TotalDays / 365.25;
             bool inbox = p.Provider.IndexOf("Microsoft", StringComparison.OrdinalIgnoreCase) >= 0;
-            var fd = Add("driver", TuneCat.NetSystem, "\uE7F8", () => L.T("Драйвер сетевой карты", "Network driver"));
+            var fd = Add("driver", TuneCat.NetSystem, "@laptop", () => L.T("Драйвер сетевой карты", "Network driver"));
             Say(L.T("Ищу драйвер сетевой карты новее…", "Looking for a newer network driver…"));
             string instance;
             NicValues.TryGetValue("DeviceInstanceID", out instance);
@@ -2535,13 +2951,19 @@ namespace DriveUp
                 var known = Inventory.Devices.ToList().FirstOrDefault(d => instance != null && d.InstanceId.Equals(instance, StringComparison.OrdinalIgnoreCase));
                 if (known != null && known.Update != null) newer = known.Update.VersionText;
                 else if (known != null && known.Vendor != null) newer = known.Vendor.VersionText;
-                dev = known ?? (instance == null ? null : Devices.Load(null).FirstOrDefault(d => d.InstanceId.Equals(instance, StringComparison.OrdinalIgnoreCase)));
+                dev = known ?? (instance == null ? null : Devices.Load().FirstOrDefault(d => d.InstanceId.Equals(instance, StringComparison.OrdinalIgnoreCase)));
+                bool answered = newer != null;
                 if (newer == null && dev != null && !Cancel)
                 {
-                    var hit = CatalogSource.Lookup(dev, false, DateTime.UtcNow.AddSeconds(20));
-                    if (hit != null) { newer = hit.Version; newerDate = hit.Date.HasValue ? hit.Date.Value.ToString("d", CultureInfo.CurrentCulture) : ""; }
+                    // On a thread of its own: a slow catalog does not hold up a stop (the request then ends unheeded).
+                    CatalogHit hit = null;
+                    var ask = new Thread(() => { try { hit = CatalogSource.Lookup(dev, false, DateTime.UtcNow.AddSeconds(20)); answered = true; } catch { } }) { IsBackground = true, Name = "net driver" };
+                    ask.Start();
+                    Wait(new List<Thread> { ask }, 45000);
+                    if (Cancel) return;
+                    if (answered && hit != null) { newer = hit.Version; newerDate = hit.Date.HasValue ? hit.Date.Value.ToString("d", L.Culture) : ""; }
                 }
-                DriverLookedUp = dev != null;
+                DriverLookedUp = dev != null && answered;   // else "could not check", not "nothing newer"
             }
             catch { }
             string page = null;
@@ -2554,7 +2976,7 @@ namespace DriveUp
             catch { }
             NetLevel lv = newer != null ? NetLevel.Warn : inbox && !p.Virtual && years > 1 ? NetLevel.Info : NetLevel.Good;
             Done(fd, lv,
-                () => p.Provider + " " + p.DriverVersion + " · " + p.DriverDate.ToString("d", CultureInfo.CurrentCulture) +
+                () => p.Provider + " " + p.DriverVersion + " · " + p.DriverDate.ToString("d", L.Culture) +
                       (newer != null ? L.T(" · есть новее: ", " · newer: ") + newer + (newerDate.Length > 0 ? " (" + newerDate + ")" : "") : ""),
                 () => newer != null ? L.T("Есть драйвер новее — он может исправить обрывы и задержки. Установить — на вкладке «Обновления»", "A newer driver exists — it may fix drops and delay. Install it on the Updates tab")
                     : inbox ? L.T("Стоит стандартный драйвер Windows: у производителя карты он обычно стабильнее и быстрее", "Windows' generic driver is in use: the maker's own is usually more stable and faster")
@@ -2572,24 +2994,40 @@ namespace DriveUp
                           "Сайты Realtek, MSI, Gigabyte и других без открытого каталога автоматически не проверяются.",
                           "Version and date come from the driver's key. Looking for a newer one: the Updates tab's results (Windows Update and makers' sites), then the Microsoft Update Catalog by exact hardware ID and your Windows version. " +
                           "Realtek, MSI, Gigabyte and other sites without an open catalog are not checked automatically."),
-                newer != null ? Tip("Установить из DriveUP", "Install from DriveUP", "Вкладка «Обновления» → проверить → драйвер сетевой карты. Перед установкой DriveUP создаёт точку восстановления.", "The Updates tab → check → the network driver. DriveUP makes a restore point before installing.", null, null, true) : null,
+                newer != null ? Tip("Установить из DriveUP", "Install from DriveUP", "Вкладка «Обновления» → проверить → драйвер сетевой карты. Точку восстановления DriveUP создаёт, если это включено в меню.", "The Updates tab → check → the network driver. DriveUP makes a restore point first if that is on in the menu.", null, null, true) : null,
                 page != null ? Tip("Сайт производителя", "The maker's site", "Для ноутбуков и готовых ПК надёжнее драйвер с сайта производителя компьютера; для собранных — с сайта производителя чипа.",
                     "For laptops and brand PCs the computer maker's driver is the safer choice; for self-built ones, the chip maker's.", null, page) : null,
                 Tip("Сведения о драйвере", "Driver details", "Версия, дата и поставщик:", "Version, date and provider:",
                     "Get-NetAdapter -Name '" + p.Name.Replace("'", "''") + "' | Format-List DriverDescription, DriverVersion, DriverDate, DriverProvider, PnPDeviceID"));
         }
-        static bool ProxyAlive(string server)
+        /// <summary>
+        /// The first address of a ProxyServer value: "host:port", "http=host:port;https=…", either with a scheme
+        /// ("http://host:port") and IPv6 in brackets. False when there is no port to try.
+        /// </summary>
+        public static bool ProxyAddress(string server, out string host, out int port)
         {
-            // "host:port" or "http=host:port;https=…"
-            string first = server.Split(';')[0];
+            host = "";
+            port = 0;
+            string first = (server ?? "").Split(new[] { ';', ' ' }, StringSplitOptions.RemoveEmptyEntries).FirstOrDefault() ?? "";
             int eq = first.IndexOf('=');
             if (eq >= 0) first = first.Substring(eq + 1);
+            int scheme = first.IndexOf("://", StringComparison.Ordinal);
+            if (scheme >= 0) first = first.Substring(scheme + 3);
+            first = first.TrimEnd('/');
             int colon = first.LastIndexOf(':');
+            if (colon <= 0 || !int.TryParse(first.Substring(colon + 1), NumberStyles.None, CultureInfo.InvariantCulture, out port)) return false;
+            host = first.Substring(0, colon).Trim('[', ']');
+            return port > 0 && port < 65536 && host.Length > 0;
+        }
+
+        static bool ProxyAlive(string server)
+        {
+            string host;
             int port;
-            if (colon <= 0 || !int.TryParse(first.Substring(colon + 1), out port)) return true;
+            if (!ProxyAddress(server, out host, out port)) return true;
             try
             {
-                var ips = Dns.GetHostAddresses(first.Substring(0, colon));
+                var ips = Dns.GetHostAddresses(host);
                 return ips.Any(ip => !double.IsNaN(Prober.Handshake(ip, port, 1500)));
             }
             catch { return false; }
@@ -2598,6 +3036,9 @@ namespace DriveUp
         /// <summary>The link dropped often enough this week to count (a laptop moves between networks: more for it).</summary>
         public bool DropTrouble { get { return Drops.Count >= (Pc != null && Pc.Laptop ? 5 : 3); } }
 
+        /// <summary>Online over a cable: Wi-Fi is not what this PC depends on.</summary>
+        public bool WiredOnline { get { return Physical != null && Physical.Kind == LinkKind.Ethernet && (Online || Proxied); } }
+
         /// <summary>Signs of a wired link in trouble: loss or jitter to the router, broken packets.</summary>
         public bool WiredTrouble
         {
@@ -2605,7 +3046,7 @@ namespace DriveUp
             {
                 if (Physical == null || Physical.Kind != LinkKind.Ethernet) return false;
                 if (DropTrouble) return true;
-                if (Gateway != null && Gateway.Received > 0 && (Gateway.Loss >= 1 || Gateway.Jitter > 2 || Gateway.Pct(95) > 10)) return true;
+                if (Gateway != null && Gateway.Received > 0 && (Gateway.Loses(1) || Gateway.Jitter > 2 || Gateway.Pct(95) > 10)) return true;
                 var d = NicCounters.Delta(NicLoadFrom, NicLoadTo);
                 return d != null && d.Errors >= 10 && d.ErrorPct >= 0.01;
             }
@@ -2618,18 +3059,17 @@ namespace DriveUp
             {
                 if (Physical == null || Physical.Kind != LinkKind.WiFi) return false;
                 if (DropTrouble) return true;
-                if (Gateway != null && Gateway.Received > 0 && (Gateway.Loss >= 1 || Gateway.Jitter > 10 || Gateway.Pct(95) > 60)) return true;
-                return Quiet != null && Quiet.Received > 0 && (Quiet.Loss >= 0.5 || Quiet.Spikes().Count > 6);
+                if (Gateway != null && Gateway.Received > 0 && (Gateway.Loses(1) || Gateway.Jitter > 10 || Gateway.Pct(95) > 60)) return true;
+                return Quiet != null && Quiet.Received > 0 && (Quiet.Loses(0.5) || Quiet.Spikes().Count > 6);
             }
         }
 
-        /// <summary>The delay grows a lot under load (grade C or worse).</summary>
+        /// <summary>The delay grows a lot while something downloads (grade C or worse): what Windows' own downloads do too.</summary>
         public bool Bloated
         {
             get
             {
-                return (!double.IsNaN(BloatDown) && BloatDown >= 60) || (!double.IsNaN(BloatUp) && BloatUp >= 60) ||
-                       (!double.IsNaN(PeakDown) && PeakDown >= 200) || (!double.IsNaN(PeakUp) && PeakUp >= 200);
+                return (!double.IsNaN(BloatDown) && BloatDown >= 60) || (!double.IsNaN(PeakDown) && PeakDown >= 200);
             }
         }
     }
@@ -2643,6 +3083,12 @@ namespace DriveUp
             void GetCost(out uint cost, IntPtr destIPAddr);
         }
 
+        /// <summary>
+        /// NLM_CONNECTION_COST: UNRESTRICTED 1, FIXED 2, VARIABLE 4 with flags OVERDATALIMIT 0x10000 and ROAMING 0x40000,
+        /// which count even on an "unrestricted" plan. 0 = unknown.
+        /// </summary>
+        public static bool IsMetered(uint cost) { return cost != 0 && ((cost & 0x1) == 0 || (cost & 0x50000) != 0); }
+
         public static bool Metered()
         {
             try
@@ -2653,8 +3099,7 @@ namespace DriveUp
                 {
                     uint cost;
                     mgr.GetCost(out cost, IntPtr.Zero);
-                    // NLM_CONNECTION_COST_UNRESTRICTED = 1; FIXED / VARIABLE / over the limit / roaming are metered.
-                    return (cost & 0x1) == 0 && cost != 0;
+                    return IsMetered(cost);
                 }
                 finally { Marshal.ReleaseComObject(mgr); }
             }

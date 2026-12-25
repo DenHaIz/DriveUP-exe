@@ -18,6 +18,9 @@ namespace DriveUp
             Path.GetFileNameWithoutExtension(Application.ExecutablePath).EndsWith(".dev", StringComparison.OrdinalIgnoreCase)
                 ? "DriveUP.Dev" : "DriveUP";
 
+        /// <summary>A mark on the main window, for a second start to find it by.</summary>
+        public static readonly string WindowMark = Instance + ".Window";
+
         /// <summary>The saved settings' lock, the same for every session and for the release and test builds.</summary>
         const string StoreMutex = @"Global\DriveUP.SettingsStore";
 
@@ -57,10 +60,17 @@ namespace DriveUp
             int tab = 0;
             foreach (string a in args)
                 if (a.StartsWith("/tab:", StringComparison.OrdinalIgnoreCase)) int.TryParse(a.Substring(5), out tab);
-            var paths = args.Where(a => !a.StartsWith("/") && (File.Exists(a) || Directory.Exists(a))).Select(Path.GetFullPath).ToArray();
+            var paths = args.Where(a => !a.StartsWith("/")).Select(UserShell.Unmapped).Where(a => File.Exists(a) || Directory.Exists(a)).Select(Path.GetFullPath).ToArray();
 
+            // A failure on a background thread ends the program: it says why instead of just disappearing.
+            AppDomain.CurrentDomain.UnhandledException += (s, e) =>
+            {
+                var ex = e.ExceptionObject as Exception;
+                if (ex != null) MessageBox.Show(ex.Message + "\n\n" + ex.GetType().Name + ": " + (ex.StackTrace ?? "").Split('\n')[0].Trim(), "DriveUP", MessageBoxButtons.OK, MessageBoxIcon.Error);
+            };
             Settings.Load();
             L.Init();
+            ProxyLogin.Install();
             // DriveUP.exe /restore: puts every changed setting back without opening the window
             // (for when something went wrong and the tab is out of reach).
             if (args.Any(a => a.Equals("/restore", StringComparison.OrdinalIgnoreCase)))
@@ -76,6 +86,8 @@ namespace DriveUp
                             "DriveUP", MessageBoxButtons.OK, MessageBoxIcon.Information);
                         return 1;
                     }
+                    // A network card a killed run left switched off comes back on first.
+                    try { if (SafePath.Elevated) NicRestart.Recover(); } catch { }
                     return Tuner.ReturnAll();
                 }
             }
@@ -110,16 +122,36 @@ namespace DriveUp
                 Application.EnableVisualStyles();
                 Application.SetCompatibleTextRenderingDefault(false);
                 Application.SetUnhandledExceptionMode(UnhandledExceptionMode.CatchException);
-                Application.ThreadException += (s, e) => ThemedDialog.Info(null, L.T("Ошибка", "Error"), e.Exception.Message, true);
+                MainForm form = null;
+                bool telling = false;
+                Application.ThreadException += (s, e) =>
+                {
+                    // One at a time: an error in painting would open a window on every frame.
+                    if (telling) return;
+                    telling = true;
+                    try { ThemedDialog.Info(form != null && form.IsHandleCreated && !form.IsDisposed ? form : null, L.T("Ошибка", "Error"), e.Exception.Message, true); }
+                    catch (InvalidOperationException) { }   // (no desktop to show it on: a service or a remote shell)
+                    finally { telling = false; }
+                };
 
                 float scale;
                 using (var g = Graphics.FromHwnd(IntPtr.Zero)) scale = g.DpiX / 96f;
                 Theme.Init(scale);
 
-                new System.Threading.Thread(SafePath.CleanStale) { IsBackground = true, Priority = System.Threading.ThreadPriority.BelowNormal }.Start();
-                var form = new MainForm();
+                new System.Threading.Thread(() =>
+                {
+                    // A network card a killed run left switched off comes back on first of all.
+                    try { if (SafePath.Elevated) NicRestart.Recover(); } catch { }
+                    SafePath.CleanStale();
+                    Settings.CleanTestFiles();
+                }) { IsBackground = true, Priority = System.Threading.ThreadPriority.BelowNormal }.Start();
+                System.Threading.ThreadPool.QueueUserWorkItem(_ => Composer.Warm());
+                // While the window is being built, the code its first pictures need.
+                Ahead.Compile(typeof(UpdateRing), typeof(TabBar), typeof(TaskBar), typeof(StatusLine), typeof(Signs), typeof(FlatButton), typeof(Transition), typeof(Composer), typeof(TuneList), typeof(TuneContents), typeof(TunePage));
+                form = new MainForm();
                 if (tab >= 1 && tab <= 5) form.StartTab = tab - 1;
                 if (paths.Length > 0) form.StartPaths = paths;
+                FullText.Start();
                 Application.Run(form);
                 GC.KeepAlive(store);   // held for as long as the window is open
                 store.Dispose();
@@ -130,22 +162,32 @@ namespace DriveUp
         /// <summary>Gives the running copy the paths this start was asked to open (it shows them on the Install tab).</summary>
         static void SendPaths(string[] paths)
         {
-            var me = System.Diagnostics.Process.GetCurrentProcess();
-            foreach (var p in System.Diagnostics.Process.GetProcessesByName(me.ProcessName))
+            IntPtr window = IntPtr.Zero, res = IntPtr.Zero;
+            // The running copy may still be opening its window.
+            for (int i = 0; i < 20 && window == IntPtr.Zero; i++)
             {
-                if (p.Id == me.Id || p.MainWindowHandle == IntPtr.Zero) continue;
+                if (i > 0) Thread.Sleep(250);
+                EnumWindows((h, p) => { if (GetProp(h, WindowMark) == IntPtr.Zero) return true; window = h; return false; }, IntPtr.Zero);
+            }
+            if (window != IntPtr.Zero)
+            {
                 string text = string.Join("\n", paths);
                 IntPtr mem = Marshal.StringToHGlobalUni(text);
                 try
                 {
                     var cds = new COPYDATASTRUCT { dwData = (IntPtr)PathsTag, cbData = (text.Length + 1) * 2, lpData = mem };
                     // Not for ever: a running copy that hangs (or sits in a modal loop) must not hang this start too.
-                    IntPtr res;
-                    SendMessageTimeout(p.MainWindowHandle, 0x4A /* WM_COPYDATA */, IntPtr.Zero, ref cds, 0x0002 /* SMTO_ABORTIFHUNG */, 10000, out res);
+                    SendMessageTimeout(window, 0x4A /* WM_COPYDATA */, IntPtr.Zero, ref cds, 0x0002 /* SMTO_ABORTIFHUNG */, 10000, out res);
                 }
                 finally { Marshal.FreeHGlobal(mem); }
-                return;
+                if (res != IntPtr.Zero) return;
             }
+            MessageBox.Show(L.T("DriveUP уже открыт, но не отвечает. Добавьте файлы в его окне на вкладке «Установка».", "DriveUP is already open but does not answer. Add the files in its window, on the Install tab."),
+                "DriveUP", MessageBoxButtons.OK, MessageBoxIcon.Information);
         }
+
+        delegate bool WindowVisitor(IntPtr window, IntPtr param);
+        [DllImport("user32.dll")] static extern bool EnumWindows(WindowVisitor visit, IntPtr param);
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern IntPtr GetProp(IntPtr window, string name);
     }
 }

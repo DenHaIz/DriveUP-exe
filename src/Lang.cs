@@ -5,7 +5,7 @@ namespace DriveUp
 {
     /// <summary>
     /// UI language (Russian / English). Strings are written as pairs right where they are used:
-    /// L.T("Обновить", "Update"). The choice is remembered in DriveUP.ini; the first run
+    /// L.T("Обновить", "Update"). The choice is remembered (Settings); the first run
     /// follows the Windows display language.
     /// </summary>
     static class L
@@ -79,6 +79,9 @@ namespace DriveUp
             return ru5;
         }
 
+        /// <summary>Numbers, dates and times as the interface language writes them, whatever Windows' own is.</summary>
+        public static CultureInfo Culture { get { return En ? CultureInfo.GetCultureInfo("en-US") : CultureInfo.GetCultureInfo("ru-RU"); } }
+
         /// <summary>Short date in the interface language.</summary>
         public static string Date(DateTime d)
         {
@@ -98,13 +101,13 @@ namespace DriveUp
         public static string Size(long bytes)
         {
             var ci = En ? CultureInfo.InvariantCulture : CultureInfo.GetCultureInfo("ru-RU");
-            if (bytes < 1024) return bytes + (En ? " B" : " Б");
+            if (bytes < 1024) return bytes + (En ? "\u00A0B" : "\u00A0Б");
             double v = bytes / 1024.0;
             string[] units = En ? new[] { "KB", "MB", "GB", "TB" } : new[] { "КБ", "МБ", "ГБ", "ТБ" };
             int u = 0;
             while (v >= 1024 && u < units.Length - 1) { v /= 1024; u++; }
             string fmt = v >= 100 || u == 0 ? "0" : (v >= 10 ? "0.#" : "0.##");
-            return v.ToString(fmt, ci) + " " + units[u];
+            return v.ToString(fmt, ci) + "\u00A0" + units[u];
         }
     }
 }

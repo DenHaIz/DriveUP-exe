@@ -2,11 +2,12 @@ using System;
 using System.Collections.Generic;
 using System.Drawing;
 using System.Drawing.Drawing2D;
+using System.Linq;
 using System.Windows.Forms;
 
 namespace DriveUp
 {
-    /// <summary>Rounded surface panel (8 px corners, 1 px border); children sit on the Surface color.</summary>
+    /// <summary>Rounded surface panel (10 px corners, no frame); children sit on the Surface color.</summary>
     class Card : BufferedPanel, IScalable
     {
         public string Title = "";
@@ -23,7 +24,7 @@ namespace DriveUp
         public Card()
         {
             Padding = new Padding(Theme.S(1));
-            // The rounded corners and the border depend on the size: a partial repaint left old lines behind.
+            // The rounded corners depend on the size: a partial repaint left old ones behind.
             SetStyle(ControlStyles.ResizeRedraw, true);
         }
 
@@ -37,8 +38,8 @@ namespace DriveUp
         {
             var p = Theme.Current;
             var g = e.Graphics;
-            // The body and the border cover everything but the corners: only those get the parent's colour.
-            int c = Theme.S(8) + 1;
+            // The body covers everything but the corners: only those get the parent's colour.
+            int c = Theme.S(10) + 1;
             using (var b = new SolidBrush(Parent != null ? Parent.BackColor : p.Bg))
             {
                 g.FillRectangle(b, 0, 0, c, c);
@@ -48,8 +49,7 @@ namespace DriveUp
             }
             g.SmoothingMode = SmoothingMode.AntiAlias;
             var r = new RectangleF(0.5f, 0.5f, Width - 1, Height - 1);
-            Theme.FillRoundFast(g, p.Surface, r, Theme.S(8));
-            Theme.DrawRoundFast(g, p.Border, r, Theme.S(8));
+            Theme.FillRoundFast(g, p.Surface, r, Theme.S(10));
             if (Title.Length > 0 && TitleHeight > 0)
                 TextDraw.DrawText(g, Title, Theme.HeadFont, new Rectangle(Theme.S(18), 0, Width - Theme.S(36), TitleHeight), p.Text,
                     TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding | TextFormatFlags.EndEllipsis);
@@ -57,7 +57,7 @@ namespace DriveUp
     }
 
     /// <summary>A line of text that fades in whenever it changes (footer status, hints).</summary>
-    class StatusText : SkinControl
+    class StatusText : SkinControl, ISettles
     {
         readonly Tweened alpha;
         public Color? ForeOverride;
@@ -69,46 +69,21 @@ namespace DriveUp
             alpha = new Tweened(Invalidate, 1f);
         }
 
-        /// <summary>A new text shows at least this long before the next fade (quick steps would strobe); 0: no wait.</summary>
-        public int MinShowMs;
-        /// <summary>The old text drifts up as it fades and the new one rises into place (the footer's job line).</summary>
-        public bool Slide;
-        double shownAt = -1e9;
-        string pending;
-        bool pendingQueued;
-
         /// <summary>Changes the text: the old one fades out as the new one fades in.</summary>
         public void SetText(string text)
         {
             text = text ?? "";
-            pending = null;
             if (text == Text) return;
             // Only a number changed (a total, a count, a speed): swapped in place; a fade under way carries on to it.
             if (Anim.OnlyNumbersDiffer(text, Text)) { Text = text; Invalidate(); return; }
-            // The last text came only a moment ago: this one waits its turn (a later one replaces it), so a run of
-            // quick steps reads as calm changes rather than flicker.
-            double wait = shownAt + MinShowMs - Anim.Now;
-            if (wait > 0)
-            {
-                pending = text;
-                if (!pendingQueued)
-                {
-                    pendingQueued = true;
-                    Anim.Delay((int)wait + 1, () =>
-                    {
-                        pendingQueued = false;
-                        if (pending != null && !IsDisposed) SetText(pending);
-                    });
-                }
-                return;
-            }
             // Mid-fade the line still mostly shows the old text: keep fading that one out.
             if (alpha.Value >= 0.5f) previous = Text;
             Text = text;
-            shownAt = Anim.Now;
             alpha.Set(0);
-            alpha.To(1, Slide ? 420 : 320);
+            alpha.To(1, 320);
         }
+
+        public void Settle() { alpha.Set(1); }
 
         protected override void OnPaint(PaintEventArgs e)
         {
@@ -116,20 +91,88 @@ namespace DriveUp
             e.Graphics.Clear(pb);
             Color fg = ForeOverride ?? Theme.Current.TextDim;
             float a = alpha.Value;
-            int lift = Slide ? Theme.S(6) : 0;
             // Out, then in: the two texts never overlap.
             if (a < 0.5f && previous.Length > 0)
             {
-                var r = ClientRectangle;
-                r.Offset(0, -(int)Math.Round(lift * Anim.EaseOut(a * 2)));
-                TextDraw.DrawText(e.Graphics, previous, Font, r, Anim.Blend(pb, fg, 1 - a * 2), Flags);
+                TextDraw.DrawText(e.Graphics, previous, Font, ClientRectangle, Anim.Blend(pb, fg, 1 - a * 2), Flags);
             }
             if (a > 0.5f)
             {
-                var r = ClientRectangle;
-                r.Offset(0, (int)Math.Round(lift * (1 - Anim.EaseOut((a - 0.5f) * 2))));
-                TextDraw.DrawText(e.Graphics, Text, Font, r, Anim.Blend(pb, fg, (a - 0.5f) * 2), Flags);
+                TextDraw.DrawText(e.Graphics, Text, Font, ClientRectangle, Anim.Blend(pb, fg, (a - 0.5f) * 2), Flags);
             }
+        }
+    }
+
+    /// <summary>
+    /// The footer's line: what runs now. It must inform without drawing the eye, so what stays the same in it stays
+    /// still ("Downloading 2 of 5 ·"), numbers change in place, and only the rest fades over into the new words, slowly and
+    /// not more often than once in a while; steps that pass quicker are never shown.
+    /// </summary>
+    class StatusLine : SkinControl
+    {
+        /// <summary>Other words come no sooner than this after the last ones (ms).</summary>
+        const int Rest = 1500;
+
+        readonly Tweened turn;
+        string old = "", pending;
+        double changedAt = -1e9;
+        bool waiting;
+
+        public StatusLine() { turn = new Tweened(Invalidate, 1f); }
+
+        /// <summary>at once: another page's line, not another step of the same work.</summary>
+        public void SetText(string text, bool atOnce = false)
+        {
+            text = text ?? "";
+            pending = null;
+            if (text == Text) return;
+            if (Anim.OnlyNumbersDiffer(text, Text)) { Text = text; Invalidate(); return; }
+            double wait = atOnce && turn.Value >= 1 ? 0 : Math.Max(changedAt + (atOnce ? 0 : Rest) - Anim.Now, turn.Value < 1 ? 60 : 0);
+            if (wait > 0)
+            {
+                pending = text;
+                if (waiting) return;
+                waiting = true;
+                Anim.Delay((int)wait + 1, () =>
+                {
+                    waiting = false;
+                    if (pending != null && !IsDisposed) SetText(pending, atOnce);
+                });
+                return;
+            }
+            old = Text;
+            Text = text;
+            changedAt = Anim.Now;
+            turn.Set(0);
+            turn.To(1, old.Length == 0 ? 360 : 620);
+        }
+
+        /// <summary>How many characters at the start are the same words in both (numbers may differ).</summary>
+        static int Same(string a, string b, out int inB)
+        {
+            string[] x = a.Split(' '), y = b.Split(' ');
+            int n = 0, la = 0;
+            inB = 0;
+            while (n < x.Length - 1 && n < y.Length - 1 && (x[n] == y[n] || Anim.OnlyNumbersDiffer(x[n], y[n]))) { la += x[n].Length + 1; inB += y[n].Length + 1; n++; }
+            return la;
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            var g = e.Graphics;
+            Color bg = ParentBg, fg = Theme.Current.TextDim;
+            g.Clear(bg);
+            float t = turn.Value;
+            if (t >= 1) { TextDraw.DrawText(g, Text, Font, ClientRectangle, fg, TextLeft); return; }
+            int inNew, inOld = Same(old, Text, out inNew);
+            string head = Text.Substring(0, inNew);
+            int at = head.Length == 0 ? 0 : MeasureWidth(head + "|", Font) - MeasureWidth("|", Font);
+            if (at > Width - Theme.S(60)) { at = 0; inNew = inOld = 0; head = ""; }
+            if (head.Length > 0) TextDraw.DrawText(g, head, Font, new Rectangle(0, 0, at + Theme.S(4), Height), fg, TextLeft & ~TextFormatFlags.EndEllipsis);
+            var rest = new Rectangle(at, 0, Width - at, Height);
+            // The old goes in the first third, the new takes its time.
+            if (t < 0.36f) TextDraw.DrawText(g, old.Substring(inOld), Font, rest, Anim.Blend(fg, bg, Anim.SineInOut(t / 0.36f)), TextLeft);
+            else TextDraw.DrawText(g, Text.Substring(inNew), Font, rest, Anim.Blend(bg, fg, Anim.SineInOut((t - 0.36f) / 0.64f)), TextLeft);
         }
     }
 
@@ -173,54 +216,6 @@ namespace DriveUp
                 }
             }
             g.SmoothingMode = old;
-        }
-    }
-
-    /// <summary>
-    /// Icon glyphs drawn as shapes: centred on their actual ink (a glyph's text box is not centred
-    /// on its drawing), scaled to a given size and made heavier by an outline of the same colour.
-    /// Segoe MDL2 has a single thin weight, which looked faint inside the category tiles.
-    /// </summary>
-    static class GlyphShape
-    {
-        // Shapes centred on (0,0), keyed by glyph and size.
-        static readonly Dictionary<string, GraphicsPath> cache = new Dictionary<string, GraphicsPath>();
-
-        static GraphicsPath Get(string glyph, float ink)
-        {
-            string key = glyph + "|" + Math.Round(ink * 4);
-            GraphicsPath path;
-            if (cache.TryGetValue(key, out path)) return path;
-            path = new GraphicsPath(FillMode.Winding);
-            using (var family = new FontFamily("Segoe MDL2 Assets"))
-                path.AddString(glyph, family, 0, 100f, PointF.Empty, StringFormat.GenericTypographic);
-            var b = path.GetBounds();
-            if (b.Width > 0 && b.Height > 0)
-                using (var m = new Matrix())
-                {
-                    float k = ink / Math.Max(b.Width, b.Height);
-                    m.Scale(k, k);
-                    m.Translate(-(b.X + b.Width / 2), -(b.Y + b.Height / 2));
-                    path.Transform(m);
-                }
-            cache[key] = path;
-            return path;
-        }
-
-        /// <summary>Draws the glyph so its drawing fits a square of size ink centred on c; weight thickens the lines.</summary>
-        public static void Draw(Graphics g, string glyph, PointF c, float ink, Color color, float weight)
-        {
-            if (!Theme.HasGlyphs || string.IsNullOrEmpty(glyph)) return;
-            var path = Get(glyph, ink);
-            var state = g.Save();
-            g.SmoothingMode = SmoothingMode.AntiAlias;
-            g.PixelOffsetMode = PixelOffsetMode.HighQuality;
-            g.TranslateTransform(c.X, c.Y);
-            using (var b = new SolidBrush(color)) g.FillPath(b, path);
-            if (weight > 0)
-                using (var pen = new Pen(color, weight) { LineJoin = LineJoin.Round })
-                    g.DrawPath(pen, path);
-            g.Restore(state);
         }
     }
 
@@ -355,7 +350,7 @@ namespace DriveUp
     /// Expandable list of groups with check boxes and sizes (the "what to clean" list). Custom
     /// painted: expanding, checking, hovering, sizes arriving and scrolling are all animated.
     /// </summary>
-    class CategoryList : SkinControl
+    class CategoryList : SkinControl, IAccessParts
     {
         public readonly List<CatGroup> Groups = new List<CatGroup>();
         public event EventHandler CheckedChanged;
@@ -371,8 +366,41 @@ namespace DriveUp
         int dragStartY;
         float dragStartScroll;
 
-        int GroupH { get { return S(58); } }
-        int ItemH { get { return S(38); } }
+        /// <summary>How much air the rows have: 1 all of it, 0 the least (<see cref="Fit"/>).</summary>
+        readonly Tweened air;
+        int Air(int normal, int least) { return S(least) + (int)Math.Round((S(normal) - S(least)) * air.Value); }
+
+        int GroupH { get { return Air(58, 50); } }
+        /// <summary>A narrow list: a row's note goes under its name instead of being cut beside it.</summary>
+        bool Stacked { get { return Width < Math.Max(S(620), Math.Min(S(900), widest)); } }
+        /// <summary>What the longest row takes with its note beside its name.</summary>
+        int widest;
+
+        void MeasureRows()
+        {
+            widest = 0;
+            foreach (var i in Groups.SelectMany(g => g.Items))
+            {
+                string note = i.Note != null ? i.Note() ?? "" : "";
+                if (note.Length == 0) continue;
+                int end = i.Act != null ? (int)(Width - ActRect(i, 0, Width).X) + S(8) : MeasureWidth(i.Badge ?? SizeText(i.Size), Font) + S(44);
+                widest = Math.Max(widest, S(82) + MeasureWidth(i.Name(), Font) + S(10) + (i.Pick && i.Open != null ? S(22) : 0) + (i.Warn ? S(15) : 0) +
+                    MeasureWidth(note, Theme.SmallFont) + S(24) + end);
+            }
+        }
+
+        protected override void OnFontChanged(EventArgs e) { base.OnFontChanged(e); MeasureRows(); }
+
+        int ItemH { get { return Stacked ? Air(50, 44) : Air(38, 32); } }
+
+        /// <summary>A list only a little longer than its place gives up some air, and needs no scrolling. (Groups count as they will stand.)</summary>
+        void Fit(bool glide)
+        {
+            int open = Groups.Where(g => g.Expanded).Sum(g => g.Items.Count);
+            float all = Groups.Count * S(58) + open * S(Stacked ? 50 : 38) + S(4), least = Groups.Count * S(50) + open * S(Stacked ? 44 : 32) + S(4), to = 1;
+            if (Groups.Count > 0 && Height > S(80) && all > Height && least <= Height) to = Math.Max(0, (Height - least) / Math.Max(1, all - least) - 0.05f);
+            if (glide) air.To(to, 320); else air.Set(to);
+        }
 
         bool loading;
         readonly object shimmerKey = new object();
@@ -399,18 +427,153 @@ namespace DriveUp
         public CategoryList()
         {
             barHover = new Tweened(Invalidate);
+            air = new Tweened(() => { ClampScroll(); Invalidate(); }, 1f);
             Cursor = Cursors.Hand;
+            UseKeyboard();
+        }
+
+        // ---------- keyboard and screen readers ----------
+
+        /// <summary>The group or item the keyboard is on.</summary>
+        object keyObj;
+
+        /// <summary>Everything the arrows reach: groups and the items of open ones.</summary>
+        List<object> Reachable()
+        {
+            var all = new List<object>();
+            foreach (var g in Groups)
+            {
+                all.Add(g);
+                if (g.Expanded) foreach (var i in g.Items) all.Add(i);
+            }
+            return all;
+        }
+
+        /// <summary>Where a group or an item is in the whole list (not scrolled).</summary>
+        RectangleF Place(object o)
+        {
+            float y = 0;
+            foreach (var g in Groups)
+            {
+                if (g == o) return new RectangleF(0, y, Width - S(10), GroupH);
+                y += GroupH;
+                float ex = Get(expand, g);
+                int idx = g.Items.IndexOf(o as CatItem);
+                if (idx >= 0) return new RectangleF(0, y + idx * ItemH, Width - S(10), ItemH);
+                y += g.Items.Count * ItemH * ex;
+            }
+            return RectangleF.Empty;
+        }
+
+        protected override bool IsInputKey(Keys key)
+        {
+            return key == Keys.Up || key == Keys.Down || key == Keys.Left || key == Keys.Right || base.IsInputKey(key);
+        }
+
+        protected override void OnGotFocus(EventArgs e)
+        {
+            base.OnGotFocus(e);
+            if (keyObj == null || !Reachable().Contains(keyObj)) keyObj = Groups.Count > 0 ? Groups[0] : null;
+        }
+
+        /// <summary>Arrows move; Right and Left open and close a group; Space ticks (or opens a link); Enter opens a group or a link, or presses the row's button.</summary>
+        protected override void OnKeyDown(KeyEventArgs e)
+        {
+            var all = Reachable();
+            if (all.Count == 0 || e.Modifiers != Keys.None) { base.OnKeyDown(e); return; }
+            if (!all.Contains(keyObj))
+            {
+                // The list has changed under the keyboard: the first key only shows where it is now.
+                keyObj = all[0];
+                e.Handled = e.SuppressKeyPress = true;
+                Invalidate();
+                return;
+            }
+            int at = all.IndexOf(keyObj), to = -1;
+            var g = all[at] as CatGroup;
+            var item = all[at] as CatItem;
+            switch (e.KeyCode)
+            {
+                case Keys.Down: to = at + 1; break;
+                case Keys.Up: to = at - 1; break;
+                case Keys.PageDown: to = at + 6; break;
+                case Keys.PageUp: to = at - 6; break;
+                case Keys.Home: to = 0; break;
+                case Keys.End: to = all.Count - 1; break;
+                case Keys.Right: if (g != null && !g.Expanded) Act(Part.GroupBody, g, false); break;
+                case Keys.Left:
+                    if (item != null) to = all.IndexOf(Groups.Find(x => x.Items.Contains(item)));
+                    else if (g.Expanded) Act(Part.GroupBody, g, false);
+                    break;
+                case Keys.Space: if (!KeyRepeats) Act(g != null ? Part.GroupCheck : Part.Item, all[at], item != null && item.Pick); break;
+                case Keys.Enter: if (!KeyRepeats) Act(g != null ? Part.GroupBody : item.Act != null ? Part.Act : Part.Item, all[at], false); break;
+                default: base.OnKeyDown(e); return;
+            }
+            e.Handled = e.SuppressKeyPress = true;
+            if (to != -1 || !Reachable().Contains(keyObj))
+            {
+                keyObj = all[Math.Max(0, Math.Min(all.Count - 1, to == -1 ? at : to))];
+                var r = Place(keyObj);
+                if (r.Top < scrollTarget) ScrollTo(r.Top);
+                else if (r.Bottom > scrollTarget + Height) ScrollTo(r.Bottom - Height);
+                AccessibilityNotifyClients(AccessibleEvents.Focus, all.IndexOf(keyObj));
+            }
+            Invalidate();
+        }
+
+        public override AccessibleRole AccessRole { get { return AccessibleRole.Outline; } }
+        public override string AccessName { get { return Groups.Count == 0 ? EmptyText : ""; } }
+        public int PartCount { get { return Reachable().Count; } }
+        public int PartFocused { get { return Reachable().IndexOf(keyObj); } }
+        public AccessibleRole PartRole(int i)
+        {
+            var item = Reachable()[i] as CatItem;
+            return item == null ? AccessibleRole.OutlineItem : item.Tickable ? AccessibleRole.CheckButton : AccessibleRole.Link;
+        }
+
+        public string PartName(int i)
+        {
+            object o = Reachable()[i];
+            var g = o as CatGroup;
+            if (g != null) return g.Name() + ", " + g.Desc();
+            var item = (CatItem)o;
+            string note = item.Note != null ? item.Note() : "";
+            return item.Name() + (string.IsNullOrEmpty(note) ? "" : ", " + note) + (string.IsNullOrEmpty(item.Badge) ? "" : ", " + item.Badge);
+        }
+
+        public Rectangle PartRect(int i)
+        {
+            var r = Place(Reachable()[i]);
+            r.Y -= scroll;
+            return r.Bottom <= 0 || r.Top >= Height ? Rectangle.Empty : Rectangle.Round(r);
+        }
+
+        public AccessibleStates PartState(int i)
+        {
+            object o = Reachable()[i];
+            var g = o as CatGroup;
+            if (g != null) return g.Expanded ? AccessibleStates.Expanded : AccessibleStates.Collapsed;
+            return ((CatItem)o).Checked ? AccessibleStates.Checked : AccessibleStates.None;
+        }
+
+        public void PartDo(int i)
+        {
+            object o = Reachable()[i];
+            var item = o as CatItem;
+            Act(item == null ? Part.GroupBody : Part.Item, o, item != null && item.Pick);
         }
 
         public void SetGroups(IEnumerable<CatGroup> groups)
         {
             Groups.Clear();
             Groups.AddRange(groups);
+            MeasureRows();
             hover.Clear();
             check.Clear();
             expand.Clear();
             hoverObj = null;
             hoverAct = null;
+            keyObj = null;
             foreach (var g in Groups)
             {
                 expand[g] = g.Expanded ? 1 : 0;
@@ -418,6 +581,7 @@ namespace DriveUp
             }
             scroll = scrollTarget = 0;
             loading = false;
+            Fit(false);
             Invalidate();
         }
 
@@ -432,7 +596,6 @@ namespace DriveUp
             float from;
             if (!check.TryGetValue(i, out from)) from = 0;
             float to = i.Checked ? 1 : 0;
-            if (Math.Abs(from - to) < 0.001f) return;
             var it = i;
             Anim.Run(Tuple.Create(this, (object)it, "c"), to > from ? 260 : 160, t => { check[it] = from + (to - from) * t; Invalidate(); });
         }
@@ -493,6 +656,8 @@ namespace DriveUp
 
         float MaxScroll { get { return Math.Max(0, ContentHeight - Height); } }
 
+        protected override void OnResize(EventArgs e) { base.OnResize(e); Fit(false); ClampScroll(); }
+
         void ClampScroll()
         {
             float max = MaxScroll;
@@ -503,8 +668,30 @@ namespace DriveUp
         void ScrollTo(float target)
         {
             scrollTarget = Math.Max(0, Math.Min(MaxScroll, target));
-            Anim.Follow(scrollKey, () => scroll, v => { scroll = v; Invalidate(); }, () => scrollTarget);
+            if (Math.Abs(scrollTarget - scroll) < 0.5f) return;
+            // Rows slide away from under a resting pointer: none is lit on the way, the one it ends on is.
+            SetHover(null);
+            SetHoverAct(null);
+            Anim.Follow(scrollKey, () => scroll, v =>
+            {
+                scroll = v;
+                Invalidate();
+                if (Math.Abs(v - scrollTarget) < 0.01f) HoverAgain();
+            }, () => scrollTarget);
         }
+
+        /// <summary>The rows moved, not the pointer: lights what is under it now.</summary>
+        void HoverAgain()
+        {
+            if (!pointerIn || dragging || !IsHandleCreated || !Visible) return;
+            var pt = PointToClient(Cursor.Position);
+            object o = null;
+            var part = ClientRectangle.Contains(pt) && pt.X < Width - S(12) ? HitTest(pt, out o) : Part.None;
+            SetHover(o);
+            SetHoverAct(part == Part.Act ? o : null);
+        }
+
+        bool pointerIn;
 
         protected override void OnMouseWheel(MouseEventArgs e)
         {
@@ -550,7 +737,7 @@ namespace DriveUp
         {
             float bw = Math.Max(Math.Max(MeasureWidth(item.Badge ?? "", Font), item.HoverBadge != null ? MeasureWidth(item.HoverBadge, Font) : 0),
                                 item.BadgeTemplate != null ? MeasureWidth(item.BadgeTemplate, Font) : 0) + S(24);
-            return new RectangleF(w - S(32) - bw, y + S(6), bw, ItemH - S(12));
+            return new RectangleF(w - S(32) - bw, y + (ItemH - S(26)) / 2, bw, S(26));
         }
 
         object hoverAct;
@@ -583,6 +770,7 @@ namespace DriveUp
         protected override void OnMouseMove(MouseEventArgs e)
         {
             base.OnMouseMove(e);
+            pointerIn = true;
             if (dragging)
             {
                 var tr = ThumbRect();
@@ -607,6 +795,7 @@ namespace DriveUp
         protected override void OnMouseLeave(EventArgs e)
         {
             base.OnMouseLeave(e);
+            pointerIn = false;
             SetHover(null);
             SetHoverAct(null);
             if (!dragging) barHover.To(0, 260);
@@ -631,6 +820,14 @@ namespace DriveUp
             }
             object o;
             var part = HitTest(e.Location, out o);
+            if (o != null) keyObj = o;
+            if (CanSelect && !Focused) Focus();
+            Act(part, o, e.X < S(78));
+        }
+
+        /// <summary>A click (or a key) on a part of the list; onCheck: on the check box of a row that can also be opened.</summary>
+        void Act(Part part, object o, bool onCheck)
+        {
             var g = o as CatGroup;
             var item = o as CatItem;
             if (part == Part.Act && item != null)
@@ -639,7 +836,7 @@ namespace DriveUp
                 return;
             }
             // A link row that can be ticked: its check box ticks it, the rest of the row opens.
-            if (part == Part.Item && item != null && item.Open != null && !(item.Pick && e.X < S(78)))
+            if (part == Part.Item && item != null && item.Open != null && !(item.Pick && onCheck))
             {
                 item.Open();
                 return;
@@ -657,6 +854,7 @@ namespace DriveUp
             {
                 g.Expanded = !g.Expanded;
                 Animate(expand, g, "e", g.Expanded ? 1 : 0, 320, Anim.EaseInOut);
+                Fit(true);
                 if (g.Expanded)
                 {
                     // Bring the opened group into view once it has grown.
@@ -688,6 +886,15 @@ namespace DriveUp
             }
         }
 
+        /// <summary>A dialog came up in the middle of a drag: there will be no button-up.</summary>
+        protected override void OnMouseCaptureChanged(EventArgs e)
+        {
+            base.OnMouseCaptureChanged(e);
+            if (!dragging || Capture) return;
+            dragging = false;
+            Invalidate();
+        }
+
         // ---------- painting ----------
 
         protected override void OnPaint(PaintEventArgs e)
@@ -699,14 +906,12 @@ namespace DriveUp
             if (Groups.Count == 0)
             {
                 if (loading) PaintSkeleton(g, bg);
-                else if (EmptyGlyph.Length > 0 && Theme.HasGlyphs)
+                else if (EmptyGlyph.Length > 0)
                 {
-                    // Accent tile with the glyph, the text under it, both in the middle of the list.
-                    int tile = S(64), top = (Height - tile - S(16) - S(40)) / 2;
+                    // The glyph with the text under it, both in the middle of the list.
+                    int tile = S(48), top = (Height - tile - S(16) - S(40)) / 2;
                     g.SmoothingMode = SmoothingMode.AntiAlias;
-                    var box = new RectangleF((Width - tile) / 2f, top, tile, tile);
-                    Theme.FillRound(g, Anim.Blend(p.SurfaceAlt, p.Accent, 0.16f), box, S(16));
-                    GlyphShape.Draw(g, EmptyGlyph, new PointF(box.X + tile / 2f, box.Y + tile / 2f), S(28), p.Accent, Math.Max(0.8f, S(1) * 1.1f));
+                    Signs.Draw(g, EmptyGlyph, new PointF(Width / 2f, top + tile / 2f), S(Signs.Empty), p.TextDim);
                     TextDraw.DrawText(g, EmptyText, Font, new Rectangle(S(16), top + tile + S(16), Width - S(32), S(40)), p.TextDim,
                         TextFormatFlags.HorizontalCenter | TextFormatFlags.Top | TextFormatFlags.WordBreak | TextFormatFlags.NoPrefix);
                     g.SmoothingMode = SmoothingMode.None;
@@ -731,17 +936,22 @@ namespace DriveUp
                 {
                     var state = g.Save();
                     g.SetClip(new RectangleF(0, y, Width, block));
-                    for (int i = 0; i < grp.Items.Count; i++)
+                    TextDraw.Clipped = ex < 1;
+                    try
                     {
-                        float iy = (float)Math.Round(y + i * ItemH - (1 - ex) * S(10));
-                        if (iy + ItemH < Math.Max(0, clip.Top) || iy > Math.Min(Height, clip.Bottom)) continue;
-                        PaintItem(g, grp.Items[i], iy, w, bg, ex);
+                        for (int i = 0; i < grp.Items.Count; i++)
+                        {
+                            float iy = (float)Math.Round(y + i * ItemH - (1 - ex) * S(10));
+                            if (iy + ItemH < Math.Max(0, clip.Top) || iy > Math.Min(Height, clip.Bottom)) continue;
+                            PaintItem(g, grp.Items[i], iy, w, bg, ex);
+                        }
                     }
+                    finally { TextDraw.Clipped = false; }
                     g.Restore(state);
                 }
                 y += block;
                 if (gi < Groups.Count - 1)
-                    using (var pen = new Pen(p.Border)) g.DrawLine(pen, S(16), (int)y, w - S(6), (int)y);
+                    using (var pen = new Pen(Anim.Blend(bg, p.Border, 0.6f))) g.DrawLine(pen, S(16), (int)y, w - S(6), (int)y);
             }
 
             var tr = ThumbRect();
@@ -760,17 +970,16 @@ namespace DriveUp
             g.SmoothingMode = SmoothingMode.AntiAlias;
             int w = Width - S(10);
             using (var b = Shimmer.Make(Width, bg))
-            using (var pen = new Pen(p.Border))
+            using (var pen = new Pen(Anim.Blend(bg, p.Border, 0.6f)))
             {
                 int y = 0;
                 for (int i = 0; y < Height; i++)
                 {
                     float cy = y + GroupH / 2f;
                     Shimmer.Tile(g, b, new RectangleF(S(18), cy - S(9), S(18), S(18)), S(4));
-                    Shimmer.Tile(g, b, new RectangleF(S(48), cy - S(17), S(34), S(34)), S(8));
-                    float room = Math.Max(S(60), w - S(96) - S(170));
-                    Shimmer.Bar(g, b, new RectangleF(S(96), y + S(14), room * (0.28f + 0.3f * Shimmer.Vary(i, 0)), S(12)));
-                    Shimmer.Bar(g, b, new RectangleF(S(96), y + S(35), room * (0.45f + 0.4f * Shimmer.Vary(i, 1)), S(9)));
+                    float room = Math.Max(S(60), w - S(84) - S(170));
+                    Shimmer.Bar(g, b, new RectangleF(S(48), y + S(14), room * (0.28f + 0.3f * Shimmer.Vary(i, 0)), S(12)));
+                    Shimmer.Bar(g, b, new RectangleF(S(48), y + S(35), room * (0.45f + 0.4f * Shimmer.Vary(i, 1)), S(9)));
                     Shimmer.Bar(g, b, new RectangleF(w - S(40) - S(64), cy - S(6), S(64), S(12)));
                     y += GroupH;
                     if (y < Height) g.DrawLine(pen, S(16), y, w - S(6), y);
@@ -792,6 +1001,7 @@ namespace DriveUp
             if (h > 0.01f)
                 Theme.FillRound(g, Anim.Blend(bg, p.Hover, h * 0.55f), new RectangleF(S(6), y + S(4), w - S(6), GroupH - S(8)), S(6));
             Color rowBg = Anim.Blend(bg, p.Hover, h * 0.55f);
+            if (grp == keyObj && FocusRing) DrawFocus(g, new RectangleF(S(6), y + S(4), w - S(6), GroupH - S(8)), S(6));
 
             // group check box: all / some / none of the enabled items
             int on = 0, total = 0;
@@ -811,23 +1021,20 @@ namespace DriveUp
             if (linkGroup) value = 0.6f;
             else CheckMark.Draw(g, new RectangleF(S(18), y + (GroupH - S(18)) / 2f, S(18), S(18)), partial ? 1 : value, partial, h, total > 0, rowBg);
 
-            // icon tile
-            var tile = new RectangleF(S(48), y + (GroupH - S(36)) / 2f, S(36), S(36));
-            Theme.FillRound(g, Anim.Blend(p.SurfaceAlt, p.Accent, 0.12f + 0.1f * value), tile, S(9));
-            float ink = S(18);
-            GlyphShape.Draw(g, grp.Glyph, new PointF(tile.X + tile.Width / 2, tile.Y + tile.Height / 2), ink,
-                Anim.Blend(p.TextDim, p.Accent, 0.35f + 0.65f * value), Math.Max(0.8f, ink * 0.055f));
-
-            int tx = S(96);
-            int sizeW = S(110);
-            var titleR = new Rectangle(tx, (int)y + S(10), w - tx - sizeW - S(40), S(20));
-            TextDraw.DrawText(g, grp.Name(), Theme.UiBold, titleR, p.Text, TextLeft);
-            TextDraw.DrawText(g, grp.Desc(), Theme.SmallFont, new RectangleF(tx, y + S(30), titleR.Width, S(18)), p.TextDim, TextLeft);
+            // icon
+            Signs.Draw(g, grp.Glyph, new PointF(S(60), y + GroupH / 2f), S(Signs.InTile), p.TextDim);
 
             bool measured = grp.Measured;
             // Download rows: a size only once something with a known size is ticked (vendors rarely tell it).
             bool picks = grp.Items.Exists(i => i.Pick);
             string size = linkGroup || (picks && grp.CheckedSize == 0) ? "" : (measured ? SizeText(grp.CheckedSize) : "…");
+            int tx = S(84);
+            int sizeW = size.Length == 0 ? 0 : MeasureWidth(size, Theme.UiBold) + S(12);
+            float ty = y - (S(58) - GroupH) / 2f;   // (the two lines stay together in the middle)
+            var titleR = new Rectangle(tx, (int)ty + S(10), w - tx - sizeW - S(40), S(20));
+            TextDraw.DrawText(g, grp.Name(), Theme.UiBold, titleR, p.Text, TextLeft);
+            TextDraw.DrawText(g, grp.Desc(), Theme.SmallFont, new RectangleF(tx, ty + S(30), titleR.Width, S(18)), p.TextDim, TextLeft);
+
             TextDraw.DrawText(g, size, Theme.UiBold, new RectangleF(w - sizeW - S(40), y, sizeW, GroupH),
                 on == 0 ? p.TextDim : p.Text, TextFormatFlags.Right | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPadding);
 
@@ -850,43 +1057,47 @@ namespace DriveUp
             if (h > 0.01f)
                 Theme.FillRound(g, Anim.Blend(bg, p.Hover, h * 0.5f), new RectangleF(S(40), y + S(3), w - S(40), ItemH - S(6)), S(6));
             Color rowBg = Anim.Blend(bg, p.Hover, h * 0.5f);
+            if (item == keyObj && FocusRing) DrawFocus(g, new RectangleF(S(40), y + S(3), w - S(40), ItemH - S(6)), S(6));
             Color text = Anim.Blend(bg, p.Text, ex);
 
             if (!item.Tickable)
-                GlyphShape.Draw(g, "\uE8A7", new PointF(S(60), y + ItemH / 2f), S(14),
-                    Anim.Blend(bg, Anim.Blend(p.TextDim, p.Accent, 0.55f + 0.45f * h), ex), Math.Max(0.6f, S(1) * 0.8f));
+                Signs.Draw(g, "@open", new PointF(S(60), y + ItemH / 2f), S(Signs.InText), Anim.Blend(bg, Anim.Blend(p.TextDim, p.Accent, 0.55f + 0.45f * h), ex));
             else
                 CheckMark.Draw(g, new RectangleF(S(52), y + (ItemH - S(16)) / 2f, S(16), S(16)), Get(check, item), false, h, true, rowBg);
             int x = S(82);
             string name = item.Name();
-            int sizeW = S(110);
+            string size = item.Badge ?? SizeText(item.Size);
+            int sizeW = MeasureWidth(size, Font) + S(4);
             RectangleF act = RectangleF.Empty;
             if (item.Act != null)
             {
                 act = ActRect(item, y, w);
-                sizeW = Math.Max(sizeW, (int)(w - act.X) - S(40) + S(8));
+                sizeW = (int)(w - act.X) - S(40) + S(8);
             }
-            int maxName = w - x - sizeW - S(48);
-            TextDraw.DrawText(g, name, Font, new RectangleF(x, y, maxName, ItemH), text, TextLeft);
+            int maxName = w - x - sizeW - S(52);
+            string note = item.Note != null ? item.Note() ?? "" : "";
+            bool under = Stacked && note.Length > 0;
+            float uy = y - (S(50) - ItemH) / 2f, ny = under ? uy + S(5) : y, nh = under ? S(20) : ItemH;
+            if (under)
+                TextDraw.DrawText(g, note, Theme.SmallFont, new RectangleF(x, uy + S(25), maxName, S(19)), Anim.Blend(bg, p.TextDim, ex), TextLeft);
+            TextDraw.DrawText(g, name, Font, new RectangleF(x, ny, maxName, nh), text, TextLeft);
             x += Math.Min(maxName, MeasureWidth(name, Font)) + S(10);
-            if (item.Pick && item.Open != null && x < w - sizeW - S(48))
+            if (item.Pick && item.Open != null && x < w - sizeW - S(52))
             {
                 // The rest of the row opens the driver's page: the link mark says so, brighter under the mouse.
-                GlyphShape.Draw(g, "\uE8A7", new PointF(x + S(6), y + ItemH / 2f), S(12),
-                    Anim.Blend(bg, Anim.Blend(p.TextDim, p.Accent, 0.4f + 0.6f * h), ex * (0.55f + 0.45f * h)), Math.Max(0.6f, S(1) * 0.75f));
+                Signs.Draw(g, "@open", new PointF(x + S(6), ny + nh / 2f), S(Signs.Small), Anim.Blend(bg, Anim.Blend(p.TextDim, p.Accent, 0.4f + 0.6f * h), ex * (0.55f + 0.45f * h)));
                 x += S(12) + S(10);
             }
             if (item.Warn)
             {
                 int d = S(7);
-                using (var b = new SolidBrush(Anim.Blend(bg, p.Warning, ex)))
-                    g.FillEllipse(b, x, y + (ItemH - d) / 2f, d, d);
+                using (var b = new SolidBrush(Anim.Blend(bg, p.Amber, ex)))
+                    g.FillEllipse(b, x, ny + (nh - d) / 2f, d, d);
                 x += d + S(8);
             }
-            string note = item.Note != null ? item.Note() : "";
-            if (!string.IsNullOrEmpty(note) && x < w - sizeW - S(48))
-                TextDraw.DrawText(g, note, Theme.SmallFont, new RectangleF(x, y, w - sizeW - S(48) - x, ItemH),
-                    Anim.Blend(bg, p.TextDim, ex * 0.9f), TextLeft);
+            if (!under && note.Length > 0 && x < w - sizeW - S(52))
+                TextDraw.DrawText(g, note, Theme.SmallFont, new RectangleF(x, y, w - sizeW - S(52) - x, ItemH),
+                    Anim.Blend(bg, p.TextDim, ex), TextLeft);
 
             if (!act.IsEmpty)
             {
@@ -899,14 +1110,14 @@ namespace DriveUp
                     using (var pen = new Pen(Anim.Blend(bg, Anim.Blend(p.Border, p.Accent, 0.55f + 0.45f * ha), ex), Math.Max(1f, S(1))))
                         g.DrawPath(pen, path);
                 }
-                TextDraw.DrawText(g, (item.HoverBadge != null && ha > 0.5f ? item.HoverBadge : item.Badge) ?? "", Font, Rectangle.Round(act), Anim.Blend(bg, Anim.Blend(p.Accent, p.Text, ha * 0.5f), ex),
+                TextDraw.DrawText(g, (item.HoverBadge != null && ha > 0.5f ? item.HoverBadge : item.Badge) ?? "", Font, Rectangle.Round(act), Anim.Blend(bg, Anim.Blend(p.AccentInk, p.Text, ha * 0.5f), ex),
                     TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPadding | TextFormatFlags.NoPrefix);
             }
             else
             {
-                float a = item.Size < 0 ? 0.6f : 1f;
+                float a = item.Size < 0 ? 0.92f : 1f;
                 Color sc = item.Checked ? Anim.Blend(p.TextDim, p.Text, 0.6f) : p.TextDim;
-                TextDraw.DrawText(g, item.Badge ?? SizeText(item.Size), Font, new RectangleF(w - sizeW - S(40), y, sizeW, ItemH),
+                TextDraw.DrawText(g, size, Font, new RectangleF(w - sizeW - S(40), y, sizeW, ItemH),
                     Anim.Blend(bg, sc, a * ex), TextFormatFlags.Right | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPadding);
             }
             g.SmoothingMode = SmoothingMode.None;

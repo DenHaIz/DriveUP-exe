@@ -154,8 +154,9 @@ namespace DriveUp
         public static string CheckSigner(VendorUpdate v, string file, out string signer)
         {
             signer = null;
-            string subject = Runtimes.TrustedSigner(file);
-            if (subject == null) return L.T("у файла нет действительной цифровой подписи", "the file has no valid digital signature");
+            int code;
+            string subject = Runtimes.TrustedSigner(file, out code);
+            if (subject == null) return Runtimes.SignatureProblem(code) ?? L.T("у файла нет действительной цифровой подписи", "the file has no valid digital signature");
             var m = Regex.Match(subject, @"(?:^|,\s*)O=(""[^""]*""|[^,]*)");
             signer = m.Success ? m.Groups[1].Value.Trim('"', ' ') : subject;
             if (!SignerMatches(v.Vendor, subject))
@@ -203,7 +204,7 @@ namespace DriveUp
             }
             catch (Exception ex) { error = NetError.Describe(ex); }
             if (error == null) return file;
-            try { Directory.Delete(dir, true); } catch { }
+            InfFiles.Discard(dir);
             return null;
         }
 
@@ -220,19 +221,16 @@ namespace DriveUp
             bool finished;
             try { finished = Execute(v, file, dir, out code); }
             catch (Exception ex) { error = ex.Message; return false; }
-            var ok = v.OkCodes.Length > 0 ? v.OkCodes : new[] { 0, 3010, 1641 };
+            // The usual "done, restart needed" codes count whatever the feed lists (Lenovo often lists only 0).
+            bool done = code == 3010 || code == 1641 || (v.OkCodes.Length > 0 ? v.OkCodes.Contains(code) : code == 0);
             if (!finished && stop) error = L.T("прервано: установщик завис и был остановлен", "stopped: the installer hung and was ended");
-            else if (!finished)
-            {
-                error = L.T("установщик ещё работает — DriveUP перестал его ждать", "the installer is still running — DriveUP stopped waiting");
-                // Its files must stay while it runs: closing DriveUP does not clean this folder (a later start does).
-                lock (StillRunning) StillRunning.Add(dir);
-            }
-            else if (ok.Contains(code)) reboot = code == 3010 || code == 1641 || (v.Vendor == "Dell" && code == 2);
+            else if (!finished) error = L.T("установщик ещё работает — DriveUP перестал его ждать", "the installer is still running — DriveUP stopped waiting");
+            else if (done) reboot = v.NeedsRestart || code == 3010 || code == 1641 || (v.Vendor == "Dell" && code == 2) ||
+                                 (v.Vendor == "NVIDIA" && code == 1) || (v.Vendor == "Intel" && (code == 2 || code == 14));
+            else if (v.Vendor == "Intel" && code == 13 && v.OkCodes.Contains(14)) error = L.T("нужна перезагрузка — после неё установите драйвер ещё раз", "a restart is needed first — then install the driver again");
             else error = L.T("установщик завершился с кодом ", "the installer ended with code ") + code;
-            // Done with it: the folder goes (a still-running installer keeps its files until DriveUP closes;
-            // a failed one keeps them, so that it can be tried again).
-            if (finished && error == null) try { Directory.Delete(dir, true); } catch { }
+            // The folder stays until DriveUP closes: an installer's first process often ends while one it started still
+            // reads its files from here. Not waited for: some installers leave a program of theirs running for good.
             return error == null;
         }
 
@@ -241,20 +239,32 @@ namespace DriveUp
         {
             code = -1;
             // With its own windows: as long as a person needs, but not for ever (hidden or hung, it would keep DriveUP open).
-            if (v.SilentArgs == null) return Start(file, "", dir, 2 * 3600000, out code);
-            if (v.Vendor != "HP") return Start(file, Expand(v.SilentArgs, dir), dir, 3600000, out code);
+            if (v.SilentArgs == null) return Start(file, "", dir, dir, 2 * 3600000, out code);
+            if (v.Vendor != "HP") return Start(file, Expand(v.SilentArgs, dir), dir, dir, 3600000, out code);
             // HP: unpack the SoftPaq quietly into the protected folder, then run its SilentInstall there
             // (what HP Image Assistant does). The SoftPaq was checked; nobody else can write in that folder.
             var cmd = InnerCommand(v.SilentArgs);
             string unpacked = Path.Combine(dir, "x");
             Directory.CreateDirectory(unpacked);
-            if (!Start(file, "/s /e /f \"" + unpacked + "\"", dir, 900000, out code)) return false;
+            if (!Start(file, "/s /e /f \"" + unpacked + "\"", dir, dir, 900000, out code)) return false;
             if (code != 0) return true;
             string inner = Path.Combine(unpacked, cmd.Item1);
             if (!File.Exists(inner) || SafePath.IsLink(inner))
                 throw new IOException(L.T("в пакете HP нет ", "the HP package has no ") + cmd.Item1);
-            if (inner.EndsWith(".exe", StringComparison.OrdinalIgnoreCase)) return Start(inner, cmd.Item2, unpacked, 3600000, out code);
-            return Start(Path.Combine(Environment.SystemDirectory, "cmd.exe"), "/d /c \"\"" + inner + "\"" + (cmd.Item2.Length > 0 ? " " + cmd.Item2 : "") + "\"", unpacked, 3600000, out code);
+            if (inner.EndsWith(".exe", StringComparison.OrdinalIgnoreCase)) return Start(inner, cmd.Item2, unpacked, dir, 3600000, out code);
+            return Start(Path.Combine(Environment.SystemDirectory, "cmd.exe"), "/d /c \"\"" + inner + "\"" + (cmd.Item2.Length > 0 ? " " + cmd.Item2 : "") + "\"", unpacked, dir, 3600000, out code);
+        }
+
+        /// <summary>
+        /// Points TEMP of a program about to run with administrator rights into the protected folder: installers unpack
+        /// themselves there and run what they unpacked, and in the user's own TEMP any program could swap those files.
+        /// </summary>
+        internal static void PrivateTemp(ProcessStartInfo psi, string dir)
+        {
+            string tmp = Path.Combine(dir, "tmp");
+            Directory.CreateDirectory(tmp);
+            psi.EnvironmentVariables["TEMP"] = tmp;
+            psi.EnvironmentVariables["TMP"] = tmp;
         }
 
         /// <summary>Staging folders of installers DriveUP stopped waiting for: not deleted on close.</summary>
@@ -269,23 +279,41 @@ namespace DriveUp
         public static void ResetStop() { stop = false; }
 
         /// <summary>Starts and waits (timeoutMs &lt; 0: until it ends). False when it is still running after the timeout (it is not
-        /// killed) or when the person stopped the install (then it is ended together with what it started).</summary>
-        static bool Start(string exe, string args, string workDir, int timeoutMs, out int code)
+        /// killed) or when the person stopped the install (then it is ended together with what it started).
+        /// dir: the installer's protected folder.</summary>
+        static bool Start(string exe, string args, string workDir, string dir, int timeoutMs, out int code)
         {
             code = -1;
             if (stop) return false;
             var psi = new ProcessStartInfo(exe, args) { UseShellExecute = false, WorkingDirectory = workDir };
-            using (var p = Process.Start(psi))
+            PrivateTemp(psi, dir);
+            var p = Process.Start(psi);
+            bool left = false;
+            try
             {
                 var until = timeoutMs < 0 ? DateTime.MaxValue : DateTime.UtcNow.AddMilliseconds(timeoutMs);
                 while (!p.WaitForExit(500))
                 {
                     if (stop) { KillTree(p.Id); return false; }
-                    if (DateTime.UtcNow >= until) return false;
+                    if (DateTime.UtcNow >= until) { left = true; Leave(p, dir); return false; }
                 }
                 code = p.ExitCode;
                 return true;
             }
+            finally { if (!left) p.Dispose(); }
+        }
+
+        /// <summary>An installer that outlived its time limit: its files stay and nothing else installs until it ends.</summary>
+        static void Leave(Process p, string dir)
+        {
+            lock (StillRunning) StillRunning.Add(dir);
+            var th = new Thread(() =>
+            {
+                try { using (p) p.WaitForExit(); } catch { }
+                lock (StillRunning) StillRunning.Remove(dir);
+            }) { IsBackground = true, Name = "installer-left" };
+            th.Start();
+            Abandoned.Add(th);
         }
 
         /// <summary>Ends a process and its children (an installer often waits on msiexec or helpers of its own).</summary>

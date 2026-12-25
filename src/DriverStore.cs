@@ -13,7 +13,7 @@ namespace DriveUp
     /// <summary>A third-party driver package in the Windows driver store (oemNN.inf).</summary>
     class DriverPackage : IRowInfo, ICheckRow, ISortable
     {
-        public string Oem = "", Original = "", Key = "", Provider = "", Signer = "", ClassGuid = "", ClassName = "";
+        public string Oem = "", Original = "", Key = "", Provider = "", ClassGuid = "", ClassName = "";
         public DateTime? Date;
         public Version Version;
         public string VersionText = "";
@@ -25,6 +25,8 @@ namespace DriveUp
         public bool IsChecked = true;
         public string Status = "";
         public bool Failed;
+        /// <summary>False for kinds whose use Windows does not show per device (extensions, components, printers).</summary>
+        public bool UseKnown = true;
 
         public string Folder
         {
@@ -37,14 +39,16 @@ namespace DriveUp
             {
                 if (Status.Length > 0) return Status;
                 if (Outdated) return L.T("Старая версия", "Old version");
-                return InUse ? L.T("Используется", "In use") : L.T("Не используется", "Not in use");
+                if (InUse) return L.T("Используется", "In use");
+                // Not "not in use": a printer or an extension in daily use looks the same from here.
+                return UseKnown ? L.T("Не используется", "Not in use") : L.T("Неизвестно", "Unknown");
             }
         }
 
         public bool Checked { get { return IsChecked; } set { IsChecked = value; } }
         public bool Checkable { get { return true; } }
         public RowKind RowKind { get { return Failed ? RowKind.Danger : (Outdated ? RowKind.Dim : RowKind.Normal); } }
-        public string IconPath { get { return "class:" + ClassGuid; } }
+        public string Sign { get { return Devices.SignOfGuid(ClassGuid); } }
         public int Dot { get { return Failed ? 3 : (Outdated ? 5 : (InUse ? 1 : 2)); } }
 
         public IComparable SortKey(int column)
@@ -60,13 +64,42 @@ namespace DriveUp
     }
 
     /// <summary>
-    /// Reads the driver store from HKLM\SYSTEM\DriverDatabase (what pnputil /enum-drivers shows,
-    /// without parsing its localized text), copies packages out and removes unused old ones.
+    /// Reads the driver store (what pnputil /enum-drivers shows, without parsing its localized text), copies
+    /// packages out and removes unused old ones. Windows keeps packages in two databases, HKLM\SYSTEM\DriverDatabase
+    /// and HKLM\DRIVERS\DriverDatabase, and loads the second only while it needs it: whatever neither shows is
+    /// found by its copy in %WINDIR%\INF.
     /// </summary>
     static class DriverStore
     {
+        public static string DefaultBackupRoot
+        {
+            get
+            {
+                string mine = Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments);
+                string own = mine.Length > 0 ? Path.Combine(mine, "DriveUP Backup") : null;
+                // Started with another account's password: the person at the desktop cannot open that account's documents.
+                // (Copies made there earlier are kept in use.)
+                if (own == null || DesktopUser.Other && !Directory.Exists(own)) return PublicBackupRoot;
+                return own;
+            }
+        }
+
+        /// <summary>Where copies go when the documents folder is not the person's own.</summary>
+        public static string PublicBackupRoot
+        {
+            get { return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.CommonDocuments), "DriveUP Backup"); }
+        }
+
+        public static string BackupDir
+        {
+            get { return Settings.BackupRoot.Length > 0 ? Settings.BackupRoot : DefaultBackupRoot; }
+        }
+
         [DllImport("setupapi.dll", CharSet = CharSet.Unicode, SetLastError = true)]
         static extern bool SetupUninstallOEMInfW(string infFileName, int flags, IntPtr reserved);
+
+        [DllImport("setupapi.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        static extern bool SetupGetInfDriverStoreLocationW(string fileName, IntPtr altPlatform, string locale, StringBuilder buffer, int size, out int required);
 
         static readonly HashSet<string> NoCleanup = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
         {
@@ -76,54 +109,41 @@ namespace DriveUp
             "{1ed2bbf9-11f0-4084-b21f-ad83a8e6dcdc}",   // PrintQueue
         };
 
-        public static List<DriverPackage> Load(HashSet<string> inUse)
+        /// <summary>Windows shows which .inf a device of this class uses (not so for extensions, components and printers).</summary>
+        public static bool UseVisible(string classGuid) { return !NoCleanup.Contains(classGuid); }
+
+        /// <summary>
+        /// Every third-party package. unread: names of oemNN.inf files Windows has but whose package could not be
+        /// found. Throws when the store cannot be read at all.
+        /// </summary>
+        public static List<DriverPackage> Load(HashSet<string> inUse, List<string> unread = null)
         {
-            var list = new List<DriverPackage>();
-            using (var files = Registry.LocalMachine.OpenSubKey(@"SYSTEM\DriverDatabase\DriverInfFiles"))
-            using (var packages = Registry.LocalMachine.OpenSubKey(@"SYSTEM\DriverDatabase\DriverPackages"))
+            var found = new Dictionary<string, DriverPackage>(StringComparer.OrdinalIgnoreCase);
+            bool read = ReadDatabase(@"SYSTEM\DriverDatabase", found);
+            if (ReadDatabase(@"DRIVERS\DriverDatabase", found)) read = true;
+            // Every package has a copy of its .inf here, whichever database it is in.
+            string[] infs = null;
+            Exception error = null;
+            try { infs = Directory.GetFiles(InfDir, "oem*.inf"); }
+            catch (Exception ex) { error = ex; }
+            if (infs == null && !read) throw new IOException(error.Message, error);
+            foreach (string file in infs ?? new string[0])
             {
-                if (files == null || packages == null) return list;
-                foreach (string oem in files.GetSubKeyNames())
-                {
-                    if (!oem.StartsWith("oem", StringComparison.OrdinalIgnoreCase) || !oem.EndsWith(".inf", StringComparison.OrdinalIgnoreCase)) continue;
-                    string key = null;
-                    try
-                    {
-                        using (var k = files.OpenSubKey(oem))
-                        {
-                            if (k == null) continue;
-                            key = k.GetValue("Active") as string;
-                            if (string.IsNullOrEmpty(key))
-                            {
-                                var all = k.GetValue("") as string[];
-                                if (all != null && all.Length > 0) key = all[all.Length - 1];
-                            }
-                        }
-                    }
-                    catch { }
-                    if (string.IsNullOrEmpty(key)) continue;
-                    var p = new DriverPackage { Oem = oem, Key = key, InUse = inUse.Contains(oem) };
-                    try
-                    {
-                        using (var k = packages.OpenSubKey(key))
-                        {
-                            if (k == null) continue;
-                            p.Provider = (k.GetValue("Provider") as string ?? "").Trim();
-                            p.Signer = (k.GetValue("SignerName") as string ?? "").Trim();
-                            p.Original = (k.GetValue("InfName") as string ?? "").Trim();
-                            ParseVersion(k.GetValue("Version") as byte[], p);
-                        }
-                    }
-                    catch { }
-                    if (p.Original.Length == 0)
-                    {
-                        int i = key.IndexOf(".inf_", StringComparison.OrdinalIgnoreCase);
-                        p.Original = i > 0 ? key.Substring(0, i + 4) : oem;
-                    }
-                    p.ClassName = Devices.ClassDescription(p.ClassGuid);
-                    if (p.ClassName.Length == 0) p.ClassName = L.T("Другие", "Other");
-                    list.Add(p);
-                }
+                string oem = Path.GetFileName(file);
+                if (!IsOem(oem) || found.ContainsKey(oem)) continue;
+                var p = FromInf(oem);
+                if (p != null) found[oem] = p;
+                else if (unread != null) unread.Add(oem);
+            }
+            var list = found.Values.ToList();
+            foreach (var p in list)
+            {
+                // Windows keeps the name in two places, spelled ".Inf" in one of them: one spelling in the list.
+                if (p.Original.EndsWith(".inf", StringComparison.OrdinalIgnoreCase)) p.Original = p.Original.Substring(0, p.Original.Length - 4) + ".inf";
+                p.InUse = inUse.Contains(p.Oem);
+                p.UseKnown = UseVisible(p.ClassGuid);
+                p.ClassName = Devices.ClassDescription(p.ClassGuid);
+                if (p.ClassName.Length == 0) p.ClassName = L.T("Другие", "Other");
             }
 
             // Several packages of the same driver: the newest one stays, unused older ones are "old versions".
@@ -140,6 +160,93 @@ namespace DriveUp
                                  (x.Version < newest.Version || (x.Version == newest.Version && x.Date.HasValue && newest.Date.HasValue && x.Date < newest.Date));
             }
             return list;
+        }
+
+        static string InfDir { get { return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows), "INF"); } }
+
+        /// <summary>oemNN.inf: the name Windows gives a third-party package.</summary>
+        static bool IsOem(string name)
+        {
+            int n;
+            return name.StartsWith("oem", StringComparison.OrdinalIgnoreCase) && name.EndsWith(".inf", StringComparison.OrdinalIgnoreCase) &&
+                   int.TryParse(name.Substring(3, name.Length - 7), NumberStyles.None, CultureInfo.InvariantCulture, out n);
+        }
+
+        /// <summary>Adds one database's packages that are not in the list yet; false when it is not there (or not loaded now).</summary>
+        static bool ReadDatabase(string root, Dictionary<string, DriverPackage> found)
+        {
+            try
+            {
+                using (var files = Registry.LocalMachine.OpenSubKey(root + @"\DriverInfFiles"))
+                using (var packages = Registry.LocalMachine.OpenSubKey(root + @"\DriverPackages"))
+                {
+                    if (files == null || packages == null) return false;
+                    foreach (string oem in files.GetSubKeyNames())
+                    {
+                        if (!IsOem(oem) || found.ContainsKey(oem)) continue;
+                        // Windows may unload the database half-way: what is not read here is found by its .inf.
+                        try
+                        {
+                            var p = FromDatabase(files, packages, oem);
+                            if (p != null) found[oem] = p;
+                        }
+                        catch { }
+                    }
+                    return true;
+                }
+            }
+            catch { return false; }
+        }
+
+        static DriverPackage FromDatabase(RegistryKey files, RegistryKey packages, string oem)
+        {
+            string key;
+            using (var k = files.OpenSubKey(oem))
+            {
+                if (k == null) return null;
+                key = k.GetValue("Active") as string;
+                if (string.IsNullOrEmpty(key))
+                {
+                    var all = k.GetValue("") as string[];
+                    if (all != null && all.Length > 0) key = all[all.Length - 1];
+                }
+            }
+            if (string.IsNullOrEmpty(key)) return null;
+            var p = new DriverPackage { Oem = oem, Key = key };
+            using (var k = packages.OpenSubKey(key))
+            {
+                if (k == null) return null;
+                p.Provider = (k.GetValue("Provider") as string ?? "").Trim();
+                p.Original = (k.GetValue("InfName") as string ?? "").Trim();
+                ParseVersion(k.GetValue("Version") as byte[], p);
+            }
+            if (p.Original.Length == 0)
+            {
+                int i = key.IndexOf(".inf_", StringComparison.OrdinalIgnoreCase);
+                p.Original = i > 0 ? key.Substring(0, i + 4) : oem;
+            }
+            return p;
+        }
+
+        /// <summary>A package neither database shows: its folder from SetupAPI, the rest from its .inf. Null when it has no folder.</summary>
+        static DriverPackage FromInf(string oem)
+        {
+            try
+            {
+                var sb = new StringBuilder(1024);
+                int required;
+                if (!SetupGetInfDriverStoreLocationW(oem, IntPtr.Zero, null, sb, sb.Capacity, out required)) return null;
+                string inf = sb.ToString();
+                if (!File.Exists(inf)) return null;
+                var d = InfFiles.Parse(inf, null);
+                return new DriverPackage
+                {
+                    Oem = oem, Key = Path.GetFileName(Path.GetDirectoryName(inf)), Original = Path.GetFileName(inf), Provider = d.Provider,
+                    ClassGuid = d.ClassGuid, Date = d.Date, Version = d.Version,
+                    VersionText = d.Version != null ? d.Version.ToString() : d.VersionText,
+                };
+            }
+            catch { return null; }
         }
 
         /// <summary>
@@ -172,6 +279,26 @@ namespace DriveUp
             return total;
         }
 
+        /// <summary>Makes the backup root. Under "Public" anyone could move the folder away and put a link in its place: that one is protected from the start.</summary>
+        public static void MakeRoot(string root)
+        {
+            string open = PublicBackupRoot;
+            if ((root + "\\").StartsWith(open + "\\", StringComparison.OrdinalIgnoreCase) && !SafePath.CreateNew(open, Protection()))
+            {
+                var trusted = new List<System.Security.Principal.SecurityIdentifier>
+                {
+                    new System.Security.Principal.SecurityIdentifier(System.Security.Principal.WellKnownSidType.BuiltinAdministratorsSid, null),
+                    new System.Security.Principal.SecurityIdentifier(System.Security.Principal.WellKnownSidType.LocalSystemSid, null),
+                    System.Security.Principal.WindowsIdentity.GetCurrent().User,
+                };
+                var owner = Directory.GetAccessControl(open, System.Security.AccessControl.AccessControlSections.Owner)
+                    .GetOwner(typeof(System.Security.Principal.SecurityIdentifier)) as System.Security.Principal.SecurityIdentifier;
+                if (owner == null || !trusted.Contains(owner))
+                    throw new IOException(L.T("папку копий создал другой пользователь — выберите другую в меню", "another user made the backup folder — choose another one in the menu"));
+            }
+            Directory.CreateDirectory(root);
+        }
+
         /// <summary>A new dated folder under the backup root: "2026-10-20 10-42".</summary>
         public static string NewBackupFolder(string root)
         {
@@ -181,12 +308,13 @@ namespace DriveUp
                 if (d.Exists && d.Parent != null && SafePath.IsLink(d.FullName))
                     throw new IOException(L.T("папка копий ведёт по ссылке в другое место — выберите обычную папку",
                         "the backup folder is a link to another place — choose a regular folder"));
-            Directory.CreateDirectory(root);
+            // (On a server the accounts of this computer mean nothing: the share's own permissions stay.)
+            var sec = SafePath.IsNetwork(root) ? null : Protection();
+            MakeRoot(root);
             string name = DateTime.Now.ToString("yyyy-MM-dd HH-mm", CultureInfo.InvariantCulture);
             string path = Path.Combine(root, name);
             // Made new, with its permissions from the first moment: a folder someone else made (or made first, racing
             // for the predictable name) is never reused — they could slip links into it while the copy runs.
-            var sec = Protection();
             for (int i = 2; !SafePath.CreateNew(path, sec); i++)
             {
                 if (i > 100) throw new IOException(L.T("не удалось создать папку копии", "could not create the backup folder"));
@@ -238,7 +366,7 @@ namespace DriveUp
         {
             int ok = 0;
             var index = new StringBuilder();
-            index.AppendLine("DriveUP " + L.T("резервная копия драйверов", "driver backup") + " · " + DateTime.Now.ToString("g") + " · " + Environment.MachineName);
+            index.AppendLine("DriveUP " + L.T("резервная копия драйверов", "driver backup") + " · " + DateTime.Now.ToString("g", L.Culture) + " · " + Environment.MachineName);
             index.AppendLine();
             for (int i = 0; i < items.Count; i++)
             {
@@ -260,7 +388,7 @@ namespace DriveUp
                     errors.Add(p.Original + ": " + ex.Message);
                     // A half-copied package is not left behind: installed back from the backup it would fail or
                     // put an incomplete driver in. The folder was new (made above), never a link.
-                    try { if (Directory.Exists(target) && !SafePath.IsLink(target)) Directory.Delete(target, true); } catch { }
+                    try { if (Directory.Exists(target) && !SafePath.IsLink(target)) SafePath.DeleteTree(target); } catch { }
                 }
                 progress(i + 1, items.Count);
             }

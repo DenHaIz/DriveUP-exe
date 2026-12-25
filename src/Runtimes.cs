@@ -23,6 +23,11 @@ namespace DriveUp
         public bool Unpack;
         /// <summary>.NET Framework 3.5: a Windows feature (DISM), nothing to download here.</summary>
         public bool Feature;
+        /// <summary>Not installed by DriveUP: this official page is opened instead.</summary>
+        public string Page;
+        /// <summary>Its maker no longer updates it since then: offered, but not together with the rest.</summary>
+        public DateTime? Until;
+        public bool Ended { get { return Until.HasValue && DateTime.Today > Until.Value; } }
     }
 
     /// <summary>
@@ -135,12 +140,16 @@ namespace DriveUp
             if (X64)
             {
                 string rid = OsInfo.Arm64 ? "arm64" : "x64";
-                all.Add(new Runtime { Name = ".NET Desktop Runtime 8", Url = "https://aka.ms/dotnet/8.0/windowsdesktop-runtime-win-" + rid + ".exe", Args = "/install /quiet /norestart", Installed = () => DotNet("8") });
+                all.Add(new Runtime { Name = ".NET Desktop Runtime 8", Url = "https://aka.ms/dotnet/8.0/windowsdesktop-runtime-win-" + rid + ".exe", Args = "/install /quiet /norestart", Installed = () => DotNet("8"), Until = new DateTime(2026, 11, 10) });
                 all.Add(new Runtime { Name = ".NET Desktop Runtime 10", Url = "https://aka.ms/dotnet/10.0/windowsdesktop-runtime-win-" + rid + ".exe", Args = "/install /quiet /norestart", Installed = () => DotNet("10") });
             }
+            // Windows 11 26H1 (28000; Insider builds since 27965) no longer has it as a Windows feature: Microsoft gives
+            // a separate installer for each Windows version, on this page.
+            bool feature = OsInfo.Build < 27965;
             all.Add(new Runtime
             {
-                Name = ".NET Framework 3.5", Feature = true, Installed = NetFx35,
+                Name = ".NET Framework 3.5", Feature = feature, Installed = NetFx35,
+                Page = feature ? null : "https://learn.microsoft.com/dotnet/framework/install/dotnet-35-windows-11",
             });
             all.Add(new Runtime
             {
@@ -175,10 +184,9 @@ namespace DriveUp
                     h.EndsWith(".microsoft.net") || h == "builds.dotnet.microsoft.com" || h.EndsWith(".dotnet.microsoft.com"));
         }
 
-        /// <summary>A valid Authenticode signature (whole chain, revocation checked) by Microsoft Corporation.</summary>
-        public static bool SignedByMicrosoft(string file)
+        static bool SignedByMicrosoft(string file, out int code)
         {
-            string subject = TrustedSigner(file);
+            string subject = TrustedSigner(file, out code);
             return subject != null && HasPart(subject, "O", "Microsoft Corporation") && HasPart(subject, "CN", "Microsoft Corporation");
         }
 
@@ -211,11 +219,21 @@ namespace DriveUp
             return false;
         }
 
-        /// <summary>
-        /// The signer's certificate subject when WinVerifyTrust accepts the file's Authenticode signature
-        /// (whole chain, revocation checked); null when it is unsigned, tampered with or not trusted.
-        /// </summary>
-        public static string TrustedSigner(string file)
+        /// <summary>What to say when the signature itself may be fine but Windows could not check it; null for any other code.</summary>
+        public static string SignatureProblem(int code)
+        {
+            switch ((uint)code)
+            {
+                case 0x80092013:   // CRYPT_E_REVOCATION_OFFLINE
+                case 0x800B010E:   // CERT_E_REVOCATION_FAILURE
+                    return L.T("Windows не смогла проверить, не отозван ли сертификат подписи (часто мешает прокси)",
+                               "Windows could not check whether the signing certificate was revoked (often because of a proxy)");
+                default: return null;
+            }
+        }
+
+        /// <summary>code: what WinVerifyTrust answered (0 = trusted).</summary>
+        public static string TrustedSigner(string file, out int code)
         {
             var info = new WINTRUST_FILE_INFO { cbStruct = Marshal.SizeOf(typeof(WINTRUST_FILE_INFO)), pcwszFilePath = file };
             IntPtr pInfo = Marshal.AllocHGlobal(Marshal.SizeOf(info));
@@ -228,7 +246,8 @@ namespace DriveUp
                     dwUnionChoice = 1 /* WTD_CHOICE_FILE */, pFile = pInfo, dwStateAction = 0, dwProvFlags = 0x80 /* WTD_REVOCATION_CHECK_CHAIN_EXCLUDE_ROOT */,
                 };
                 var action = new Guid("00AAC56B-CD44-11d0-8CC2-00C04FC295EE");   // WINTRUST_ACTION_GENERIC_VERIFY_V2
-                if (WinVerifyTrust(new IntPtr(-1), ref action, ref data) != 0) return null;
+                code = WinVerifyTrust(new IntPtr(-1), ref action, ref data);
+                if (code != 0) return null;
             }
             finally
             {
@@ -249,6 +268,15 @@ namespace DriveUp
         /// <summary>Downloads, checks and installs the libraries one after another; done(installed, errors) on the UI thread.</summary>
         public static void Install(IHost host, Control ui, List<Runtime> items, Action<int, List<string>> done)
         {
+            foreach (var r in items.Where(x => x.Page != null))
+                try
+                {
+                    UserShell.OpenUrl(r.Page);
+                    host.ShowToast(r.Name + L.T(": открываю страницу Microsoft — в этой Windows его ставят оттуда", ": opening Microsoft's page — on this Windows it is installed from there"), ToastKind.Info);
+                }
+                catch (Exception ex) { host.ShowToast(ex.Message, ToastKind.Error); }
+            items = items.Where(x => x.Page == null).ToList();
+            if (items.Count == 0) return;
             if (Interlocked.CompareExchange(ref busy, 1, 0) != 0)
             {
                 host.ShowToast(L.T("Компоненты уже устанавливаются", "Components are already being installed"), ToastKind.Info);
@@ -261,6 +289,7 @@ namespace DriveUp
                 int ok = 0;
                 bool reboot = false;
                 var errors = new List<string>();
+                var names = new List<string>();
                 int i = 0;
                 foreach (var r in items)
                 {
@@ -271,17 +300,22 @@ namespace DriveUp
                     try
                     {
                         int code = rt.Feature ? EnableNetFx35() : DownloadAndRun(rt, stop.Token);
-                        if (code == 0 || code == 1638 /* a newer one is there */ || code == 3010) ok++;
+                        // 3010 and 1641: done, a restart is needed.
+                        bool restart = code == 3010 || code == 1641;
+                        if (code == 0 || code == 1638 /* a newer one is there */ || restart) { ok++; names.Add(rt.Name); }
                         else errors.Add(rt.Name + ": " + L.T("код ", "code ") + code);
-                        if (code == 3010) reboot = true;
+                        if (restart) { reboot = true; PendingRestart.Mark(false); }
                     }
+                    catch (OperationCanceledException) { break; }   // stopped by the person: not a failure
                     catch (Exception ex) { errors.Add(rt.Name + ": " + NetError.Describe(ex)); }
                 }
-                Journal.Add(JournalKind.Install, ok, errors.Count, string.Join(", ", items.Select(x => x.Name)));
+                if (ok + errors.Count > 0)
+                    Journal.Add(JournalKind.Install, ok, errors.Count, string.Join(", ", names) + (errors.Count > 0 ? (ok > 0 ? " · " : "") + L.T("не удалось: ", "failed: ") + string.Join("; ", errors) : ""));
                 if (reboot) errors.Add(L.T("Для части компонентов нужна перезагрузка", "Some components need a restart"));
                 Post(ui, () =>
                 {
                     Interlocked.Exchange(ref busy, 0);
+                    if (ok + errors.Count == 0) task.Stopped();
                     host.EndTask(task, errors.Count == 0 || (errors.Count == 1 && reboot));
                     stop.Dispose();
                     done(ok, errors);
@@ -299,29 +333,51 @@ namespace DriveUp
         static int DownloadAndRun(Runtime r, CancellationToken cancel)
         {
             string dir = InfFiles.NewDownloadDir();
+            // Installed or not, its folder (up to 400 MB) goes at once and not when the window is closed.
+            try { return DownloadAndRun(r, dir, cancel); }
+            finally { InfFiles.Discard(dir); }
+        }
+
+        static int DownloadAndRun(Runtime r, string dir, CancellationToken cancel)
+        {
             string file = Path.Combine(dir, r.Unpack ? "directx_redist.exe" : "setup.exe");
             VendorCheck.DownloadFile(r.Url, file, 400L << 20, MicrosoftHost, null, cancel);
-            if (!SignedByMicrosoft(file)) throw new IOException(L.T("файл не подписан Microsoft — не запускаю", "the file is not signed by Microsoft — not running it"));
-            if (!r.Unpack) return Run(file, r.Args, 900000);
+            CheckMicrosoft(file, L.T("файл не подписан Microsoft", "the file is not signed by Microsoft"));
+            if (!r.Unpack) return Run(file, r.Args, dir, 900000);
             // DirectX: unpack quietly into the protected folder, then run its own setup (checked as well).
             string unpacked = Path.Combine(dir, "dx");
             Directory.CreateDirectory(unpacked);
-            int code = Run(file, "/Q /T:\"" + unpacked + "\"", 600000);
+            int code = Run(file, "/Q /T:\"" + unpacked + "\"", dir, 600000);
             if (code != 0) return code;
             string setup = Path.Combine(unpacked, "DXSETUP.exe");
-            if (!File.Exists(setup) || !SignedByMicrosoft(setup)) throw new IOException(L.T("установщик DirectX не прошёл проверку", "the DirectX setup did not pass the check"));
-            return Run(setup, "/silent", 900000);
+            string bad = L.T("установщик DirectX не прошёл проверку", "the DirectX setup did not pass the check");
+            if (!File.Exists(setup)) throw new IOException(bad);
+            CheckMicrosoft(setup, bad);
+            return Run(setup, "/silent", dir, 900000);
+        }
+
+        /// <summary>Throws unless Microsoft signed the file; "could not be checked" is said as such, and it is not run either.</summary>
+        static void CheckMicrosoft(string file, string bad)
+        {
+            int code;
+            if (!SignedByMicrosoft(file, out code)) throw new IOException((SignatureProblem(code) ?? bad) + L.T(" — не запускаю", " — not running it"));
         }
 
         static int EnableNetFx35()
         {
             // Windows downloads the files itself from Windows Update.
-            return Run(Path.Combine(Environment.SystemDirectory, "dism.exe"), "/Online /Enable-Feature /FeatureName:NetFx3 /All /NoRestart /Quiet", 1800000);
+            string dir = InfFiles.NewDownloadDir();
+            try { return Run(Path.Combine(Environment.SystemDirectory, "dism.exe"), "/Online /Enable-Feature /FeatureName:NetFx3 /All /NoRestart /Quiet", dir, 1800000); }
+            finally { InfFiles.Discard(dir); }
         }
 
-        static int Run(string exe, string args, int timeoutMs)
+        /// <summary>dir: a protected folder for what the program unpacks (DISM too runs its helper from TEMP).</summary>
+        public static int RunSetup(string exe, string args, string dir, int timeoutMs) { return Run(exe, args, dir, timeoutMs); }
+
+        static int Run(string exe, string args, string dir, int timeoutMs)
         {
             var psi = new ProcessStartInfo(exe, args) { UseShellExecute = false, CreateNoWindow = true, WorkingDirectory = Path.GetDirectoryName(exe) };
+            VendorInstall.PrivateTemp(psi, dir);
             using (var p = Process.Start(psi))
             {
                 if (!p.WaitForExit(timeoutMs))

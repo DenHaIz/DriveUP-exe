@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.IO;
 using System.IO.Compression;
 using System.Linq;
+using System.Net;
 using System.Text.RegularExpressions;
 using System.Threading;
 using System.Xml;
@@ -23,8 +24,9 @@ namespace DriveUp
             var result = new List<VendorUpdate>();
             // NVIDIA's packages here are for x64 Windows only (osID 57/135).
             if (!OsInfo.X64) return result;
-            // Each card on its own: one failed lookup must not lose the other card's answer. Two cards of
-            // one model are looked up once. Only when every lookup failed does the check report a failure.
+            // Each card on its own: one failed lookup must not lose the other card's answer (it is
+            // told as an incomplete one). Two cards of one model are looked up once.
+            var missing = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             var answers = new Dictionary<string, object>(StringComparer.OrdinalIgnoreCase);
             Exception failed = null;
             int asked = 0;
@@ -49,16 +51,21 @@ namespace DriveUp
                     catch (Exception ex)
                     {
                         if (failed == null) failed = ex;
+                        missing.Add(dev);
                         continue;
                     }
+                    missing.Remove(dev);   // (the same card twice: the second try brought it)
                 }
                 if (info == null) continue;
                 string latest = VendorCheck.Str(info, "Version");
-                string installed = Marketing(d.VersionText);
+                // Windows' own driver ("10.0.…") on the card: anything of NVIDIA's is newer.
+                bool basic = !d.ThirdParty && d.VersionText.StartsWith("10.0.", StringComparison.Ordinal);
+                string installed = basic ? "0" : Marketing(d.VersionText);
                 if (latest.Length == 0 || installed == null || VendorCheck.Compare(latest, installed) <= 0) continue;
-                result.Add(Entry(d, info, latest, installed));
+                result.Add(Entry(d, info, latest, basic ? d.VersionText : installed));
             }
             if (failed != null && answers.Count == 0 && asked > 0) throw failed;
+            if (missing.Count > 0) throw new PartialCheck(result);
             return result;
         }
 
@@ -74,7 +81,7 @@ namespace DriveUp
                 Date = VendorCheck.ParseDate(VendorCheck.Str(info, "ReleaseDateTime"), "ddd MMM dd, yyyy", "ddd MMM d, yyyy"),
                 Url = page.StartsWith("https://www.nvidia.com/", StringComparison.OrdinalIgnoreCase) ? page : "https://www.nvidia.com/en-us/drivers/",
                 FileUrl = VendorInstall.Allowed("NVIDIA", file) ? file : "",
-                SilentArgs = "-s -noreboot",
+                SilentArgs = "-s -noreboot", OkCodes = new[] { 0, 1 },   // 1: installed, a restart is needed
                 Size = VendorInstall.ParseSize(VendorCheck.Str(info, "DownloadURLFileSize")),
             };
         }
@@ -108,35 +115,55 @@ namespace DriveUp
             "Consumer_Whql_Win10_productionASICs", "Consumer_Maintenance_Win10", "Consumer_Legacy_Win10", "Consumer_Whql_Win10_AllAsics",
         };
 
+        /// <summary>Workstation cards have releases of their own (AMD Software: PRO Edition).</summary>
+        static readonly string[] ProBranches =
+        {
+            "Workstation_Whql_Win10_productionASICs", "Workstation_Maintenance_Win10", "Workstation_Legacy_Win10", "Workstation_Whql_Win10_AllAsics",
+        };
+
+        static bool IsPro(Device d) { return Regex.IsMatch(d.Name, @"\bPRO\b|FirePro", RegexOptions.IgnoreCase); }
+
         public List<VendorUpdate> Check(IList<Device> devices, PcInfo pc)
         {
             var result = new List<VendorUpdate>();
             var gpus = devices.Where(x => VendorCheck.VendorId(x) == "1002" && VendorCheck.IsDisplay(x) && x.HasDriver).ToList();
             if (gpus.Count == 0) return result;
             string indexText = VendorCheck.Get("https://drivers.amd.com/drivers/installer/json/version.json", Referer);
-            if (!indexText.TrimStart().StartsWith("{")) return result;   // the "download not complete" page: no Referer accepted
+            // The "download not complete" page (the Referer is not accepted any more): a failed check, not "nothing newer".
+            if (!indexText.TrimStart().StartsWith("{")) throw new InvalidDataException("version.json");
             var index = VendorCheck.Json(indexText);
-            var releases = new List<object>();
-            foreach (var b in Branches)
+            List<object> releases = new List<object>(), workstation = new List<object>();
+            Exception failed = null;
+            // Which list a release came from, and the lists that did not answer: a match further down may be the older one.
+            var order = new Dictionary<object, int>();
+            var silent = new List<int>();
+            int at = 0, pros = gpus.Any(IsPro) ? ProBranches.Length : 0;
+            bool partial = false;
+            foreach (var b in gpus.Any(IsPro) ? ProBranches.Concat(Branches) : Branches)
             {
+                at++;
                 string url = VendorCheck.Str(VendorCheck.At(index, b), "url");
                 if (url.Length == 0) continue;
+                var into = ProBranches.Contains(b) ? workstation : releases;
                 // The installer's host only redirects to a web page; the same files are on drivers.amd.com.
                 url = Regex.Replace(url, @"^https?://www2\.ati\.com/", "https://drivers.amd.com/", RegexOptions.IgnoreCase);
                 try
                 {
                     string text = VendorCheck.Get(url, Referer);
-                    if (text.TrimStart().StartsWith("[")) releases.AddRange(VendorCheck.Arr(VendorCheck.Json(text)));
+                    if (!text.TrimStart().StartsWith("[")) throw new InvalidDataException(b);
+                    foreach (var r in VendorCheck.Arr(VendorCheck.Json(text))) if (r != null) { into.Add(r); order[r] = at; }
                 }
-                catch { }
+                catch (Exception ex) { if (failed == null) failed = ex; silent.Add(at); }
             }
+            if (releases.Count + workstation.Count == 0 && failed != null) throw failed;
             string installedInternal = InstalledInternal();
             foreach (var d in gpus)
             {
                 string dev = VendorCheck.DeviceId(d), rev = VendorCheck.RevisionId(d);
                 if (dev == null || rev == null) continue;
                 string sku = dev + "-" + rev;
-                var rel = releases.FirstOrDefault(r => Skus(VendorCheck.At(r, "skus")).Contains(sku));
+                var rel = (IsPro(d) ? workstation.Concat(releases) : releases).FirstOrDefault(r => Skus(VendorCheck.At(r, "skus")).Contains(sku));
+                if (silent.Any(i => (IsPro(d) || i > pros) && (rel == null || order[rel] > i))) { partial = true; continue; }
                 if (rel == null) continue;
                 string ext = VendorCheck.Str(rel, "externalbuildversion"), intern = VendorCheck.Str(rel, "internalbuildversion");
                 bool newer;
@@ -173,6 +200,7 @@ namespace DriveUp
                     Url = notes.StartsWith("https://www.amd.com/", StringComparison.OrdinalIgnoreCase) ? notes : "https://www.amd.com/en/support/download/drivers.html",
                 });
             }
+            if (partial) throw new PartialCheck(result);
             return result;
         }
 
@@ -230,7 +258,7 @@ namespace DriveUp
             using (var archive = new ZipArchive(new MemoryStream(zip), ZipArchiveMode.Read))
             {
                 var entry = archive.Entries.FirstOrDefault(e => e.Name.Equals("software-configurations.json", StringComparison.OrdinalIgnoreCase));
-                if (entry == null || entry.Length > 32 << 20) return result;
+                if (entry == null || entry.Length > 32 << 20) throw new InvalidDataException("software-configurations.json");
                 using (var r = new StreamReader(entry.Open())) json = r.ReadToEnd();
             }
             // Every catalog entry that matches a device: (device, package, component).
@@ -240,15 +268,17 @@ namespace DriveUp
                 string name = VendorCheck.Str(pkg, "Name");
                 if (VendorCheck.Str(pkg, "IsBeta").Equals("True", StringComparison.OrdinalIgnoreCase)) continue;
                 if (name.IndexOf("Historical", StringComparison.OrdinalIgnoreCase) >= 0) continue;
-                if (!ForThisWindows(pkg)) continue;
+                if (!ForWindows(pkg, pc.IsWindows11) && !(pc.IsWindows11 && ForWindows(pkg, false))) continue;
                 foreach (var comp in VendorCheck.Arr(VendorCheck.At(pkg, "Components")))
                 {
-                    string version = VendorCheck.Str(comp, "Version");
-                    if (version.Length == 0) continue;
+                    if (!RunsOn(comp, pc.IsWindows11)) continue;
+                    // Some packages (the NPU driver) carry the version themselves, not in the component.
+                    bool whole = VendorCheck.Str(comp, "Version").Length == 0;
+                    if (whole && (VendorCheck.Str(comp, "DetectionType") != "Default" || Ver(pkg, comp).Length == 0)) continue;
                     var patterns = VendorCheck.Arr(VendorCheck.At(comp, "DetectionValues")).Select(x => Pattern(Convert.ToString(x))).Where(x => x != null).ToList();
                     if (patterns.Count == 0) continue;
                     foreach (var d in candidates)
-                        if (VendorCheck.BareIds(d).Any(id => patterns.Any(p => p.IsMatch(id))))
+                        if (VendorCheck.BareIds(d).Any(id => patterns.Any(p => p.IsMatch(id))) && (!whole || VendorCheck.SameScheme(Ver(pkg, comp), d.VersionText)))
                             matches.Add(Tuple.Create(d, pkg, comp));
                 }
             }
@@ -256,12 +286,16 @@ namespace DriveUp
             {
                 var d = g.Key;
                 var list = g.ToList();
+                // The catalog has separate packages for Windows 10 and 11, often with the same version: Windows 11
+                // takes one made for 10 only when there is none for 11.
+                var own = list.Where(m => ForWindows(m.Item2, pc.IsWindows11)).ToList();
+                if (own.Count > 0) list = own;
                 // Several driver lines for one chip (e.g. 1.x and 2.x network drivers): stay on the installed line
                 // when the catalog has it; otherwise the newest is the update (e.g. Wi-Fi 22.x -> 24.x).
                 if (!VendorCheck.IsDisplay(d))
                 {
                     long major = VendorCheck.Parts(d.VersionText).FirstOrDefault();
-                    var same = list.Where(m => VendorCheck.Parts(VendorCheck.Str(m.Item3, "Version")).FirstOrDefault() == major).ToList();
+                    var same = list.Where(m => VendorCheck.Parts(Ver(m.Item2, m.Item3)).FirstOrDefault() == major).ToList();
                     if (same.Count > 0) list = same;
                 }
                 Tuple<Device, object, object> top = null;
@@ -269,7 +303,7 @@ namespace DriveUp
                 foreach (var m in list)
                 {
                     string mask = VendorCheck.Str(m.Item3, "VersionComparisonMask");
-                    string a1 = Masked(VendorCheck.Str(m.Item3, "Version"), mask, d), b1 = Masked(d.VersionText, mask, d);
+                    string a1 = Masked(Ver(m.Item2, m.Item3), mask, d), b1 = Masked(d.VersionText, mask, d);
                     if (a1 == null || b1 == null || VendorCheck.Compare(a1, b1) <= 0) continue;
                     if (topVersion != null && VendorCheck.Compare(a1, topVersion) <= 0) continue;
                     top = m;
@@ -290,14 +324,14 @@ namespace DriveUp
             string page = VendorCheck.Str(pkg, "Url");
             var v = new VendorUpdate
             {
-                Vendor = "Intel", Device = d, VersionText = VendorCheck.Str(comp, "Version"), CurrentText = d.VersionText,
+                Vendor = "Intel", Device = d, VersionText = Ver(pkg, comp), CurrentText = d.VersionText,
                 Title = Clean(VendorCheck.Str(pkg, "Name")),
                 Date = VendorCheck.ParseDate(VendorCheck.Str(pkg, "DisplayReleaseDate"), "yyyy-MM-dd'T'HH:mm:ss'Z'"),
                 Url = page.StartsWith("https://www.intel.com/", StringComparison.OrdinalIgnoreCase) ? page : "https://www.intel.com/content/www/us/en/support/detect.html",
             };
             var file = VendorCheck.Arr(VendorCheck.At(pkg, "Files"))
                 .Where(f => VendorCheck.Arr(VendorCheck.At(f, "OperatingSystems")).Any(os => Is64(os, win11)))
-                .Concat(VendorCheck.Arr(VendorCheck.At(pkg, "Files")).Where(f => VendorCheck.Arr(VendorCheck.At(f, "OperatingSystems")).Any(os => Is64(os, !win11))))
+                .Concat(VendorCheck.Arr(VendorCheck.At(pkg, "Files")).Where(f => win11 && VendorCheck.Arr(VendorCheck.At(f, "OperatingSystems")).Any(os => Is64(os, false))))
                 .FirstOrDefault();
             string url = VendorCheck.Str(file, "Url"), hash = VendorCheck.Str(file, "Hash");
             if (VendorInstall.Allowed("Intel", url) && Regex.IsMatch(hash, "^[0-9A-Fa-f]{40}$"))
@@ -310,8 +344,23 @@ namespace DriveUp
                 string args = VendorCheck.Str(pkg, "InstallOptions");
                 if (VendorCheck.Str(pkg, "AllowSilentInstallation").Equals("True", StringComparison.OrdinalIgnoreCase) && VendorInstall.SafeArgs(args) && args.Length > 0)
                     v.SilentArgs = args;
+                // The graphics installer has codes of its own: 2 and 14 are "installed, restart".
+                if (Regex.IsMatch(url, @"/gfx_win_[^/]+$", RegexOptions.IgnoreCase)) v.OkCodes = new[] { 0, 2, 14 };
             }
             return v;
+        }
+
+        static string Ver(object pkg, object comp)
+        {
+            string v = VendorCheck.Str(comp, "Version");
+            return v.Length > 0 ? v : VendorCheck.Str(pkg, "Version");
+        }
+
+        /// <summary>Some components are for certain Windows only ("OperatingSystemOverrides"; empty: for all the package is for).</summary>
+        static bool RunsOn(object comp, bool win11)
+        {
+            var only = VendorCheck.Arr(VendorCheck.At(comp, "OperatingSystemOverrides"));
+            return !only.Any() || only.Any(os => Is64(os, win11)) || (win11 && only.All(os => !(Convert.ToString(os) ?? "").StartsWith("windows-11")) && only.Any(os => Is64(os, false)));
         }
 
         static bool Is64(object os, bool win11)
@@ -319,16 +368,11 @@ namespace DriveUp
             string s = Convert.ToString(os) ?? "";
             return s.StartsWith(win11 ? "windows-11" : "windows-10") && s.EndsWith("-64");
         }
-        /// <summary>Has a file for 64-bit Windows 10 or 11 (the catalog also keeps Windows 7 packages).</summary>
-        static bool ForThisWindows(object pkg)
+
+        /// <summary>Has a file for 64-bit Windows 11 (or 10).</summary>
+        static bool ForWindows(object pkg, bool win11)
         {
-            foreach (var f in VendorCheck.Arr(VendorCheck.At(pkg, "Files")))
-                foreach (var os in VendorCheck.Arr(VendorCheck.At(f, "OperatingSystems")))
-                {
-                    string s = Convert.ToString(os) ?? "";
-                    if ((s.StartsWith("windows-10") || s.StartsWith("windows-11")) && s.EndsWith("-64")) return true;
-                }
-            return false;
+            return VendorCheck.Arr(VendorCheck.At(pkg, "Files")).Any(f => VendorCheck.Arr(VendorCheck.At(f, "OperatingSystems")).Any(os => Is64(os, win11)));
         }
 
         /// <summary>"VEN_8086&amp;DEV_2725&amp;SUBSYS_*8086" → a regex for bare hardware IDs ('*' = anything).</summary>
@@ -379,14 +423,16 @@ namespace DriveUp
             string mt = pc.LenovoType;
             if (!pc.IsLenovo || mt == null) return result;
             XmlDocument catalog = null;
-            foreach (var os in pc.IsWindows11 ? new[] { "Win11", "Win10" } : new[] { "Win10", "Win11" })
+            // Windows 11 falls back to the list for 10 (many of its packages are for both), Windows 10 never to the one
+            // for 11; and only when there is no list (404): a time-out is not "no list".
+            foreach (var os in pc.IsWindows11 ? new[] { "Win11", "Win10" } : new[] { "Win10" })
             {
                 try
                 {
                     catalog = Xml(VendorCheck.GetBytes("https://download.lenovo.com/catalog/" + mt + "_" + os + ".xml"));
                     break;
                 }
-                catch { }
+                catch (WebException ex) { if (VendorCheck.HttpCode(ex) != 404) throw; }
             }
             if (catalog == null) return result;
             var locations = catalog.SelectNodes("//package/location").Cast<XmlNode>()
@@ -396,7 +442,8 @@ namespace DriveUp
 
             // Package descriptions are small: read them a few at a time.
             var found = new List<VendorUpdate>();
-            int next = -1;
+            int next = -1, read = 0, told = 0;
+            Exception failed = null;
             // Within the whole check's budget (40 s): nothing keeps fetching after it gave up.
             var deadline = DateTime.UtcNow.AddSeconds(30);
             var workers = Enumerable.Range(0, 6).Select(_ => new Thread(() =>
@@ -406,10 +453,19 @@ namespace DriveUp
                 {
                     try
                     {
-                        var v = Package(locations[i], devices);
+                        var v = Package(locations[i], devices, pc);
+                        Interlocked.Increment(ref read);
+                        Interlocked.Increment(ref told);
                         if (v != null) lock (found) found.AddRange(v);
                     }
-                    catch { }
+                    catch (Exception ex)
+                    {
+                        Interlocked.CompareExchange(ref failed, ex, null);
+                        // A package that is not there or cannot be read stays so; a line that broke off or a busy server makes the
+                        // answer incomplete.
+                        int code = VendorCheck.HttpCode(ex);
+                        if (code == 403 || code == 404 || code == 410 || !(ex is WebException || ex is IOException)) Interlocked.Increment(ref told);
+                    }
                 }
             }) { IsBackground = true }).ToList();
             foreach (var w in workers) w.Start();
@@ -418,6 +474,8 @@ namespace DriveUp
                 var left = deadline.AddSeconds(3) - DateTime.UtcNow;
                 if (left > TimeSpan.Zero) w.Join(left);
             }
+            if (read == 0 && locations.Count > 0) throw failed ?? new WebException("", WebExceptionStatus.Timeout);
+            bool whole = Volatile.Read(ref told) >= locations.Count;
             // One line per device: the newest package.
             lock (found)
                 foreach (var g in found.GroupBy(v => v.Device))
@@ -426,6 +484,7 @@ namespace DriveUp
                     foreach (var v in g) if (Newer(v, top)) top = v;
                     result.Add(top);
                 }
+            if (!whole) throw new PartialCheck(result);
             return result;
         }
 
@@ -441,19 +500,68 @@ namespace DriveUp
             return !a.ByDate && b.ByDate;
         }
 
-        static List<VendorUpdate> Package(string url, IList<Device> devices)
+        static List<VendorUpdate> Package(string url, IList<Device> devices, PcInfo pc)
         {
-            return Package(Xml(VendorCheck.GetBytes(url)), url, devices);
+            return Package(Xml(VendorCheck.GetBytes(url)), url, devices, pc);
+        }
+
+        /// <summary>
+        /// Whether a condition of a package (Dependencies, DetectInstall) holds on this PC, as far as it is about
+        /// Windows: its version (_OS), build and 32/64 bits. Null: about something else, not known here.
+        /// </summary>
+        static bool? Holds(XmlNode cond, PcInfo pc)
+        {
+            var parts = cond.ChildNodes.OfType<XmlElement>().ToList();
+            switch (cond.Name)
+            {
+                case "_OS":
+                    // "WIN10", "WIN10-PRO.*", "WIN11": the edition does not matter for a driver.
+                    return parts.Any(o => Regex.IsMatch(o.InnerText.Trim(), pc.IsWindows11 ? @"^WIN11\b" : @"^WIN10\b", RegexOptions.IgnoreCase));
+                case "_CPUAddressWidth":
+                    return parts.Any(w => w.InnerText.Trim().StartsWith(OsInfo.Native == "x86" ? "32" : "64"));
+                case "_WindowsBuildVersion":
+                    // "19041^" = from it on, "^19045" = up to it, "19041^19045" = between, "19045" = exactly.
+                    var builds = parts.Select(b => Regex.Match(b.InnerText.Trim(), @"^(\d{5})?(\^)?(\d{5})?$")).ToList();
+                    if (builds.Count == 0 || builds.Any(m => !m.Success || m.Length == 0)) return null;
+                    return builds.Any(m =>
+                    {
+                        int from = m.Groups[1].Success ? int.Parse(m.Groups[1].Value) : 0;
+                        int to = m.Groups[3].Success ? int.Parse(m.Groups[3].Value) : m.Groups[2].Success ? int.MaxValue : from;
+                        return pc.WindowsBuild >= from && pc.WindowsBuild <= to;
+                    });
+                case "Not":
+                    return parts.Count == 1 ? !Holds(parts[0], pc) : null;
+                case "Or":
+                    var any = parts.Select(p => Holds(p, pc)).ToList();
+                    return any.Contains(true) ? true : any.Count == 0 || any.Contains(null) ? (bool?)null : false;
+                case "And":
+                case "Dependencies":
+                case "DetectInstall":
+                    var all = parts.Select(p => Holds(p, pc)).ToList();
+                    return all.Contains(false) ? false : all.Count == 0 || all.Contains(null) ? (bool?)null : true;
+            }
+            return null;
+        }
+
+        /// <summary>A driver entry that stands next to a condition for another Windows ("Windows 11 and this version").</summary>
+        static bool OtherWindows(XmlNode drv, PcInfo pc)
+        {
+            for (var p = drv.ParentNode; p != null && p.Name != "Package"; p = p.ParentNode)
+                if ((p.Name == "And" || p.Name == "DetectInstall") && Holds(p, pc) == false) return true;
+            return false;
         }
 
         /// <summary>
         /// Newer drivers in one package description (read from url). The installer lies next to it; its
         /// SHA-256 is in Files/Installer/File/CRC, the silent command in Install/Cmdline, success codes in Install/@rc.
         /// </summary>
-        public static List<VendorUpdate> Package(XmlDocument doc, string url, IList<Device> devices)
+        public static List<VendorUpdate> Package(XmlDocument doc, string url, IList<Device> devices, PcInfo pc)
         {
             var root = doc.DocumentElement;
             if (root == null) return null;
+            // The lists for Windows 10 and 11 share packages, and some are for one of them only.
+            var needs = root.SelectSingleNode("Dependencies");
+            if (needs != null && Holds(needs, pc) == false) return null;
             var list = new List<VendorUpdate>();
             string title = Text(root.SelectSingleNode("Title/Desc[@id='EN']")) ?? Text(root.SelectSingleNode("Title/Desc")) ?? "";
             string folder = url.Substring(0, url.LastIndexOf('/') + 1);
@@ -463,6 +571,7 @@ namespace DriveUp
             string packageVersion = root.Attributes["version"] != null ? root.Attributes["version"].Value.TrimEnd('^').Trim() : "";
             foreach (XmlNode drv in root.SelectNodes("DetectInstall//_Driver"))
             {
+                if (OtherWindows(drv, pc)) continue;
                 // The driver's own version; some packages give only its date (<Date>) — then the date decides, never
                 // the package number (a package 1.2.0 next to driver 31.0.15 was offered for ever).
                 string own = Text(drv.SelectSingleNode("Version"));
@@ -493,6 +602,11 @@ namespace DriveUp
 
         static void Installer(XmlElement root, string folder, VendorUpdate v)
         {
+            var reboot = root.SelectSingleNode("Reboot") as XmlElement;
+            int type;
+            if (reboot != null && int.TryParse(reboot.GetAttribute("type"), out type)) v.RebootType = type;
+            // 1 and 4: the package restarts or shuts down the PC by itself, in the middle of the others: its page only.
+            if (v.RebootType == 1 || v.RebootType == 4) return;
             string name = Text(root.SelectSingleNode("Files/Installer/File/Name")), hash = Text(root.SelectSingleNode("Files/Installer/File/CRC"));
             if (name == null || !Regex.IsMatch(name, @"^[\w.-]+\.exe$", RegexOptions.IgnoreCase) || hash == null || !Regex.IsMatch(hash, "^[0-9A-Fa-f]{64}$")) return;
             if (!VendorInstall.Allowed("Lenovo", folder + name)) return;

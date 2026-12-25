@@ -248,7 +248,8 @@ namespace DriveUp
 
         /// <summary>
         /// When the adapter (its interface GUID) connected anew over the last days, leaving out the connections that
-        /// come with switching on, restarting, waking up and modern standby — those are not drops.
+        /// come with switching on, restarting, waking up, modern standby and DriveUP's own restarts of the card — those
+        /// are not drops.
         /// </summary>
         public static List<DateTime> Reconnects(string guid, int days)
         {
@@ -264,6 +265,7 @@ namespace DriveUp
                             (e.Id == 1 && prov == "Microsoft-Windows-Power-Troubleshooter");
                 if (wake && e.TimeCreated.HasValue) starts.Add(e.TimeCreated.Value);
             }
+            var own = NicRestart.Restarts(guid);
             // NetworkProfile 4001 with state 0 ("identifying"): the interface has just come up and looks for its network.
             foreach (var e in Read("Microsoft-Windows-NetworkProfile/Operational", "*[System[EventID=4001 and TimeCreated[timediff(@SystemTime) <= " + ms + "]]]"))
             {
@@ -272,11 +274,20 @@ namespace DriveUp
                 if (!g.Trim('{', '}').Equals(guid.Trim('{', '}'), StringComparison.OrdinalIgnoreCase)) continue;
                 if (Convert.ToString(e.Properties[1].Value) != "0") continue;
                 var t = e.TimeCreated.Value;
-                if (starts.Any(s => t >= s.AddSeconds(-30) && t <= s.AddMinutes(4))) continue;
+                if (starts.Any(s => t >= s.AddSeconds(-30) && t <= s.AddMinutes(4)) || OwnRestart(t, own)) continue;
                 result.Add(t);
             }
             result.Sort();
             return result;
+        }
+
+        /// <summary>
+        /// A connection within a minute of DriveUP's own restart of the card (noted once the card is on again): made by a
+        /// fix, not a drop.
+        /// </summary>
+        public static bool OwnRestart(DateTime at, List<DateTime> restarts)
+        {
+            return restarts.Any(r => at >= r.AddSeconds(-30) && at <= r.AddMinutes(1));
         }
 
         /// <summary>"Another device on the network has this IP address" (Tcpip 4199) over the last days.</summary>

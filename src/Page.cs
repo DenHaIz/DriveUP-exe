@@ -1,5 +1,4 @@
 using System;
-using System.Drawing;
 using System.Windows.Forms;
 
 namespace DriveUp
@@ -32,6 +31,24 @@ namespace DriveUp
     /// <summary>One tab of the main window.</summary>
     abstract class Page : BufferedPanel, IScalable
     {
+        /// <summary>The window's border is being dragged: only what is in sight is laid out, the rest follows at the end (<see cref="Rest"/>).</summary>
+        internal static bool Dragged;
+        /// <summary>The window goes to another size at once (the whole screen and back): things stand at their places, Windows does the movement.</summary>
+        internal static bool Jump;
+        /// <summary>The zoom its controls have.</summary>
+        internal float Scaled = Theme.Zoom;
+        /// <summary>Lays out what was left out meanwhile.</summary>
+        public virtual void Rest() { }
+        /// <summary>The rows of its lists to the height they have now.</summary>
+        public void Fit() { Fit(this); }
+        static void Fit(Control c)
+        {
+            var list = c as ThemedListView;
+            if (list != null) { list.FitRows(); return; }
+            foreach (Control child in c.Controls) Fit(child);
+        }
+        protected static bool Now(Control c) { return !Dragged || c.Visible; }
+
         /// <summary>Re-applies sizes set in design pixels and lays the page out again.</summary>
         public virtual void ApplyScale() { }
 

@@ -60,38 +60,86 @@ namespace DriveUp
         [DllImport("kernel32.dll", SetLastError = true)]
         static extern bool GetFileInformationByHandle(Microsoft.Win32.SafeHandles.SafeFileHandle file, out BY_HANDLE_FILE_INFORMATION info);
 
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        static extern Microsoft.Win32.SafeHandles.SafeFileHandle CreateFileW(string name, uint access, uint share, IntPtr sec, uint disposition, uint flags, IntPtr template);
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        static extern uint GetFinalPathNameByHandleW(Microsoft.Win32.SafeHandles.SafeFileHandle file, System.Text.StringBuilder path, uint size, uint flags);
+        [DllImport("kernel32.dll", SetLastError = true)]
+        static extern bool SetFileInformationByHandle(Microsoft.Win32.SafeHandles.SafeFileHandle file, int kind, ref byte data, int size);
+
         /// <summary>
-        /// Before DriveUP (as administrator) writes one of its own files in a folder others may write — the .ini and
-        /// the journal next to a portable exe: a link or a second hard link put there in its place is removed (only
-        /// that name goes, never the file it points to), so the write cannot land in a file of Windows or of someone else.
+        /// Takes one of DriveUP's own old files out of a folder anyone may write to: hands over its text and, when
+        /// <paramref name="keep"/> says it is safely stored, deletes it. All through one handle, and only the file with that very
+        /// name: a link anywhere on the way ends at another name (or is a second name of a file) and is left alone.
         /// </summary>
-        public static void Unlink(string path)
+        public static void TakeOver(string path, long maxBytes, Func<string, bool> keep)
         {
+            // Read and delete; nobody writes to it meanwhile.
+            using (var h = CreateFileW(path, 0x80000000 | 0x00010000, 1, IntPtr.Zero, 3, 0, IntPtr.Zero))
+            {
+                if (h.IsInvalid) return;
+                BY_HANDLE_FILE_INFORMATION info;
+                if (!GetFileInformationByHandle(h, out info) || info.Links != 1) return;
+                var real = new System.Text.StringBuilder(1024);
+                uint n = GetFinalPathNameByHandleW(h, real, (uint)real.Capacity, 0);
+                if (n == 0 || n >= real.Capacity || !Path.GetFileName(real.ToString()).Equals(Path.GetFileName(path), StringComparison.OrdinalIgnoreCase)) return;
+                using (var fs = new FileStream(h, FileAccess.Read))
+                {
+                    if (fs.Length > maxBytes) return;
+                    if (!keep(new StreamReader(fs, System.Text.Encoding.UTF8).ReadToEnd())) return;
+                    byte yes = 1;
+                    SetFileInformationByHandle(h, 4 /* FileDispositionInfo */, ref yes, 1);
+                }
+            }
+        }
+
+        /// <summary>
+        /// Deletes one of DriveUP's own folders whole. Read-only files (archives keep that mark) go too, links are removed
+        /// and not followed, and a file still in use does not save the others. True when nothing is left.
+        /// </summary>
+        public static bool DeleteTree(string dir)
+        {
+            if (string.IsNullOrEmpty(dir)) return true;
+            bool all = true;
             try
             {
-                var attr = File.GetAttributes(path);   // the name itself (a link is not followed); throws when absent
-                if ((attr & FileAttributes.ReparsePoint) != 0 && IsLink(path))
-                {
-                    if ((attr & FileAttributes.Directory) != 0) Directory.Delete(path, false);   // the junction alone
-                    else File.Delete(path);
-                    return;
-                }
-                if ((attr & FileAttributes.Directory) != 0) return;
-                bool shared;
-                using (var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
-                {
-                    BY_HANDLE_FILE_INFORMATION info;
-                    shared = GetFileInformationByHandle(fs.SafeFileHandle, out info) && info.Links > 1;
-                }
-                if (shared) File.Delete(path);
+                if (!Directory.Exists(dir)) return true;
+                if (IsLink(dir)) { Directory.Delete(dir, false); return true; }
+                foreach (string f in Directory.GetFiles(dir))
+                    try { File.Delete(f); }
+                    catch (UnauthorizedAccessException)
+                    {
+                        try { File.SetAttributes(f, FileAttributes.Normal); File.Delete(f); } catch { all = false; }
+                    }
+                    catch { all = false; }
+                foreach (string d in Directory.GetDirectories(dir)) if (!DeleteTree(d)) all = false;
+                if (!all) return false;
+                try { Directory.Delete(dir, false); }
+                catch (Exception) { File.SetAttributes(dir, FileAttributes.Directory); Directory.Delete(dir, false); }
+                // Without administrator rights the folders stand together in one of %TEMP%: it goes with the last of them.
+                string parent = Path.GetDirectoryName(dir);
+                if (!Elevated && parent != null && parent.Equals(Path.Combine(Path.GetTempPath(), "DriveUP"), StringComparison.OrdinalIgnoreCase))
+                    try { Directory.Delete(parent, false); } catch { }
+                return true;
             }
-            catch { }
+            catch { return false; }
+        }
+
+        /// <summary>The program that made this staging folder ("DriveUP-4d2-…") still runs.</summary>
+        static bool Alive(string dir)
+        {
+            var part = Path.GetFileName(dir).Split('-');
+            int id;
+            if (part.Length < 3 || !int.TryParse(part[1], System.Globalization.NumberStyles.HexNumber, System.Globalization.CultureInfo.InvariantCulture, out id)) return true;
+            try { using (var p = System.Diagnostics.Process.GetProcessById(id)) return !p.HasExited; }
+            catch (ArgumentException) { return false; }
+            catch { return true; }
         }
 
         /// <summary>
         /// Staging folders left by an earlier run (closed mid-download, power cut) are removed at start:
-        /// only DriveUP-* under %SystemRoot%\Temp, older than half a day, never through a link, and only those
-        /// DriveUP itself made (see <see cref="Ours"/>).
+        /// only DriveUP-* under %SystemRoot%\Temp, never through a link, and only those DriveUP itself made (see
+        /// <see cref="Ours"/>). An hour after its program has gone (an installer may still read from there), or after half a day.
         /// </summary>
         public static void CleanStale()
         {
@@ -103,8 +151,8 @@ namespace DriveUp
                 {
                     try
                     {
-                        if (IsLink(dir) || DateTime.UtcNow - Directory.GetCreationTimeUtc(dir) < TimeSpan.FromHours(12) || !Ours(dir)) continue;
-                        Directory.Delete(dir, true);
+                        if (IsLink(dir) || DateTime.UtcNow - Directory.GetLastWriteTimeUtc(dir) < TimeSpan.FromHours(Alive(dir) ? 12 : 1) || !Ours(dir)) continue;
+                        DeleteTree(dir);
                     }
                     catch { }
                 }
@@ -150,7 +198,7 @@ namespace DriveUp
             string root = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows), "Temp");
             for (int attempt = 0; attempt < 5; attempt++)
             {
-                string dir = Path.Combine(root, "DriveUP-" + Guid.NewGuid().ToString("N").Substring(0, 16));
+                string dir = Path.Combine(root, "DriveUP-" + System.Diagnostics.Process.GetCurrentProcess().Id.ToString("x") + "-" + Guid.NewGuid().ToString("N").Substring(0, 16));
                 if (Directory.Exists(dir) || File.Exists(dir)) continue;
                 var sec = new DirectorySecurity();
                 sec.SetAccessRuleProtection(true, false);
@@ -177,15 +225,17 @@ namespace DriveUp
 
         /// <summary>
         /// Copies a folder (links skipped) into a new protected staging folder; null when it is larger
-        /// than the limits (then the caller checks the .inf hash instead of copying).
+        /// than the limits or a part of it may not be read (a drive's root always has such folders).
         /// </summary>
         public static string StageCopy(string from, long maxBytes, int maxFiles)
         {
             long bytes = 0;
             int files = 0;
-            if (!Measure(from, ref bytes, ref files, maxBytes, maxFiles, 0)) return null;
+            try { if (!Measure(from, ref bytes, ref files, maxBytes, maxFiles, 0)) return null; }
+            catch (UnauthorizedAccessException) { return null; }
             string to = NewStaging();
-            Copy(from, to, 0);
+            try { Copy(from, to, 0); }
+            catch { DeleteTree(to); throw; }   // a full disk: the half that fitted goes
             return to;
         }
 
@@ -204,13 +254,25 @@ namespace DriveUp
                     if (IsLink(d)) return null;
             }
             string to = NewStaging();
-            foreach (var rel in files)
+            try
             {
-                string target = Path.Combine(to, rel);
-                Directory.CreateDirectory(Path.GetDirectoryName(target));
-                File.Copy(Path.Combine(root, rel), target, false);
+                foreach (var rel in files)
+                {
+                    string target = Path.Combine(to, rel);
+                    Directory.CreateDirectory(Path.GetDirectoryName(target));
+                    File.Copy(Path.Combine(root, rel), target, false);
+                }
             }
+            catch { DeleteTree(to); throw; }
             return to;
+        }
+
+        /// <summary>A folder on another computer ("\\server\share", or a drive letter given to one).</summary>
+        public static bool IsNetwork(string path)
+        {
+            if (path.StartsWith(@"\\", StringComparison.Ordinal)) return true;
+            try { return new DriveInfo(path.Substring(0, 1)).DriveType == DriveType.Network; }
+            catch { return false; }
         }
 
         static bool Measure(string dir, ref long bytes, ref int files, long maxBytes, int maxFiles, int depth)
@@ -245,14 +307,15 @@ namespace DriveUp
         /// <summary>
         /// Creates a folder that did not exist, with these permissions from its first moment; false if something
         /// with that name is already there (Directory.CreateDirectory would quietly reuse a folder someone else made).
+        /// sec null: the permissions of the folder it is in.
         /// </summary>
         public static bool CreateNew(string path, DirectorySecurity sec)
         {
-            byte[] sd = sec.GetSecurityDescriptorBinaryForm();
+            byte[] sd = sec != null ? sec.GetSecurityDescriptorBinaryForm() : new byte[1];
             var pin = GCHandle.Alloc(sd, GCHandleType.Pinned);
             try
             {
-                var sa = new SECURITY_ATTRIBUTES { Length = Marshal.SizeOf(typeof(SECURITY_ATTRIBUTES)), Descriptor = pin.AddrOfPinnedObject() };
+                var sa = new SECURITY_ATTRIBUTES { Length = Marshal.SizeOf(typeof(SECURITY_ATTRIBUTES)), Descriptor = sec != null ? pin.AddrOfPinnedObject() : IntPtr.Zero };
                 if (CreateDirectoryW(path, ref sa)) return true;
                 int err = Marshal.GetLastWin32Error();
                 if (err == 183 /* ERROR_ALREADY_EXISTS */) return false;

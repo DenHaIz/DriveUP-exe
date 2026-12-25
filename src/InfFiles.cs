@@ -7,10 +7,16 @@ using System.IO;
 using System.Linq;
 using System.Runtime.InteropServices;
 using System.Text;
+using System.Text.RegularExpressions;
 
 namespace DriveUp
 {
-    enum InfState { Ready, Installing, Installed, Staged, Failed }
+    enum InfState
+    {
+        Ready, Installing, Installed, Staged, Failed,
+        /// <summary>The install was stopped before its turn: not an error, stays ticked for another try.</summary>
+        NotStarted
+    }
 
     /// <summary>A driver .inf found in a folder, archive or file the user gave us.</summary>
     class InfDriver : IRowInfo, ICheckRow, ISortable
@@ -29,6 +35,8 @@ namespace DriveUp
         public bool IsChecked;
         public InfState State;
         public string Error = "";
+        /// <summary>Its install was given up on and may still be running: not to be started a second time.</summary>
+        public bool LeftRunning;
         /// <summary>From the download queue (Updates tab); a vendor's installer is run instead of an .inf.</summary>
         public DownloadJob Job;
         public bool IsInstaller { get { return Job != null && Job.IsInstaller; } }
@@ -55,6 +63,7 @@ namespace DriveUp
                     case InfState.Installed: return L.T("Установлен", "Installed");
                     case InfState.Staged: return L.T("Добавлен в хранилище", "Added to the store");
                     case InfState.Failed: return Error;
+                    case InfState.NotStarted: return L.T("Не начато — установка прервана", "Not started — the install was stopped");
                     default: return Matches.Count > 0 || IsInstaller ? L.T("Готов к установке", "Ready to install") : L.T("Добавится в хранилище", "Goes to the store");
                 }
             }
@@ -67,7 +76,7 @@ namespace DriveUp
         {
             get { return State == InfState.Failed ? RowKind.Danger : (WrongArch || !IsDevice ? RowKind.Dim : RowKind.Normal); }
         }
-        public string IconPath { get { return "class:" + ClassGuid; } }
+        public string Sign { get { return Devices.SignOfGuid(ClassGuid); } }
         public int Dot
         {
             get
@@ -75,7 +84,7 @@ namespace DriveUp
                 switch (State)
                 {
                     case InfState.Installed: return 1;
-                    case InfState.Staged: return 4;
+                    case InfState.Staged: return 2;
                     case InfState.Failed: return 3;
                     case InfState.Installing: return 4;
                     default: return Matches.Count > 0 ? 4 : 2;
@@ -102,56 +111,74 @@ namespace DriveUp
         [DllImport("newdev.dll", CharSet = CharSet.Unicode, SetLastError = true)]
         static extern bool DiInstallDriverW(IntPtr hwndParent, string infPath, int flags, out bool needReboot);
 
-        const int MaxInfs = 400;
+        /// <summary>Files looked at in one go, and different drivers taken from them (a driver pack repeats the same .inf many times).</summary>
+        const int MaxFiles = 5000;
+        public const int MaxDrivers = 1000;
         static readonly List<string> tempDirs = new List<string>();
 
         /// <summary>
         /// .inf files in a folder (recursively), an .inf itself, or inside a .zip / .cab (unpacked to
-        /// %TEMP%). Installers (.exe / .msi) are reported in <paramref name="installers"/>.
+        /// a protected folder). Installers (.exe / .msi) are reported in <paramref name="installers"/>. cut: there were
+        /// more files than are looked at. stop: asked now and then, ends unpacking early.
         /// </summary>
-        public static List<string> Collect(IEnumerable<string> paths, List<string> installers, List<string> errors)
+        public static List<string> Collect(IEnumerable<string> paths, List<string> installers, List<string> errors, out bool cut, Func<bool> stop, List<string> unpacked)
         {
             var found = new List<string>();
+            cut = false;
             foreach (string raw in paths)
             {
-                string path = raw.Trim().Trim('"');
+                if (stop()) break;
+                string path = UserShell.Unmapped(raw.Trim().Trim('"'));
                 try
                 {
-                    if (Directory.Exists(path)) Walk(path, found, 0);
+                    if (Directory.Exists(path)) Walk(path, found, 0, ref cut, errors);
                     else if (File.Exists(path))
                     {
                         string ext = System.IO.Path.GetExtension(path).ToLowerInvariant();
                         if (ext == ".inf") found.Add(path);
-                        else if (ext == ".zip") Walk(Unzip(path), found, 0);
-                        else if (ext == ".cab") Walk(Uncab(path), found, 0);
+                        else if (ext == ".zip" || ext == ".cab")
+                        {
+                            string dir = ext == ".zip" ? Unzip(path, stop) : Uncab(path, stop);
+                            unpacked.Add(dir);
+                            Walk(dir, found, 0, ref cut, errors);
+                        }
                         else if (ext == ".exe" || ext == ".msi") installers.Add(path);
                         else errors.Add(System.IO.Path.GetFileName(path) + ": " + L.T("не драйвер (нужна папка, .inf, .zip или .cab)", "not a driver (a folder, .inf, .zip or .cab is needed)"));
                     }
+                    else if (path.Length > 2 && path[1] == ':' && !Directory.Exists(path.Substring(0, 2) + "\\"))
+                        errors.Add(path + ": " + L.T("этот диск не виден программе с правами администратора — скопируйте файлы на диск компьютера", "a program with administrator rights does not see this drive — copy the files to the computer's own disk"));
+                    else errors.Add(System.IO.Path.GetFileName(path) + ": " + L.T("не найден", "not found"));
                 }
                 catch (Exception ex)
                 {
                     errors.Add(System.IO.Path.GetFileName(path) + ": " + ex.Message);
                 }
-                if (found.Count >= MaxInfs) break;
+                if (cut) break;
             }
-            return found.Distinct(StringComparer.OrdinalIgnoreCase).Take(MaxInfs).ToList();
+            return found.Distinct(StringComparer.OrdinalIgnoreCase).ToList();
         }
 
-        static void Walk(string dir, List<string> found, int depth)
+        static void Walk(string dir, List<string> found, int depth, ref bool cut, List<string> errors)
         {
-            if (depth > 12 || found.Count >= MaxInfs) return;
+            if (depth > 12 || cut) return;
             try
             {
-                foreach (var f in Directory.GetFiles(dir, "*.inf")) found.Add(f);
+                foreach (var f in Directory.GetFiles(dir, "*.inf"))
+                {
+                    // (Windows also gives "x.info" and "x.inf_loc" for this pattern.)
+                    if (!System.IO.Path.GetExtension(f).Equals(".inf", StringComparison.OrdinalIgnoreCase)) continue;
+                    if (found.Count >= MaxFiles) { cut = true; return; }
+                    found.Add(f);
+                }
                 foreach (var d in Directory.GetDirectories(dir))
                 {
                     // Junctions and symbolic links are skipped; OneDrive folders are not links and are walked.
-                    if (SafePath.IsLink(d)) continue;
-                    Walk(d, found, depth + 1);
+                    if (SafePath.IsLink(d) || depth == 0 && Regex.IsMatch(d, @"^.:\\(System Volume Information|\$Recycle\.Bin|Recovery)$", RegexOptions.IgnoreCase)) continue;
+                    Walk(d, found, depth + 1, ref cut, errors);
                 }
             }
-            catch (UnauthorizedAccessException) { }
-            catch (IOException) { }
+            catch (UnauthorizedAccessException) { errors.Add(dir + ": " + L.T("нет доступа к папке", "no access to the folder")); }
+            catch (IOException ex) { errors.Add(dir + ": " + ex.Message); }
         }
 
         /// <summary>
@@ -212,16 +239,23 @@ namespace DriveUp
                                 key = path;
                             }
                         }
-                        if (copy == null) copy = SafePath.StageCopy(dir, 4L << 30, 20000);
-                        if (copy != null) lock (tempDirs) tempDirs.Add(copy);
-                        copies[key] = copy;
+                        if (copy == null)
+                        {
+                            copy = SafePath.StageCopy(dir, 4L << 30, 20000);
+                            key = dir;
+                        }
+                        if (copy != null)
+                        {
+                            lock (tempDirs) tempDirs.Add(copy);
+                            copies[key] = copy;
+                        }
                     }
                     // Never installed in place: in a folder the user can write, the .inf and its catalog could be swapped
                     // for another signed package between the check below and the install.
                     if (copy == null)
                     {
-                        error = L.T("Папка с драйвером слишком большая (больше 4 ГБ или 20 000 файлов) — распакуйте драйвер в отдельную папку и добавьте её",
-                                    "The driver's folder is too large (over 4 GB or 20,000 files) — unpack the driver into a folder of its own and add that");
+                        error = L.T("Папка с драйвером слишком большая (больше 4 ГБ или 20 000 файлов) или читается не вся — распакуйте драйвер в отдельную папку и добавьте её",
+                                    "The driver's folder is too large (over 4 GB or 20,000 files) or cannot be read whole — unpack the driver into a folder of its own and add that");
                         return null;
                     }
                     path = System.IO.Path.Combine(copy, System.IO.Path.GetFileName(path));
@@ -246,9 +280,22 @@ namespace DriveUp
             }
         }
 
-        static string Unzip(string zip)
+        /// <summary>A stopped unpacking leaves nothing behind (up to 4 GB otherwise, until DriveUP closes).</summary>
+        public static void Discard(string dir)
+        {
+            // (What is in use stays listed: closing tries again.)
+            if (SafePath.DeleteTree(dir)) lock (tempDirs) tempDirs.Remove(dir);
+        }
+
+        static string Unzip(string zip, Func<bool> stop)
         {
             string dir = NewTemp();
+            try { return Unzip(zip, dir, stop); }
+            catch { Discard(dir); throw; }
+        }
+
+        static string Unzip(string zip, string dir, Func<bool> stop)
+        {
             string root = dir.TrimEnd('\\') + "\\";
             // Entry by entry, within limits: a small zip that unpacks to tens of gigabytes would fill the system drive
             // (the folder is in %SystemRoot%\Temp). Every entry must land inside the folder ("zip slip").
@@ -260,6 +307,7 @@ namespace DriveUp
                 if (archive.Entries.Count > MaxEntries) throw new IOException(L.T("в архиве слишком много файлов", "the archive has too many files"));
                 foreach (var e in archive.Entries)
                 {
+                    if (stop()) break;
                     string target = System.IO.Path.GetFullPath(System.IO.Path.Combine(dir, e.FullName));
                     if (!target.StartsWith(root, StringComparison.OrdinalIgnoreCase)) throw new IOException(L.T("архив пытается записать файлы вне своей папки", "the archive tries to write outside its folder"));
                     if (e.FullName.EndsWith("/") || e.FullName.EndsWith("\\")) { Directory.CreateDirectory(target); continue; }
@@ -273,7 +321,7 @@ namespace DriveUp
                         var buf = new byte[81920];
                         long left = e.Length;
                         int n;
-                        while ((n = src.Read(buf, 0, buf.Length)) > 0)
+                        while ((n = src.Read(buf, 0, buf.Length)) > 0 && !stop())
                         {
                             left -= n;
                             if (left < 0) throw new IOException(L.T("архив повреждён", "the archive is damaged"));
@@ -282,11 +330,37 @@ namespace DriveUp
                     }
                 }
             }
+            if (stop()) throw new OperationCanceledException();
             return dir;
         }
 
-        static string Uncab(string cab)
+        /// <summary>How long a .cab may take: 3 minutes, and a second more for every 2 MB (a graphics driver is over a gigabyte, disks can be slow).</summary>
+        static TimeSpan UncabLimit(long bytes)
         {
+            return TimeSpan.FromSeconds(180 + bytes / (2 << 20));
+        }
+
+        /// <summary>Why unpacking must end (null: it may go on).</summary>
+        static string TooMuch(string dir)
+        {
+            try
+            {
+                if (new DriveInfo(System.IO.Path.GetPathRoot(dir)).AvailableFreeSpace < 300L << 20) return L.T("на диске кончается место", "the disk is running out of space");
+                long sum = 0;
+                foreach (var f in new DirectoryInfo(dir).EnumerateFiles("*", SearchOption.AllDirectories)) sum += f.Length;
+                return sum > 4L << 30 ? L.T("архив распаковывается больше чем в 4 ГБ", "the archive unpacks to more than 4 GB") : null;
+            }
+            catch { return null; }
+        }
+
+        static string Uncab(string cab, Func<bool> stop)
+        {
+            // expand.exe copies anything that is not a cabinet as it is and reports success: "no drivers here" was said
+            // of a broken download.
+            var head = new byte[4];
+            using (var f = File.OpenRead(cab))
+                if (f.Read(head, 0, 4) < 4 || Encoding.ASCII.GetString(head) != "MSCF")
+                    throw new IOException(L.T("архив .cab повреждён", "the .cab archive is damaged"));
             string dir = NewTemp();
             var psi = new ProcessStartInfo(System.IO.Path.Combine(Environment.SystemDirectory, "expand.exe"),
                 "\"" + cab + "\" -F:* \"" + dir + "\"")
@@ -295,13 +369,27 @@ namespace DriveUp
             };
             using (var p = Process.Start(psi))
             {
-                if (!p.WaitForExit(180000))
+                var until = DateTime.UtcNow + UncabLimit(new FileInfo(cab).Length);
+                bool ended;
+                string much = null;
+                var look = DateTime.UtcNow.AddSeconds(2);
+                while (!(ended = p.WaitForExit(200)) && DateTime.UtcNow < until && !stop() && much == null)
                 {
-                    try { p.Kill(); } catch { }
+                    if (DateTime.UtcNow < look) continue;
+                    // A cabinet says nothing of its size beforehand: it is watched as it grows, and so is the disk.
+                    much = TooMuch(dir);
+                    look = DateTime.UtcNow.AddSeconds(2);
+                }
+                if (!ended || stop())
+                {
+                    if (!ended) try { p.Kill(); p.WaitForExit(5000); } catch { }
+                    Discard(dir);
+                    if (stop()) throw new OperationCanceledException();
+                    if (much != null) throw new IOException(much);
                     throw new IOException(L.T("архив .cab распаковывается слишком долго", "the .cab archive takes too long to unpack"));
                 }
                 // expand.exe also refuses entries with "..\" in their names (non-zero exit code).
-                if (p.ExitCode != 0) throw new IOException(L.T("не удалось распаковать архив .cab", "could not unpack the .cab archive"));
+                if (p.ExitCode != 0) { Discard(dir); throw new IOException(L.T("не удалось распаковать архив .cab", "could not unpack the .cab archive")); }
             }
             return dir;
         }
@@ -319,7 +407,7 @@ namespace DriveUp
                     lock (VendorInstall.StillRunning)
                         inUse = VendorInstall.StillRunning.Any(r => (r.TrimEnd(Path.DirectorySeparatorChar) + Path.DirectorySeparatorChar)
                                                                     .StartsWith(root, StringComparison.OrdinalIgnoreCase));
-                    if (!inUse) try { Directory.Delete(d, true); } catch { }
+                    if (!inUse) SafePath.DeleteTree(d);
                 }
                 tempDirs.Clear();
             }
@@ -394,7 +482,8 @@ namespace DriveUp
                 {
                     int eq = line.IndexOf('=');
                     string rhs = eq >= 0 ? line.Substring(eq + 1) : line;
-                    var parts = rhs.Split(',').Select(x => Unquote(x.Trim())).Where(x => x.Length > 0).ToList();
+                    // The section may be named through a string too: "%Mfg% = %Wintun.Name%, NTamd64".
+                    var parts = rhs.Split(',').Select(resolve).Where(x => x.Length > 0).ToList();
                     if (parts.Count == 0) continue;
                     string baseName = parts[0];
                     var names = new List<string>();
@@ -423,7 +512,7 @@ namespace DriveUp
                             var items = m.Substring(e2 + 1).Split(',');
                             for (int i = 1; i < items.Length; i++)
                             {
-                                string id = Unquote(items[i].Trim());
+                                string id = resolve(items[i]);
                                 if (id.Length > 0 && ids.Add(id)) d.HardwareIds.Add(id);
                             }
                         }
@@ -561,7 +650,8 @@ namespace DriveUp
         /// <summary>
         /// "NTamd64.10.0...22000": a models section only for Windows 10.0 build 22000 and later (Windows 11). Such a
         /// section does not apply to Windows 10, and a package that has only it does not suit the device there.
-        /// Format: NT[arch][.major[.minor[.productType[.suiteMask[.build]]]]].
+        /// Format: NT[arch][.major[.minor[.productType[.suiteMask[.build]]]]]. "NTamd64.10.0.1" is for Windows 10 / 11
+        /// only: on a Windows Server (product type 3, a domain controller 2) it does not count.
         /// </summary>
         static bool ForThisBuild(string decoration)
         {
@@ -572,8 +662,37 @@ namespace DriveUp
                 minor = p.Length > 2 && int.TryParse(p[2], out minor) ? minor : 0;
                 if (major > 10 || (major == 10 && minor > 0)) return false;
             }
+            int product;
+            if (p.Length > 3 && Number(p[3], out product) && ProductType != 0 && product != ProductType) return false;
             if (p.Length > 5 && int.TryParse(p[5], out build) && OsInfo.Build > 0 && build > OsInfo.Build) return false;
             return true;
+        }
+
+        /// <summary>A number the way .inf files write it: "3" or "0x3".</summary>
+        static bool Number(string s, out int n)
+        {
+            return s.StartsWith("0x", StringComparison.OrdinalIgnoreCase)
+                ? int.TryParse(s.Substring(2), NumberStyles.AllowHexSpecifier, CultureInfo.InvariantCulture, out n)
+                : int.TryParse(s, NumberStyles.None, CultureInfo.InvariantCulture, out n);
+        }
+
+        /// <summary>1 = Windows 10 / 11, 2 = domain controller, 3 = server (VER_NT_*); 0 when unknown.</summary>
+        static readonly int ProductType = ReadProductType();
+
+        static int ReadProductType()
+        {
+            try
+            {
+                using (var k = Microsoft.Win32.Registry.LocalMachine.OpenSubKey(@"SYSTEM\CurrentControlSet\Control\ProductOptions"))
+                    switch (k != null ? Convert.ToString(k.GetValue("ProductType")).ToUpperInvariant() : "")
+                    {
+                        case "WINNT": return 1;
+                        case "LANMANNT": return 2;
+                        case "SERVERNT": return 3;
+                    }
+            }
+            catch { }
+            return 0;
         }
 
         static string StripComment(string s)
@@ -588,6 +707,35 @@ namespace DriveUp
         }
 
         // ---------- installing ----------
+
+        /// <summary>
+        /// After a successful install, did any device it is for really take this package? DiInstallDriver also says yes
+        /// when the package only went to the store. now: the devices read after the install. True when it cannot be
+        /// told: Windows does not show the .inf of extensions and components, and a device may be away for the moment.
+        /// </summary>
+        public static bool TakenByDevice(InfDriver d, List<Device> now)
+        {
+            // Without a known device every device is asked: the match is DriveUP's own reading of the .inf.
+            bool known = d.Matches.Count > 0;
+            if (now == null || now.Count == 0 || d.Hash.Length == 0 || !DriverStore.UseVisible(d.ClassGuid)) return known;
+            var ids = new HashSet<string>(d.Matches.Select(m => m.InstanceId), StringComparer.OrdinalIgnoreCase);
+            var looked = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            bool seen = false;
+            foreach (var dev in now)
+            {
+                if (known && !ids.Contains(dev.InstanceId)) continue;
+                seen = true;
+                if (dev.InfPath.Length == 0 || dev.InfPath != System.IO.Path.GetFileName(dev.InfPath) || !looked.Add(dev.InfPath)) continue;
+                // Windows keeps every installed .inf in %WINDIR%\INF unchanged, only under a name of its own.
+                try
+                {
+                    string inf = System.IO.Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows), "INF", dev.InfPath);
+                    if (SafePath.Sha256(inf).Equals(d.Hash, StringComparison.OrdinalIgnoreCase)) return true;
+                }
+                catch { if (known) return true; }
+            }
+            return !seen;
+        }
 
         /// <summary>
         /// Adds the package to the driver store and installs it on the devices it suits best.

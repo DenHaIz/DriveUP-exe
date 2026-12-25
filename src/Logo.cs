@@ -7,14 +7,14 @@ using System.IO;
 namespace DriveUp
 {
     /// <summary>
-    /// The DriveUP mark: Lighter's open ring (crimson) with an upward arrow over a base line inside
-    /// ("update"), drawn with one line weight like Wisp's broom, on the dark gray tile. Used for the
+    /// The DriveUP mark: an open ring with an upward arrow over a base line inside ("update"), flat calm
+    /// colours, slightly rounded ends, on a graphite tile. Used for the
     /// header, the window/taskbar icon and (via tools\MakeIcon.cs) the .exe icon; the big button on
     /// the Updates tab draws the same parts large (UpdateRing).
     /// </summary>
     static class Logo
     {
-        /// <summary>Colour of the mark: crimson, like the accent (the big ring on the Updates tab follows it).</summary>
+        /// <summary>Crimson, like the accent: the big ring on the Updates tab and the drop zone.</summary>
         public static readonly Color Mark = Color.FromArgb(0xD6, 0x30, 0x4F);
 
         public const float SolidStart = 270f;   // 12 o'clock (GDI angles grow clockwise from 3 o'clock)
@@ -35,8 +35,8 @@ namespace DriveUp
             }
         }
 
-        static readonly Color TileTop = Color.FromArgb(0x33, 0x35, 0x3B);
-        static readonly Color TileBottom = Color.FromArgb(0x27, 0x28, 0x2C);
+        /// <summary>The mark's own colours: a touch richer than the accent, thin lines look paler than large areas.</summary>
+        static readonly Color Tile = Color.FromArgb(0x26, 0x28, 0x2D), Ring = Color.FromArgb(0xDE, 0x25, 0x45), Arrow = Ring;
 
         /// <summary>
         /// The tiled mark at a whole-pixel spot, from a supersampled picture (see <see cref="Render"/>):
@@ -65,12 +65,6 @@ namespace DriveUp
 
             float size = Math.Min(r.Width, r.Height);
             var box = new RectangleF(r.X + (r.Width - size) / 2, r.Y + (r.Height - size) / 2, size, size);
-            if (tile)
-            {
-                using (var path = Theme.RoundRect(box, size * 0.22f))
-                using (var b = new LinearGradientBrush(new PointF(0, box.Top - 1), new PointF(0, box.Bottom + 1), TileTop, TileBottom))
-                    g.FillPath(b, path);
-            }
             // Everything below is drawn in a 256 x 256 box.
             g.TranslateTransform(box.X, box.Y);
             g.ScaleTransform(size / 256f, size / 256f);
@@ -78,13 +72,18 @@ namespace DriveUp
             // Small icons (tray, title bar) get heavier lines so the mark survives 16 px.
             float look = shown > 0 ? shown : size;
             bool small = look < 40;
-            float ringW = look < 24 ? 24 : (small ? 17 : 10);
-            float lineW = look < 24 ? 30 : (small ? 24 : 17);
+            float ringW = look < 24 ? 25 : (small ? 19 : 13);
+            float lineW = look < 24 ? 28 : (small ? 22 : 17);
+            if (tile)
+                using (var path = Theme.RoundRect(new RectangleF(0, 0, 256, 256), 52)) using (var b = new SolidBrush(Tile)) g.FillPath(b, path);
 
-            using (var pen = new Pen(Mark, ringW) { StartCap = LineCap.Round, EndCap = LineCap.Round })
-                g.DrawArc(pen, 40, 40, 176, 176, SolidStart, SolidSweep);
-            if (small) DrawUpload(g, Mark, lineW, 128, 78, 150, 176, 36, 72);
-            else DrawUpload(g, Mark, lineW, 128, 80, 148, 176, 34, 68);
+            using (var path = new GraphicsPath())
+            {
+                path.AddArc(40, 40, 176, 176, SolidStart, SolidSweep);
+                FillStroke(g, path, Ring, ringW);
+            }
+            if (small) DrawUpload(g, Arrow, lineW, 128, 78, 150, 176, 40, 72);
+            else DrawUpload(g, Arrow, lineW, 128, 80, 148, 176, 37, 68);
             g.Restore(state);
         }
 
@@ -130,16 +129,24 @@ namespace DriveUp
         }
 
         /// <summary>
-        /// Strokes all figures as one shape: where the shaft meets the head the paint is laid once,
-        /// so a half-transparent arrow has no darker joint.
+        /// Strokes all figures as one shape, its corners and ends a little rounded: where the shaft meets the head the paint
+        /// is laid once, so a half-transparent arrow has no darker joint.
         /// </summary>
         public static void FillStroke(Graphics g, GraphicsPath path, Color color, float width)
         {
             if (color.A < 2 || path.PointCount == 0) return;
-            using (var pen = new Pen(Color.Black, width) { StartCap = LineCap.Round, EndCap = LineCap.Round, LineJoin = LineJoin.Round })
+            // A thinner line with sharp corners, grown by a round pen to the full width.
+            float round = width * 0.24f;
+            using (var pen = new Pen(Color.Black, width - round * 2) { LineJoin = LineJoin.Miter })
+            using (var grow = new Pen(Color.Black, round * 2) { LineJoin = LineJoin.Round })
             using (var outline = (GraphicsPath)path.Clone())
             {
                 outline.Widen(pen, null, 0.08f);
+                using (var edge = (GraphicsPath)outline.Clone())
+                {
+                    edge.Widen(grow, null, 0.08f);
+                    outline.AddPath(edge, false);
+                }
                 outline.FillMode = FillMode.Winding;
                 using (var b = new SolidBrush(color)) g.FillPath(b, outline);
             }

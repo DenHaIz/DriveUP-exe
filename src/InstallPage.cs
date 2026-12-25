@@ -16,16 +16,14 @@ namespace DriveUp
     {
         readonly DropZone drop = new DropZone();
         readonly FlatButton btnFolder, btnFile, btnInstall, btnClear;
-        readonly Panel bar = new BufferedPanel(), listHost = new BufferedPanel();
+        readonly Panel bar = new BufferedPanel(), listHost = new ListFrame();
         readonly StatusText summary = new StatusText { Flags = TextFormatFlags.Right | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPadding | TextFormatFlags.EndEllipsis };
         readonly ThemedListView lv = new ThemedListView();
-        readonly ToolTip tip = new ToolTip();
+        readonly SoftTip tip = new SoftTip();
         readonly List<InfDriver> drivers = new List<InfDriver>();
         readonly object compactKey = new object();
         float compact;
         bool reading, installing;
-        // Firmware was confirmed for this install: the restart flashes it and needs the charger.
-        bool firmwareQueued;
         string lastFolder;
         /// <summary>Downloads that arrived while files were read or drivers installed: added right after.</summary>
         readonly List<DownloadJob> waiting = new List<DownloadJob>();
@@ -41,33 +39,52 @@ namespace DriveUp
             string s = Environment.GetEnvironmentVariable("DRIVEUP_HANG_MIN");
             return s != null && double.TryParse(s, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out m) && m > 0 ? m : 10;
         }
-        volatile bool stopAsked;
-        /// <summary>Stopped from the footer while nothing hangs: the driver being installed finishes, the rest are not started.</summary>
-        volatile bool stopAfterCurrent;
+        /// <summary>
+        /// The stop of one install run. An object per run: a thread left behind by an earlier run keeps its own, so a
+        /// new run cannot clear its stop and let it install after all.
+        /// </summary>
+        class RunStop
+        {
+            readonly object sync = new object();
+            bool now, handed;
+            /// <summary>Stopped from the footer while nothing hangs: the driver being installed finishes, the rest are not started.</summary>
+            public volatile bool AfterCurrent;
+
+            /// <summary>The person gave up on a hung driver.</summary>
+            public bool Now { get { lock (sync) return now; } set { lock (sync) now = value; } }
+            public bool Any { get { return AfterCurrent || Now; } }
+
+            /// <summary>A new driver's turn: not handed to Windows yet.</summary>
+            public void Next() { lock (sync) handed = false; }
+            /// <summary>The last moment a stop still keeps a driver from being installed; false: do not start.</summary>
+            public bool HandOver() { lock (sync) { if (now) return false; handed = true; return true; } }
+            public bool Handed { get { lock (sync) return handed; } }
+        }
+        RunStop stop = new RunStop();
         Activity readTask, installTask;
         /// <summary>A stop makes the reading thread's late answer stale.</summary>
-        int readRun;
+        volatile int readRun;
         DateTime itemSince = DateTime.UtcNow;
         string itemName = "";
         bool hungShown;
         System.Windows.Forms.Timer hangTimer;
-        bool Hung { get { return installing && !stopAsked && (DateTime.UtcNow - itemSince).TotalMinutes >= HangMinutes; } }
+        bool Hung { get { return installing && !stop.Now && (DateTime.UtcNow - itemSince).TotalMinutes >= HangMinutes; } }
 
         public InstallPage(IHost host) : base(host)
         {
             drop.FilesDropped += files => AddPaths(files);
-            btnFolder = new FlatButton("", "\uF12B", ButtonKind.Primary);
+            btnFolder = new FlatButton("", "@folder", ButtonKind.Primary);
             btnFolder.Click += (s, e) => PickFolder();
-            btnFile = new FlatButton("", "\uE8E5");
+            btnFile = new FlatButton("", "@file");
             btnFile.Click += (s, e) => PickFile();
             drop.Controls.Add(btnFolder);
             drop.Controls.Add(btnFile);
             drop.Resize += (s, e) => LayoutDropButtons();
             Controls.Add(drop);
 
-            btnInstall = new FlatButton("", "\uE896", ButtonKind.Primary);
+            btnInstall = new FlatButton("", "@download", ButtonKind.Primary);
             btnInstall.Click += (s, e) => { if (installing) AskStop(); else DoInstall(); };
-            btnClear = new FlatButton("", "\uE894", ButtonKind.Ghost);
+            btnClear = new FlatButton("", "@close", ButtonKind.Ghost);
             btnClear.Click += (s, e) => ClearList();
             bar.Controls.Add(btnInstall);
             bar.Controls.Add(btnClear);
@@ -77,8 +94,7 @@ namespace DriveUp
             Controls.Add(bar);
 
             lv.CheckBoxesEx = true;
-            lv.Icons = Inventory.Icons;
-            lv.DefaultGlyph = "\uE8A5";
+            lv.DefaultGlyph = "@file";
             lv.Numeric = new[] { false, false, false, true, true, false, false };
             lv.SortColumn = 5;
             lv.DotColumn = 6;
@@ -88,7 +104,6 @@ namespace DriveUp
             lv.ColumnWeights = new[] { 0.19f, 0.12f, 0.13f, 0.1f, 0.09f, 0.21f, 0.16f };
             lv.ColumnMins = new[] { 150, 90, 100, 80, 80, 140, 120 };
             lv.Dock = DockStyle.Fill;
-            listHost.Padding = new Padding(1);
             listHost.Controls.Add(lv);
             listHost.Visible = false;
             Controls.Add(listHost);
@@ -163,7 +178,7 @@ namespace DriveUp
                 bar.Visible = listHost.Visible = true;
                 btnInstall.Appear();
             }
-            Anim.Run(compactKey, 420, t =>
+            Anim.Run(compactKey, 340, t =>
             {
                 compact = Anim.Lerp(from, target, t);
                 // The drop area lays its content out for this value, so it glides along.
@@ -189,7 +204,7 @@ namespace DriveUp
         {
             base.ApplyTheme();
             foreach (Control c in Controls) c.BackColor = Theme.Current.Bg;
-            listHost.BackColor = Theme.Current.Border;
+            listHost.BackColor = Theme.Current.Surface;
             lv.ApplyTheme();
             drop.Invalidate();
         }
@@ -211,7 +226,7 @@ namespace DriveUp
                               L.T("Дата", "Date"), L.T("Подходит для", "Suits"), L.T("Состояние", "Status") };
             for (int i = 0; i < cols.Length; i++) lv.Columns[i].Text = cols[i];
             lv.EmptyText = L.T("Драйверов не найдено", "No drivers found");
-            lv.EmptyGlyph = "\uE8A5";
+            lv.EmptyGlyph = "@file";
             Render();
             LayoutDropButtons();
             LayoutBar();
@@ -270,7 +285,6 @@ namespace DriveUp
                 Version = Version.TryParse(v.VersionText, out ver) ? ver : null,
             };
             if (v.Device != null) row.Matches.Add(v.Device);
-            Inventory.EnsureClassIcon(row.ClassGuid);
             drivers.Add(row);
             if (compact < 0.01f) Render();
             else Transition.CrossFade(listHost, Render, 260);
@@ -322,45 +336,75 @@ namespace DriveUp
             int run = ++readRun;
             var task = readTask = Host.BeginTask(L.T("Чтение драйверов: распаковка…", "Reading drivers: unpacking…"), 2, 8000, () => { ReadCancelled(run); return true; });
             UpdateButtons();
-            var known = new HashSet<string>(drivers.Select(d => d.Path), StringComparer.OrdinalIgnoreCase);
+            // (One that failed may be added again: its files were changed or could not be read.)
+            var kept = drivers.Where(d => d.State != InfState.Failed || d.LeftRunning).ToList();
+            var known = new HashSet<string>(kept.Select(d => d.Path), StringComparer.OrdinalIgnoreCase);
             // The same package by another way (a .cab unpacked again, every dated backup of one driver, a catalog driver
             // also fetched from Devices): one row, not one more install of the same driver.
-            var knownHashes = new HashSet<string>(drivers.Where(d => d.Hash.Length > 0).Select(d => d.Hash), StringComparer.OrdinalIgnoreCase);
+            var knownHashes = new HashSet<string>(kept.Where(d => d.Hash.Length > 0).Select(d => d.Hash), StringComparer.OrdinalIgnoreCase);
             var th = new Thread(() =>
             {
                 var installers = new List<string>();
                 var errors = new List<string>();
-                var infs = InfFiles.Collect(paths, installers, errors);
-                if (run != readRun) return;
-                task.Stage(1, L.T("Чтение драйверов: проверка", "Reading drivers: checking"), 5000);
-                if (!Inventory.DevicesLoaded)
-                {
-                    Dictionary<string, Bitmap> icons;
-                    var devs = Inventory.LoadDevices(out icons);
-                    RunUI(() => { if (!Inventory.DevicesLoaded) Inventory.SetDevices(devs, icons); });
-                }
-                List<Device> devices = null;
-                RunUI(() => devices = Inventory.Devices);
+                bool cut;
+                // Folders the archives went into: one nothing was taken from goes at once.
+                var unpacked = new List<string>();
                 var found = new List<InfDriver>();
-                int seen = 0;
-                foreach (var f in infs)
+                bool taken = false;
+                try
                 {
+                    var infs = InfFiles.Collect(paths, installers, errors, out cut, () => run != readRun, unpacked);
                     if (run != readRun) return;
-                    task.Progress((float)seen++ / Math.Max(1, infs.Count), string.Format(L.T("Чтение драйверов: {0} из {1}", "Reading drivers: {0} of {1}"), seen, infs.Count));
-                    if (known.Contains(f)) continue;
-                    try
+                    task.Stage(1, L.T("Чтение драйверов: проверка", "Reading drivers: checking"), 5000);
+                    if (!Inventory.DevicesLoaded)
                     {
-                        var parsed = InfFiles.Parse(f, devices);
-                        if (parsed.Hash.Length > 0 && !knownHashes.Add(parsed.Hash)) continue;
-                        parsed.Job = from;
-                        found.Add(parsed);
+                        var devs = Inventory.LoadDevices();
+                        RunUI(() => { if (!Inventory.DevicesLoaded) Inventory.SetDevices(devs); });
                     }
-                    catch (Exception ex) { errors.Add(Path.GetFileName(f) + ": " + ex.Message); }
+                    List<Device> devices = null;
+                    RunUI(() => devices = Inventory.Devices);
+                    int seen = 0, repeated = 0;
+                    foreach (var f in infs)
+                    {
+                        if (run != readRun) return;
+                        task.Progress((float)seen++ / Math.Max(1, infs.Count), string.Format(L.T("Чтение драйверов: {0} из {1}", "Reading drivers: {0} of {1}"), seen, infs.Count));
+                        if (known.Contains(f)) { repeated++; continue; }
+                        try
+                        {
+                            // Repeats first: a driver pack holds the same .inf many times, and they do not count towards the limit.
+                            string hash = SafePath.Sha256(f);
+                            if (knownHashes.Contains(hash)) { repeated++; continue; }
+                            if (found.Count >= InfFiles.MaxDrivers) { cut = true; break; }
+                            var parsed = InfFiles.Parse(f, devices);
+                            knownHashes.Add(hash);
+                            parsed.Job = from;
+                            found.Add(parsed);
+                        }
+                        catch (Exception ex) { errors.Add(Path.GetFileName(f) + ": " + ex.Message); }
+                    }
+                    taken = run == readRun;
+                    bool more = cut;
+                    Post(() => { if (run == readRun) Added(found, installers, errors, repeated, more, from != null); });
                 }
-                Post(() => { if (run == readRun) Added(found, installers, errors, from != null); });
-            }) { IsBackground = true };
+                finally
+                {
+                    foreach (var dir in unpacked)
+                        if (!taken || !found.Any(d => d.Path.StartsWith(dir + "\\", StringComparison.OrdinalIgnoreCase))) InfFiles.Discard(dir);
+                }
+            }) { IsBackground = true, Name = "read drivers" };
+            reader = th;
             th.SetApartmentState(ApartmentState.STA);
             th.Start();
+        }
+
+        Thread reader;
+
+        /// <summary>The window is closing: unpacking ends (its expand.exe too) and takes its files along.</summary>
+        public void StopReading(int ms)
+        {
+            readRun++;
+            var t = reader;
+            if (t != null && t.IsAlive) try { t.Join(ms); } catch { }
         }
 
         /// <summary>The footer's stop while reading: the thread's answer is dropped, nothing is added.</summary>
@@ -378,13 +422,14 @@ namespace DriveUp
             TakeWaiting();
         }
 
-        void Added(List<InfDriver> found, List<string> installers, List<string> errors, bool quiet)
+        /// <summary>repeated: drivers that are in the list already; cut: there were more than fit; quiet: from the download queue.</summary>
+        void Added(List<InfDriver> found, List<string> installers, List<string> errors, int repeated, bool cut, bool quiet)
         {
             reading = false;
             drop.Busy = false;
             Host.EndTask(readTask, found.Count > 0 || installers.Count > 0 || errors.Count == 0);
             readTask = null;
-            foreach (var d in found) Inventory.EnsureClassIcon(d.ClassGuid);
+            drivers.RemoveAll(d => d.State == InfState.Failed && !d.LeftRunning && found.Any(f => f.Path.Equals(d.Path, StringComparison.OrdinalIgnoreCase) || f.Hash.Length > 0 && f.Hash == d.Hash));
             drivers.AddRange(found);
             if (drivers.Count > 0)
             {
@@ -396,16 +441,26 @@ namespace DriveUp
             UpdateButtons();
 
             int fits = found.Count(d => d.Matches.Count > 0);
+            string bad = errors.Count == 0 ? "" : L.T("Не прочитано: ", "Could not read: ") + errors[0] + (errors.Count > 1 ? L.T(" и ещё ", " and ") + (errors.Count - 1) : "");
+            string more = cut ? L.T("Файлов слишком много — показаны не все драйверы. Добавьте папки по одной", "Too many files — not all drivers are shown. Add the folders one at a time") : "";
             if (quiet)
             {
-                if (found.Count == 0) Host.ShowToast(L.T("В скачанном пакете нет драйверов (.inf)", "The downloaded package has no drivers (.inf)"), ToastKind.Info);
+                if (found.Count == 0 && errors.Count == 0)
+                    Host.ShowToast(repeated > 0 ? L.T("Драйвер из скачанного пакета уже в списке", "The downloaded package's driver is already in the list")
+                                                : L.T("В скачанном пакете нет драйверов (.inf)", "The downloaded package has no drivers (.inf)"), ToastKind.Info);
+                else if (errors.Count > 0) Host.ShowToast(bad, found.Count == 0 ? ToastKind.Error : ToastKind.Info);
+                else if (cut) Host.ShowToast(more, ToastKind.Info);
             }
             else if (found.Count > 0)
                 Host.ShowToast(L.T("Найдено ", "Found ") + L.Count(found.Count, "драйвер", "драйвера", "драйверов", "driver", "drivers") +
-                    (fits > 0 ? L.T(" · подходят устройствам: ", " · suit devices: ") + fits : L.T(" · подходящих устройств нет", " · no matching devices")),
-                    fits > 0 ? ToastKind.Success : ToastKind.Info);
+                    (fits > 0 ? L.T(" · подходят устройствам: ", " · suit devices: ") + fits : L.T(" · подходящих устройств нет", " · no matching devices")) +
+                    (repeated > 0 ? L.T(" · повторов пропущено: ", " · repeats skipped: ") + repeated : "") +
+                    (cut ? "\n" + more : "") + (bad.Length > 0 ? "\n" + bad : ""),
+                    fits > 0 && !cut && errors.Count == 0 ? ToastKind.Success : ToastKind.Info);
+            else if (errors.Count > 0) Host.ShowToast(bad, ToastKind.Error);
             else if (installers.Count == 0)
-                Host.ShowToast(errors.Count > 0 ? errors[0] : L.T("Драйверов (.inf) здесь нет", "No drivers (.inf) here"), ToastKind.Info);
+                Host.ShowToast(repeated > 0 ? L.T("Эти драйверы уже в списке", "These drivers are already in the list")
+                                            : L.T("Драйверов (.inf) здесь нет", "No drivers (.inf) here"), ToastKind.Info);
 
             if (installers.Count > 0)
             {
@@ -417,7 +472,7 @@ namespace DriveUp
                 if (ThemedDialog.Confirm(Host.Window, L.T("Программа установки", "Installer"),
                     path + others + "\n\n" + L.T("Это программа установки, а не файл драйвера. Запустить её?\nОна запустится как при двойном щелчке и сама запросит права администратора — проверьте издателя в окне Windows.",
                         "This is an installer, not a driver file. Run it?\nIt starts as on a double-click and asks for administrator rights itself — check the publisher in the Windows prompt."),
-                    L.T("Запустить", "Run"), "\uE768", false))
+                    L.T("Запустить", "Run"), "@play", false))
                 {
                     try { UserShell.OpenAsUser(path); }
                     catch (Exception ex) { Host.ShowToast(ex.Message, ToastKind.Error); }
@@ -465,7 +520,7 @@ namespace DriveUp
             foreach (var d in drivers) lv.Items.Add(new ListViewItem(Cells(d)) { Tag = d });
             lv.Sort();
             lv.EndUpdate();
-            lv.FitLastColumn();
+            lv.Refit();
             UpdateButtons();
         }
 
@@ -495,7 +550,7 @@ namespace DriveUp
                 string text = L.T("Установить отмеченные", "Install ticked") + (sel > 0 ? " (" + sel + ")" : "");
                 if (btnInstall.Text != text) SetButton(btnInstall, text);
             }
-            btnInstall.Glyph = hung ? "\uE711" : "\uE896";
+            btnInstall.Glyph = hung ? "@close" : "@download";
             btnInstall.Enabled = hung || (sel > 0 && !installing && !reading);
             btnClear.Enabled = drivers.Count > 0 && !installing;
             btnFolder.Enabled = btnFile.Enabled = !installing && !reading;
@@ -530,8 +585,7 @@ namespace DriveUp
             var firmware = queue.Where(Firmware.Is).ToList();
             if (firmware.Count > 0)
             {
-                if (Firmware.Confirm(Host.Window, firmware.Count)) firmwareQueued = true;
-                else
+                if (!Firmware.Confirm(Host.Window, firmware.Count, queue.Count == firmware.Count))
                 {
                     foreach (var d in firmware) { d.IsChecked = false; UpdateRow(d); }
                     queue = queue.Except(firmware).ToList();
@@ -553,11 +607,12 @@ namespace DriveUp
                     L.Count(queue.Count, "драйвер", "драйвера", "драйверов", "driver", "drivers") + L.T(" от: ", " from: ") + string.Join(", ", sources) + "\n" +
                     where + "\n" +
                     L.T("Устанавливайте драйверы только из источников, которым доверяете.", "Install drivers only from sources you trust."),
-                    L.T("Установить", "Install"), "\uE896", false))
+                    L.T("Установить", "Install"), "@download", false))
                 return;
+            // Time has passed while the question was open.
+            if (reading || installing) return;
             installing = true;
-            stopAsked = false;
-            stopAfterCurrent = false;
+            var halt = stop = new RunStop();
             VendorInstall.ResetStop();
             itemSince = DateTime.UtcNow;
             itemName = "";
@@ -582,26 +637,25 @@ namespace DriveUp
                 if (wantPoint)
                 {
                     Post(() => summary.SetText(L.T("Создаём точку восстановления…", "Creating a restore point…")));
-                    rpError = SysRestore.Create("DriveUP: " + L.T("установка драйвера", "driver install"), out rpOk);
-                    if (!SysRestore.Resolve(AskUI, Host.Window, "DriveUP: " + L.T("установка драйвера", "driver install"), ref rpError, ref rpOk))
+                    rpError = SysRestore.Create("DriveUP: " + L.T("установка драйвера", "driver install"), out rpOk, () => halt.Any);
+                    if (!SysRestore.Resolve(AskUI, Host.Window, "DriveUP: " + L.T("установка драйвера", "driver install"), ref rpError, ref rpOk, () => halt.Any))
                     {
                         Post(() => InstallCancelled(queue));
                         return;
                     }
                     if (rpOk) rpError = null;
                 }
-                bool reboot = false, stuck = false;
+                bool reboot = false, stuck = false, firmwareStaged = false, copying = false;
                 var copies = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
                 foreach (var d in queue)
                 {
                     var drv = d;
-                    if (stopAsked || stopAfterCurrent)
+                    if (halt.Any)
                     {
-                        // The person stopped a hung install: the rest is not started (stays ticked for another try).
+                        // The person stopped the install: the rest is not started (stays ticked for another try).
                         RunUI(() =>
                         {
-                            drv.State = InfState.Failed;
-                            drv.Error = L.T("не устанавливался — установка прервана", "not installed — the install was stopped");
+                            drv.State = InfState.NotStarted;
                             drv.IsChecked = true;
                             UpdateRow(drv);
                         });
@@ -623,16 +677,18 @@ namespace DriveUp
                     bool wrb = false;
                     string wError = null;
                     int wCode = -1;
+                    bool held = false;
+                    halt.Next();
                     var work = new Thread(() =>
                     {
                         try
                         {
-                            if (drv.IsInstaller) wCode = VendorInstall.RunInstaller(drv.Job.Update, drv.Path, out wrb, out wError) ? 0 : -1;
-                            else
-                            {
-                                string path = InfFiles.Prepare(drv, copies, out wError);
-                                wCode = path != null ? InfFiles.Install(path, owner, out wrb) : -1;
-                            }
+                            string path = drv.IsInstaller ? drv.Path : InfFiles.Prepare(drv, copies, out wError);
+                            if (path == null) return;
+                            // Copying a big package takes minutes: stopped meanwhile, it must not be installed after all.
+                            if (!halt.HandOver()) { held = true; return; }
+                            if (drv.IsInstaller) wCode = VendorInstall.RunInstaller(drv.Job.Update, path, out wrb, out wError) ? 0 : -1;
+                            else wCode = InfFiles.Install(path, owner, out wrb);
                         }
                         catch (Exception ex) { wCode = -1; wError = ex.Message; }
                     }) { IsBackground = true, Name = "install-one" };
@@ -641,7 +697,9 @@ namespace DriveUp
                     DateTime stopSeen = DateTime.MaxValue;
                     while (!work.Join(500))
                     {
-                        if (!stopAsked) continue;
+                        if (!halt.Now) continue;
+                        // Not handed to Windows yet, and never will be: nothing to wait for.
+                        if (!halt.Handed) break;
                         if (stopSeen == DateTime.MaxValue) stopSeen = DateTime.UtcNow;
                         // A vendor's installer is ended by VendorInstall.Stop (give it a moment); DiInstallDriver cannot be.
                         if (!drv.IsInstaller || DateTime.UtcNow - stopSeen > TimeSpan.FromSeconds(30)) break;
@@ -649,9 +707,14 @@ namespace DriveUp
                     bool rb;
                     string prepError;
                     int code;
-                    bool alive = work.IsAlive;
-                    if (alive)
+                    bool alive = work.IsAlive && halt.Handed;
+                    // Stopped while its files were still being copied: that thread ends by itself without installing.
+                    bool early = !alive && work.IsAlive;
+                    if (early) { copying = true; held = true; rb = false; code = -1; prepError = null; }
+                    else if (alive)
                     {
+                        // Nothing else is installed or removed while it lives.
+                        Abandoned.Add(work);
                         // Left behind: Windows finishes or rolls the driver back on its own; a restart settles it.
                         stuck = true;
                         rb = true;
@@ -662,10 +725,15 @@ namespace DriveUp
                                   "stopped: the install hung — Windows finishes or rolls the driver back itself, restart the PC");
                     }
                     else { rb = wrb; prepError = wError; code = wCode; }
-                    if (rb) reboot = true;
+                    if (rb) { reboot = true; PendingRestart.Mark(true); }
+                    // A hung one too: Windows may still stage it, and then the restart flashes it.
+                    if (Firmware.Is(drv) && (alive || code == 0 || (drv.IsInstaller && StillRunning(drv.Path)))) { firmwareStaged = true; Restart.FirmwareStaged(); }
+                    // An installer DriveUP stopped waiting for: the next driver must not go in on top of it.
+                    if (drv.IsInstaller && StillRunning(drv.Path)) halt.AfterCurrent = true;
                     RunUI(() =>
                     {
-                        if (code == -1)
+                        if (held) drv.State = InfState.NotStarted;
+                        else if (code == -1)
                         {
                             drv.State = InfState.Failed;
                             drv.Error = prepError;
@@ -679,24 +747,29 @@ namespace DriveUp
                         }
                         // Still running behind (a hung install, an installer DriveUP stopped waiting for): not ticked
                         // for a second run of the same driver on top of the first.
-                        drv.IsChecked = drv.State == InfState.Failed && !alive && !(drv.IsInstaller && StillRunning(drv.Path));
+                        drv.LeftRunning = alive || (drv.IsInstaller && StillRunning(drv.Path));
+                        drv.IsChecked = (drv.State == InfState.Failed || drv.State == InfState.NotStarted) && !drv.LeftRunning;
                         UpdateRow(drv);
                         var row = RowOf(drv);
-                        if (row != null) lv.Flash(new[] { row }, drv.State == InfState.Failed ? Theme.Current.Danger : Theme.Current.Success);
+                        if (row != null && !held) lv.Flash(new[] { row }, drv.State == InfState.Failed ? Theme.Current.Danger : Theme.Current.Success);
                     });
                 }
+                // The protected copies have done their work (unless something still reads them: then closing takes them).
+                if (!stuck && !copying) foreach (var dir in copies.Values.Distinct().ToList()) InfFiles.Discard(dir);
                 // Versions changed: read the devices again (not for ever: behind a hung install PnP may answer late).
-                Dictionary<string, Bitmap> lIcons = null;
                 List<Device> lDevs = null;
-                var load = new Thread(() => { Dictionary<string, Bitmap> ic; var dv = Inventory.LoadDevices(out ic); lIcons = ic; lDevs = dv; })
+                var load = new Thread(() => { var l = Inventory.LoadDevices(); lDevs = Inventory.DevicesError == null ? l : null; })
                 { IsBackground = true, Name = "devices-after-install" };
                 load.SetApartmentState(ApartmentState.STA);
                 load.Start();
                 bool loaded = load.Join(stuck ? 30000 : 180000);
                 var devs = loaded ? lDevs : null;
-                var icons = loaded ? lIcons : null;
-                bool hung = stuck;
-                Post(() => InstallDone(queue, reboot, rpError, devs, icons, hung));
+                bool hung = stuck, fw = firmwareStaged;
+                // "Yes" from Windows also means "only stored": asked of the devices themselves. After a restart request
+                // the device may still show its old driver, so then the answer is believed.
+                var onlyStored = queue.Where(d => d.State == InfState.Installed && !d.IsInstaller &&
+                                                  !reboot && !Firmware.Is(d) && !InfFiles.TakenByDevice(d, devs)).ToList();
+                Post(() => InstallDone(queue, onlyStored, reboot || fw, rpError, devs, hung));
             }) { IsBackground = true };
             th.SetApartmentState(ApartmentState.STA);
             th.Start();
@@ -709,18 +782,18 @@ namespace DriveUp
             lock (VendorInstall.StillRunning) return VendorInstall.StillRunning.Contains(dir);
         }
 
-        void InstallDone(List<InfDriver> queue, bool reboot, string rpError, List<Device> devs, Dictionary<string, Bitmap> icons, bool hung)
+        void InstallDone(List<InfDriver> queue, List<InfDriver> onlyStored, bool reboot, string rpError, List<Device> devs, bool hung)
         {
             installing = false;
             if (hangTimer != null) hangTimer.Stop();
             hungShown = false;
+            foreach (var d in onlyStored) { d.State = InfState.Staged; UpdateRow(d); }
             Host.EndTask(installTask, !hung && queue.All(d => d.State != InfState.Failed));
             installTask = null;
-            if (devs != null) Inventory.SetDevices(devs, icons);
-            bool firmware = firmwareQueued && queue.Any(d => Firmware.Is(d) && d.State != InfState.Failed);
-            firmwareQueued = false;
+            if (devs != null) Inventory.SetDevices(devs);
             int ok = queue.Count(d => d.State == InfState.Installed), staged = queue.Count(d => d.State == InfState.Staged);
             var failed = queue.Where(d => d.State == InfState.Failed).ToList();
+            int left = queue.Count(d => d.State == InfState.NotStarted);
             Journal.Add(JournalKind.Install, ok + staged, failed.Count,
                 string.Join(", ", queue.Select(d => d.Name + " " + d.VersionText + " — " + d.StateText)));
             UpdateButtons();
@@ -728,36 +801,23 @@ namespace DriveUp
 
             string text;
             if (ok > 0) text = L.T("Установлено драйверов: ", "Drivers installed: ") + ok + (staged > 0 ? L.T(" · в хранилище: ", " · stored: ") + staged : "");
-            else if (staged > 0) text = L.T("Добавлено в хранилище: ", "Added to the store: ") + staged + L.T(" — подходящих устройств сейчас нет или драйвер не новее", " — no device needs it now or it is not newer");
-            else text = L.T("Не удалось установить: ", "Could not install: ") + (failed.Count > 0 ? failed[0].Error : "");
+            else if (staged > 0) text = L.T("Добавлено в хранилище: ", "Added to the store: ") + staged +
+                (queue.All(d => d.State != InfState.Staged || d.Matches.Count > 0) ? L.T(" — у устройства уже есть такой же или более новый драйвер", " — the device already has the same driver or a newer one")
+                 : queue.All(d => d.State != InfState.Staged || d.Matches.Count == 0) ? L.T(" — подходящих устройств сейчас нет", " — no device needs it now")
+                 : L.T(" — подходящих устройств сейчас нет или драйвер не новее", " — no device needs it now or it is not newer"));
+            else if (failed.Count > 0) text = L.T("Не удалось установить: ", "Could not install: ") + failed[0].Error;
+            else text = L.T("Установка прервана — ничего не установлено", "Install stopped — nothing was installed");
             if (failed.Count > 0 && (ok > 0 || staged > 0)) text += L.T(" · ошибок: ", " · failed: ") + failed.Count;
+            if (left > 0 && ok + staged + failed.Count > 0) text += L.T(" · не начаты: ", " · not started: ") + left;
             if (rpError != null && ok > 0) text += L.T(" · без точки восстановления", " · no restore point");
-            Host.ShowToast(text, ok + staged == 0 ? ToastKind.Error : (failed.Count > 0 ? ToastKind.Info : ToastKind.Success));
+            Host.ShowToast(text, ok + staged == 0 && failed.Count > 0 ? ToastKind.Error : (failed.Count + left > 0 ? ToastKind.Info : ToastKind.Success));
 
             if (reboot)
-                Anim.Delay(800, () =>
-                {
-                    if (ThemedDialog.Confirm(Host.Window, L.T("Нужна перезагрузка", "Restart needed"),
-                        (hung ? L.T("Установка была прервана — Windows могла не закончить её. После перезагрузки драйвер доустановится или откатится.\nСохраните открытые документы и перезагрузите компьютер.",
+                Anim.Delay(800, () => Restart.Ask(Host,
+                         hung ? L.T("Установка была прервана — Windows могла не закончить её. После перезагрузки драйвер доустановится или откатится.\nСохраните открытые документы и перезагрузите компьютер.",
                                     "The install was stopped — Windows may not have finished it. After a restart the driver is finished or rolled back.\nSave your open documents and restart the PC.")
                               : L.T("Драйвер начнёт работать после перезагрузки.\nСохраните открытые документы и перезагрузите компьютер.",
-                                    "The driver starts working after a restart.\nSave your open documents and restart the PC.")) +
-                        (firmware ? Firmware.RestartNote : ""),
-                        L.T("Перезагрузить", "Restart now"), "\uE777", false))
-                    {
-                        string problem = firmware ? Firmware.PowerProblem() : null;
-                        if (problem != null)
-                        {
-                            ThemedDialog.Info(Host.Window, L.T("Сначала подключите зарядку", "Plug in the charger first"), problem, true);
-                            return;
-                        }
-                        try
-                        {
-                            UserShell.RestartPc();
-                        }
-                        catch (Exception ex) { Host.ShowToast(ex.Message, ToastKind.Error); }
-                    }
-                });
+                                    "The driver starts working after a restart.\nSave your open documents and restart the PC.")));
         }
 
         public bool Installing { get { return installing; } }
@@ -778,15 +838,15 @@ namespace DriveUp
         /// <summary>The footer's stop at any moment (the page's own button only once it hangs). True: stopping.</summary>
         bool AskStopAny()
         {
-            if (!installing || stopAsked || stopAfterCurrent) return false;
-            if (Hung) { AskStop(); return stopAsked; }
+            if (!installing || stop.Any) return false;
+            if (Hung) { AskStop(); return stop.Now; }
             if (!ThemedDialog.Confirm(Host.Window, L.T("Прервать установку?", "Stop the install?"),
                     L.T("Драйвер, который ставится сейчас, установится до конца. Остальные не будут установлены.",
                         "The driver being installed now is finished. The rest are not installed."),
-                    L.T("Прервать", "Stop"), "\uE711", true))
+                    L.T("Прервать", "Stop"), "@close", true))
                 return false;
             if (!installing) return false;
-            stopAfterCurrent = true;
+            stop.AfterCurrent = true;
             summary.SetText(L.T("Остановлю после текущего драйвера…", "Stopping after the current driver…"));
             return true;
         }
@@ -802,10 +862,10 @@ namespace DriveUp
                                       "\"{0}\" has been installing for {1} min — the install seems stuck.\n\n" +
                                       "DriveUP stops waiting for it: a vendor's installer is ended, a driver from an .inf is finished or rolled back by Windows itself. " +
                                       "The other ticked drivers are not installed.\n\nThe device may not work until the PC restarts."), itemName, min),
-                    L.T("Прервать", "Stop"), "\uE711", true))
+                    L.T("Прервать", "Stop"), "@close", true))
                 return;
-            if (!installing || stopAsked) return;
-            stopAsked = true;
+            if (!installing || stop.Now) return;
+            stop.Now = true;
             VendorInstall.Stop();
             hungShown = false;
             UpdateButtons();
@@ -818,8 +878,7 @@ namespace DriveUp
             {
                 if (installing) return L.T("Установка драйверов…", "Installing drivers…");
                 if (reading) return L.T("Поиск драйверов в выбранном…", "Looking for drivers in the selection…");
-                if (drivers.Count == 0) return L.T("Перетащите папку с драйвером, .inf, .zip или .cab — или выберите их кнопками",
-                    "Drop a driver folder, .inf, .zip or .cab — or choose them with the buttons");
+                if (drivers.Count == 0) return L.T("Драйвер ещё не выбран", "No driver chosen yet");
                 return string.Format(L.T("Драйверов: {0}  ·  отмечено: {1}  ·  установлено: {2}", "Drivers: {0}  ·  ticked: {1}  ·  installed: {2}"),
                     drivers.Count, drivers.Count(d => d.IsChecked && d.Checkable), drivers.Count(d => d.State == InfState.Installed));
             }

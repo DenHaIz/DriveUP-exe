@@ -150,6 +150,7 @@ namespace DriveUp
             RunTweens(now);
             PaintNow();
             hidden = NothingOnScreen();
+            if (Now - screenRead > 1000) { screenRead = Now; otherHz = RateElsewhere(); }
             if (FrameLog != null) Log(string.Format(System.Globalization.CultureInfo.InvariantCulture,
                 "F\t{0:F1}\t{1:F1}\t{2:F1}\t{3}", now, began - now, Now - began, tweens.Count));
         }
@@ -175,14 +176,34 @@ namespace DriveUp
 
         [DllImport("user32.dll")] static extern bool RedrawWindow(IntPtr hwnd, IntPtr rect, IntPtr region, uint flags);
 
-        /// <summary>
-        /// Paints whatever this frame's tweens invalidated, now. WM_PAINT is the lowest-priority message: when a
-        /// frame's work (a transition's synchronous overlay paint) takes most of the refresh interval, the next
-        /// frame is already queued before Windows gets to it, so a control that only invalidates (the tab
-        /// underline) stood still for several frames and then jumped. Painting here keeps every animation in step.
-        /// </summary>
         /// <summary>Every window minimized or hidden: the clock then ticks a few times a second, not at the display rate.</summary>
         static volatile bool hidden;
+
+        /// <summary>The refresh rate of the screen the window is on, when it differs from the main one's; otherwise 0.</summary>
+        static volatile int otherHz;
+        /// <summary>The refresh rate the main screen is set to; 0 while unknown.</summary>
+        static volatile int mainHz;
+        static double screenRead;
+
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern bool EnumDisplaySettingsW(string device, int mode, byte[] devMode);
+
+        static int Rate(string device)
+        {
+            var m = new byte[220];   // DEVMODEW; its size at 68, the refresh rate at 184
+            BitConverter.GetBytes((short)220).CopyTo(m, 68);
+            int hz = EnumDisplaySettingsW(device, -1, m) ? BitConverter.ToInt32(m, 184) : 0;
+            return hz >= 30 && hz <= 1000 ? hz : 0;
+        }
+
+        static int RateElsewhere()
+        {
+            mainHz = Rate(Screen.PrimaryScreen.DeviceName);
+            if (SystemInformation.MonitorCount < 2 || Application.OpenForms.Count == 0) return 0;
+            var s = Screen.FromControl(Application.OpenForms[0]);
+            if (s.Primary) return 0;
+            int here = Rate(s.DeviceName);
+            return here > 0 && Math.Abs(here - mainHz) > 1 ? here : 0;
+        }
 
         static bool NothingOnScreen()
         {
@@ -191,6 +212,12 @@ namespace DriveUp
             return true;
         }
 
+        /// <summary>
+        /// Paints whatever this frame's tweens invalidated, now. WM_PAINT is the lowest-priority message: when a
+        /// frame's work (a transition's synchronous overlay paint) takes most of the refresh interval, the next
+        /// frame is already queued before Windows gets to it, so a control that only invalidates (the tab
+        /// underline) stood still for several frames and then jumped. Painting here keeps every animation in step.
+        /// </summary>
         static void PaintNow()
         {
             if (Application.OpenForms.Count == 0) return;
@@ -270,18 +297,46 @@ namespace DriveUp
                 if (DwmGetCompositionTimingInfo(IntPtr.Zero, timing) != 0) return false;
                 period = BitConverter.ToInt64(timing, 12);  // qpcRefreshPeriod
                 vblank = BitConverter.ToInt64(timing, 28);  // qpcVBlank
-                // Sanity: 30..300 Hz.
-                return period > Stopwatch.Frequency / 300 && period < Stopwatch.Frequency / 30 && vblank > 0;
+                // Sanity: 30..1000 Hz.
+                return period > Stopwatch.Frequency / 1000 && period < Stopwatch.Frequency / 30 && vblank > 0;
             }
             catch { return false; }
         }
 
+        /// <summary>Tests only: frames at this rate, whatever the screen does.</summary>
+        internal static int TestHz;
+
+        /// <summary>
+        /// The refresh to draw for next: each one once, none left out. The clock wakes up to a millisecond early, and
+        /// Windows may already report the coming refresh as the last one: counted from "now" alone, one refresh came
+        /// several times over and the one after it not at all. A refresh missed by a little is still drawn, at once.
+        /// every: only each second, third… refresh is drawn; then the frames go on from the last one, not from
+        /// whichever refresh Windows names now, or the step between them would vary.
+        /// </summary>
+        internal static long NextFrame(long now, long fired, long line, long refresh, int every)
+        {
+            long period = refresh * every;
+            if (every > 1 && now - fired < period * 4) line += (long)Math.Round((fired - line) / (double)refresh) * refresh;
+            long from = Math.Max(now - period / 3, fired + period / 2);
+            return line + (long)Math.Ceiling((from - line) / (double)period) * period;
+        }
+
+        /// <summary>
+        /// How many refreshes make one frame. Windows 11 at times reports a composition clock several times faster than
+        /// the screen (240 a second on a 60 Hz one): frames follow the screen. Above 250 Hz each second or third
+        /// refresh, with time enough to draw.
+        /// </summary>
+        internal static int Every(long refresh, long second, int screenHz)
+        {
+            int screen = screenHz > 0 ? (int)Math.Round(second / (double)screenHz / refresh) : 1;
+            return Math.Max(Math.Max(1, screen), (int)Math.Ceiling(second / 250.0 / refresh));
+        }
+
         static void ClockLoop()
         {
-            bool remote = SystemInformation.TerminalServerSession;
             bool hiRes = false;
-            long fallbackPeriod = Stopwatch.Frequency / 60;
-            long next = 0;
+            long fallbackPeriod = Stopwatch.Frequency / (TestHz > 0 ? TestHz : 60);
+            long next = 0, fired = 0;
             while (true)
             {
                 if (!active)
@@ -295,6 +350,8 @@ namespace DriveUp
 
                 long now = Stopwatch.GetTimestamp();
                 long vblank, period;
+                // (asked every time: a session begun over RDP may go on at the screen itself)
+                bool remote = TestHz > 0 || SystemInformation.TerminalServerSession;
                 // Remote sessions report a ~30 Hz composition clock that RDP re-samples anyway;
                 // there an even 60 Hz cadence looks smoother than following DWM.
                 if (hidden)
@@ -303,12 +360,19 @@ namespace DriveUp
                     period = Stopwatch.Frequency / 8;
                     if (next <= now) next = now + period;
                 }
+                else if (!remote && otherHz > 0)
+                {
+                    // On a second screen with a rate of its own: at that rate, not at the first screen's.
+                    period = Stopwatch.Frequency / otherHz;
+                    period *= (long)Math.Ceiling(Stopwatch.Frequency / 250.0 / period);
+                    if (next <= now) next = now + period;
+                }
                 else if (!remote && TryVBlank(out vblank, out period) && period <= Stopwatch.Frequency / 50)
                 {
                     // Fire just after each vblank: the frame then has a whole refresh interval to paint.
-                    long offset = (long)TicksPerMs;
-                    long k = (now - vblank - offset) / period + 1;
-                    next = vblank + offset + k * period;
+                    int every = Every(period, Stopwatch.Frequency, mainHz);
+                    next = NextFrame(now, fired, vblank + (long)TicksPerMs, period, every);
+                    period *= every;
                 }
                 else
                 {
@@ -319,6 +383,7 @@ namespace DriveUp
                 FramePeriod = period / TicksPerMs;
                 WaitUntil(next);
                 Interlocked.Exchange(ref frameStamp, next);
+                fired = next;
                 if (Interlocked.CompareExchange(ref posted, 1, 0) == 0)
                     try { ui.Post(OnFrame, null); }
                     catch (InvalidOperationException) { return; }   // the UI thread is gone (closing; disposed too): no more frames
@@ -399,18 +464,21 @@ namespace DriveUp
     class Tweened
     {
         public float Value;
+        /// <summary>Where it is going.</summary>
+        public float Goal { get; private set; }
         readonly Action changed;
         readonly object key = new object();
 
         public Tweened(Action changed, float initial = 0f)
         {
             this.changed = changed;
-            Value = initial;
+            Value = Goal = initial;
         }
 
         public void To(float target, int ms, Action done = null)
         {
             float from = Value;
+            Goal = target;
             if (Math.Abs(from - target) < 0.001f)
             {
                 Anim.Cancel(key);
@@ -424,7 +492,7 @@ namespace DriveUp
         public void Set(float v)
         {
             Anim.Cancel(key);
-            Value = v;
+            Value = Goal = v;
             changed();
         }
     }

@@ -32,6 +32,8 @@ namespace DriveUp
         public string Cpu = "";
         public int Cores, Threads;
         public double RamGb;
+        [System.Runtime.InteropServices.DllImport("kernel32.dll")]
+        static extern bool GetPhysicallyInstalledSystemMemory(out long kilobytes);
         /// <summary>The drive Windows is on: "NVMe", "SSD", "HDD" or "" (unknown, e.g. a virtual disk).</summary>
         public string SystemDisk = "";
         /// <summary>Any spinning disk in the computer (its idle spin-down matters).</summary>
@@ -40,11 +42,31 @@ namespace DriveUp
         public bool Recall;
 
         /// <summary>
-        /// Ryzen 9 with 3D V-Cache on one of two dies (7900X3D, 7950X3D, 9900X3D, 9950X3D): AMD's driver parks
-        /// the other die's cores during games, so core parking must stay as Windows has it.
+        /// Ryzen 9 with two dies where AMD's driver parks one during games: any X3D with more than 8 cores (7950X3D, 9950X3D2,
+        /// 7945HX3D...) and the plain 9900X / 9950X. Core parking must stay as Windows has it, and the Game Bar must keep
+        /// running: it is what tells the driver that a game is on.
         /// </summary>
-        /// (Any X3D with more than 8 cores has two dies: also 9950X3D2 and the laptop 7945HX3D / 9955HX3D.)
-        public bool DualCcdX3D { get { return Cpu.IndexOf("X3D", StringComparison.OrdinalIgnoreCase) >= 0 && Cores > 8; } }
+        public bool ParksForGames
+        {
+            get { return Cores > 8 && (Cpu.IndexOf("X3D", StringComparison.OrdinalIgnoreCase) >= 0 || Regex.IsMatch(Cpu, @"Ryzen 9 99[05]0X\b", RegexOptions.IgnoreCase)); }
+        }
+
+        /// <summary>Windows Home: several policies do nothing there (Delivery Optimization, Store apps in the background).</summary>
+        public static bool HomeEdition
+        {
+            get
+            {
+                var e = Reg.Get(true, @"SOFTWARE\Microsoft\Windows NT\CurrentVersion", "EditionID") as string ?? "";
+                return e.StartsWith("Core", StringComparison.OrdinalIgnoreCase);
+            }
+        }
+
+        /// <summary>
+        /// "Best performance" is the power mode of the Settings app over the Balanced plan, not the classic High performance
+        /// plan: on laptops, on Windows 11 (as its own Settings do it), and where Windows or AMD's driver decides which
+        /// cores a game gets — High performance unparks them all.
+        /// </summary>
+        public bool PerformanceByMode { get { return Mobile || Windows11 || ParksForGames || CpuKinds.Count > 1; } }
 
         public bool Windows11 { get { return Build >= 22000; } }
         /// <summary>
@@ -69,7 +91,8 @@ namespace DriveUp
             // Elevated with another account's password: whose settings are changed.
             // Per-user settings change for every user of the PC; the list shows them as this one has them.
             if (DesktopUser.Other) parts.Add(L.T("показано для ", "shown for ") + DesktopUser.Name);
-            return string.Join(" · ", parts);
+            // Wrapped between the items, never inside one ("8" and "cores" stay together).
+            return string.Join(" · ", parts.Select(x => x.Replace(' ', '\u00A0')));
         }
 
         static string ShortCpu(string name)
@@ -93,17 +116,13 @@ namespace DriveUp
                 var types = o["ChassisTypes"] as ushort[];
                 if (types != null && types.Length > 0 && chassis == 0) chassis = types[0];
             }));
-            var ps = SystemInformation.PowerStatus;
-            bool battery = (ps.BatteryChargeStatus & BatteryChargeStatus.NoSystemBattery) == 0 && ps.BatteryChargeStatus != BatteryChargeStatus.Unknown;
-            // The case says it best; a battery alone may be a UPS on a desktop.
-            int[] portable = { 8, 9, 10, 11, 12, 14, 18, 21, 30, 31, 32 };
-            int[] desktop = { 3, 4, 5, 6, 7, 13, 15, 16, 17, 23, 24, 35, 36 };
-            m.Laptop = portable.Contains(chassis) || (battery && !desktop.Contains(chassis));
-            m.OnBattery = m.Laptop && ps.PowerLineStatus == PowerLineStatus.Offline;
+            m.Laptop = IsLaptop(chassis, false);
+            m.RefreshPower();
             Try(() => Query("SELECT Name, PNPDeviceID FROM Win32_VideoController", o =>
             {
                 string name = Convert.ToString(o["Name"]).Trim(), id = Convert.ToString(o["PNPDeviceID"]).ToUpperInvariant();
-                if (name.Length == 0) return;
+                // The screen of a remote desktop session and Windows' stand-in driver are not graphics cards.
+                if (name.Length == 0 || Regex.IsMatch(name, @"^Microsoft (Remote|Basic|Hyper-V)|Remote Display|IddCx|Virtual Display", RegexOptions.IgnoreCase)) return;
                 m.Gpus.Add(name);
                 if (m.GamingGpu.Length == 0 && IsGaming(name, id)) m.GamingGpu = name;
             }));
@@ -115,10 +134,15 @@ namespace DriveUp
             }));
             Try(() => Query("SELECT TotalPhysicalMemory FROM Win32_ComputerSystem", o =>
                 m.RamGb = Convert.ToUInt64(o["TotalPhysicalMemory"]) / (1024.0 * 1024 * 1024)));
+            // What is on the box: the number above is without the part the hardware keeps ("47 GB" of 48).
+            Try(() => { long kb; if (GetPhysicallyInstalledSystemMemory(out kb) && kb / 1048576.0 > m.RamGb) m.RamGb = kb / 1048576.0; });
             Try(() => ReadDisks(m));
             Gpu.ReadScheduling(out m.HagsSupported, out m.HagsEnabled);
             m.ModernStandby = PowerApi.ModernStandby();
-            Try(() => Query("SELECT PartOfDomain FROM Win32_ComputerSystem", o => { if (Convert.ToBoolean(o["PartOfDomain"])) m.Managed = true; }));
+            bool? domain = InDomain();
+            if (domain == null) Try(() => Query("SELECT PartOfDomain FROM Win32_ComputerSystem", o => domain = Convert.ToBoolean(o["PartOfDomain"])));
+            // Neither could say: better taken for an organisation's computer than its settings changed.
+            if (domain != false) m.Managed = true;
             Try(() => { if (Enrolled()) m.Managed = true; });
             Try(() =>
             {
@@ -129,6 +153,32 @@ namespace DriveUp
             if (m.Build >= 26100)
                 Try(() => Query("SELECT InstallState FROM Win32_OptionalFeature WHERE Name='Recall'", o => { if (Convert.ToInt32(o["InstallState"]) == 1) m.Recall = true; }));
             return m;
+        }
+
+        /// <summary>The charger comes and goes while the window is open.</summary>
+        public void RefreshPower() { OnBattery = Laptop && SystemInformation.PowerStatus.PowerLineStatus == PowerLineStatus.Offline; }
+
+        /// <summary>The case says it best; a battery alone may be a UPS on a desktop.</summary>
+        public static bool IsLaptop(int chassis, bool mobile)
+        {
+            var ps = SystemInformation.PowerStatus;
+            bool battery = (ps.BatteryChargeStatus & BatteryChargeStatus.NoSystemBattery) == 0 && ps.BatteryChargeStatus != BatteryChargeStatus.Unknown;
+            int[] portable = { 8, 9, 10, 11, 12, 14, 18, 21, 30, 31, 32 };
+            int[] desktop = { 3, 4, 5, 6, 7, 13, 15, 16, 17, 23, 24, 35, 36 };
+            return portable.Contains(chassis) || ((battery || mobile) && !desktop.Contains(chassis));
+        }
+
+        [DllImport("netapi32.dll", CharSet = CharSet.Unicode)] static extern int NetGetJoinInformation(string server, out IntPtr name, out int status);
+        [DllImport("netapi32.dll")] static extern int NetApiBufferFree(IntPtr p);
+
+        /// <summary>In a Windows domain; null when Windows does not say. (Asked without WMI: that one may be slow or broken.)</summary>
+        static bool? InDomain()
+        {
+            IntPtr name;
+            int status;
+            if (NetGetJoinInformation(null, out name, out status) != 0) return null;
+            if (name != IntPtr.Zero) NetApiBufferFree(name);
+            return status == 0 ? (bool?)null : status == 3 /* NetSetupDomainName */;
         }
 
         /// <summary>Joined to Entra ID, or enrolled in MDM with a work account.</summary>
@@ -156,14 +206,14 @@ namespace DriveUp
             char sys = char.ToUpperInvariant(Environment.GetFolderPath(Environment.SpecialFolder.Windows)[0]);
             var scope = new ManagementScope(@"\\.\root\Microsoft\Windows\Storage");
             int sysDisk = -1;
-            using (var q = new ManagementObjectSearcher(scope, new ObjectQuery("SELECT DiskNumber, DriveLetter FROM MSFT_Partition")))
+            using (var q = new ManagementObjectSearcher(scope, new ObjectQuery("SELECT DiskNumber, DriveLetter FROM MSFT_Partition"), Limit))
                 foreach (ManagementBaseObject o in q.Get())
                     using (o)
                     {
                         object dl = o["DriveLetter"];
                         if (dl != null && char.ToUpperInvariant(Convert.ToChar(dl)) == sys) sysDisk = Convert.ToInt32(o["DiskNumber"]);
                     }
-            using (var q = new ManagementObjectSearcher(scope, new ObjectQuery("SELECT DeviceId, MediaType, BusType FROM MSFT_PhysicalDisk")))
+            using (var q = new ManagementObjectSearcher(scope, new ObjectQuery("SELECT DeviceId, MediaType, BusType FROM MSFT_PhysicalDisk"), Limit))
                 foreach (ManagementBaseObject o in q.Get())
                     using (o)
                     {
@@ -201,10 +251,13 @@ namespace DriveUp
 
         static void Query(string wql, Action<ManagementBaseObject> each)
         {
-            using (var q = new ManagementObjectSearcher(wql))
+            using (var q = new ManagementObjectSearcher(null, new ObjectQuery(wql), Limit))
                 foreach (ManagementBaseObject o in q.Get())
                     using (o) each(o);
         }
+
+        /// <summary>A hung WMI service costs a detail of the summary, not the whole page.</summary>
+        static EnumerationOptions Limit { get { return new EnumerationOptions { Timeout = TimeSpan.FromSeconds(10), ReturnImmediately = true, Rewindable = false }; } }
     }
 
     /// <summary>Registry access for the settings; tests redirect it into a scratch key.</summary>
@@ -230,6 +283,13 @@ namespace DriveUp
                 return sid != null && !sid.Equals(AllUsers.MySid, StringComparison.OrdinalIgnoreCase);
             }
         }
+
+        /// <summary>
+        /// Per-user values that Windows' live calls (SystemParametersInfo) cannot reach go through the registry: another
+        /// user's; DriveUP elevated as another account (the call would read the desktop's session and store into the
+        /// administrator's settings); no desktop at all (remote management, a scheduled /restore).
+        /// </summary>
+        public static bool ByRegistry { get { return TargetIsOther || DesktopUser.Other || !Environment.UserInteractive; } }
 
         static RegistryKey Key(bool machine, string path, bool write, bool create)
         {
@@ -445,14 +505,17 @@ namespace DriveUp
             return v;
         }
 
+        /// <summary>Policies taken out while DriveUP runs: Windows may need a moment to drop their values.</summary>
+        static readonly HashSet<string> removed = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        public static bool JustRemoved(string path, string name) { lock (removed) return removed.Contains(path + "|" + name); }
+
         /// <summary>
-        /// Sets (value) or removes (null: "not configured") a machine policy DWORD and has Windows apply it now:
-        /// gpupdate, as an administrator would, and up to a minute for it. A busy Group Policy service may take
-        /// longer: the policy is saved all the same and applies at its next refresh or the restart (the setting
-        /// is marked "after a restart"); returns false then.
+        /// Sets (value) or removes (null: "not configured") a machine policy DWORD and asks Windows to apply it.
         /// </summary>
-        public static bool SetDword(string path, string name, int? value)
+        public static void SetDword(string path, string name, int? value)
         {
+            lock (removed) if (value == null) removed.Add(path + "|" + name); else removed.Remove(path + "|" + name);
             WithGpo(true, root =>
             {
                 if (value != null)
@@ -460,23 +523,14 @@ namespace DriveUp
                 else
                     using (var k = root.OpenSubKey(path, true)) if (k != null) k.DeleteValue(name, false);
             });
-            RefreshPolicyEx(true, Force);
-            for (int i = 0; i < 8 && Reg.Dword(true, path, name) != value; i++) System.Threading.Thread.Sleep(250);
-            if (Reg.Dword(true, path, name) == value) return true;
-            try
+            // Up to 2 seconds for it to apply, once for the whole run. Not applied by then (a busy service, a domain PC away
+            // from its network): Windows applies it at the next refresh or restart, which the setting's row says anyway.
+            // gpupdate /force used to be next: up to 80 seconds more for the same result.
+            TuneBatch.AtEnd("policy", () =>
             {
-                var psi = new System.Diagnostics.ProcessStartInfo(System.IO.Path.Combine(Environment.SystemDirectory, "gpupdate.exe"), "/target:computer /force /wait:60")
-                { UseShellExecute = false, CreateNoWindow = true, RedirectStandardInput = true, RedirectStandardOutput = true };
-                using (var p = System.Diagnostics.Process.Start(psi))
-                {
-                    p.StandardInput.Close();   // never waits on a "restart now?" question
-                    p.StandardOutput.ReadToEndAsync();
-                    if (!p.WaitForExit(75000)) try { p.Kill(); } catch { }
-                }
-            }
-            catch { }
-            for (int i = 0; i < 20 && Reg.Dword(true, path, name) != value; i++) System.Threading.Thread.Sleep(250);
-            return Reg.Dword(true, path, name) == value;
+                RefreshPolicyEx(true, Force);
+                for (int i = 0; i < 8 && Reg.Dword(true, path, name) != value; i++) System.Threading.Thread.Sleep(250);
+            });
         }
     }
 
@@ -521,6 +575,14 @@ namespace DriveUp
         /// with the part about to be changed added, or null when it is already there. Saved before Set.
         /// </summary>
         public virtual string Extend(string saved) { return null; }
+        /// <summary>Its value is a policy that is set now (on a managed PC: by the organisation).</summary>
+        public virtual bool SetByPolicy() { return false; }
+        protected static bool PolicyIsSet(bool machine, string path, string name)
+        {
+            if (path.IndexOf(@"\Policies\", StringComparison.OrdinalIgnoreCase) < 0) return false;
+            try { return Reg.Get(machine, path, name) != null; }
+            catch { return false; }
+        }
 
         public string Current() { return ValueOf(Capture()); }
 
@@ -538,9 +600,6 @@ namespace DriveUp
         /// account runs DriveUP later.
         /// </summary>
         public bool OwnUser;
-        /// <summary>An <see cref="OwnUser"/> setting Windows applies only to the signed-in session (SystemParametersInfo):
-        /// it cannot be put back from another account.</summary>
-        public bool SessionOnly;
         /// <summary>Changed for one user only in older versions, for every user now: an old plain save is still that user's own.</summary>
         public bool WasOwnUser;
 
@@ -614,9 +673,45 @@ namespace DriveUp
             var now = Split(CaptureAll());
             if (now == null) return null;
             bool added = false;
+            var made = Inherited(d, now);
             foreach (var kv in now)
-                if (!d.ContainsKey(kv.Key)) { d[kv.Key] = kv.Value; added = true; }
+                if (!d.ContainsKey(kv.Key))
+                {
+                    string first;
+                    d[kv.Key] = made.TryGetValue(kv.Key, out first) ? first : kv.Value;
+                    added = true;
+                }
             return added ? Join(d) : null;
+        }
+
+        /// <summary>
+        /// Accounts made since the change that still have what the changed default profile gave them: that is DriveUP's
+        /// value, not their own. Theirs is what the default profile had before.
+        /// </summary>
+        internal static Dictionary<string, string> Inherited(Dictionary<string, string> saved, Dictionary<string, string> now)
+        {
+            var made = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            string was, given;
+            if (saved == null || now == null || !saved.TryGetValue(AllUsers.DefaultUser, out was) || !now.TryGetValue(AllUsers.DefaultUser, out given) || was == given) return made;
+            foreach (var kv in now) if (!saved.ContainsKey(kv.Key) && kv.Value == given) made[kv.Key] = was;
+            return made;
+        }
+
+        /// <summary>Adds to each user's part of a saved state what <paramref name="add"/> gives for it (null: nothing to add); null when nobody's changed.</summary>
+        protected string AddEach(string saved, Func<string, string> add)
+        {
+            var d = Split(saved);
+            if (d == null) return add(saved);
+            bool changed = false;
+            using (AllUsers.Mount())
+                foreach (var sid in AllUsers.Sids.Where(d.ContainsKey).ToList())
+                {
+                    string more = null;
+                    try { AllUsers.With(sid, () => more = add(d[sid])); }
+                    catch { continue; }
+                    if (more != null) { d[sid] = more; changed = true; }
+                }
+            return changed ? Join(d) : null;
         }
 
         static string Join(Dictionary<string, string> d)
@@ -634,12 +729,7 @@ namespace DriveUp
             return d.Count > 0 ? ValueOf(d.Values.First()) : ValueOf("");
         }
 
-        public string CurrentAll() { return ValueOfAll(CaptureAll()); }
-
-        /// <summary>Every user already has it as the target asks (one who has not makes it a change).</summary>
-        public bool AllMatch(string target) { return AllMatch(CaptureAll(), target); }
-
-        /// <summary>The same for a state already read with <see cref="CaptureAll"/>.</summary>
+        /// <summary>Every user already has it as the target asks (one who has not makes it a change). raw: the state read with <see cref="CaptureAll"/>.</summary>
         public bool AllMatch(string raw, string target)
         {
             var d = Split(raw);
@@ -680,6 +770,7 @@ namespace DriveUp
                 var present = new HashSet<string>(AllUsers.Sids, StringComparer.OrdinalIgnoreCase);
                 var left = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
                 Exception first = null;
+                foreach (var kv in Inherited(d, Split(CaptureAll()))) d[kv.Key] = kv.Value;
                 // Newest saves first, the first-saved user last: a per-user setting with a machine part (Recall) gets that part
                 // back from the state saved before DriveUP changed anything, not from a later user's (CompleteUsers).
                 foreach (var kv in d.Reverse())
@@ -695,8 +786,9 @@ namespace DriveUp
                     catch (Exception ex) { if (first == null) first = ex; left[kv.Key] = kv.Value; }
                 }
                 if (left.Count > 0)
-                    throw new PartlyReturned(Join(left), first != null ? first.Message
-                        : L.T("настройки другого пользователя сейчас недоступны (профиль занят) — попробуйте позже", "another user's settings cannot be loaded now (profile in use) — try again later"));
+                    // In the order they were saved: the first one also holds the machine part (see above).
+                    throw new PartlyReturned(Join(d.Where(kv => left.ContainsKey(kv.Key)).ToDictionary(kv => kv.Key, kv => left[kv.Key])), first != null ? first.Message
+                        : L.T("настройки другого пользователя сейчас недоступны — верните, когда он войдёт в Windows", "another user's settings cannot be loaded now — return it when they are signed in"));
             }
         }
     }
@@ -716,6 +808,10 @@ namespace DriveUp
         readonly int on, off;
         /// <summary>Whether the setting is on while the value does not exist.</summary>
         public Func<bool> OnWhenAbsent = () => false;
+        /// <summary>Without the value the driver decides: what that was cannot be told once the value is set.</summary>
+        public bool DriverDecides;
+        /// <summary>The saved state "no value" of such a switch, for Describe.</summary>
+        public const string Left = "left";
         public Func<string> OnText = () => L.T("включено", "on"), OffText = () => L.T("выключено", "off");
         public Func<Machine, bool> When = m => true;
         /// <summary>Tells Windows about the change (e.g. a settings broadcast) after it is written.</summary>
@@ -742,6 +838,8 @@ namespace DriveUp
             try
             {
                 int? pending = LocalPolicy.GetDword(path, name);
+                // Taken out by DriveUP just now and not applied yet: what counts is that it will be gone.
+                if (pending == null && raw != "-" && LocalPolicy.JustRemoved(path, name)) return "-";
                 if (pending != null && raw != "d:" + pending.Value.ToString(CultureInfo.InvariantCulture)) return "d:" + pending.Value.ToString(CultureInfo.InvariantCulture);
             }
             catch { }
@@ -792,8 +890,9 @@ namespace DriveUp
             }
         }
 
-        public override string Describe(string value) { return value == "1" ? OnText() : OffText(); }
+        public override string Describe(string value) { return value == Left ? L.T("решает Windows", "Windows decides") : value == "1" ? OnText() : OffText(); }
         public override bool Available(Machine m) { return When(m); }
+        public override bool SetByPolicy() { return PolicyIsSet(machine, path, name); }
     }
 
     /// <summary>Several registry DWORDs that go together ("Windows suggestions and ads": six switches).</summary>
@@ -811,34 +910,80 @@ namespace DriveUp
             return this;
         }
 
+        /// <summary>
+        /// A value Windows may keep for itself (its UCPD driver refuses some keys to every other program): set when it can be,
+        /// and the setting counts as done without it.
+        /// </summary>
+        public RegSet Maybe(bool machine, string path, string name, int value)
+        {
+            maybe.Add(values.Count);
+            return Add(machine, path, name, value);
+        }
+        readonly HashSet<int> maybe = new HashSet<int>();
+
+        void Do(int i, Action a)
+        {
+            if (!maybe.Contains(i)) { a(); return; }
+            try { a(); }
+            catch (UnauthorizedAccessException) { }
+            catch (System.Security.SecurityException) { }
+            catch (System.ComponentModel.Win32Exception) { }
+        }
+
+        /// <summary>The saved values; ones added to the set in a later version were not there: "-".</summary>
+        string[] Parts(string raw)
+        {
+            var parts = raw.Split('|').ToList();
+            while (parts.Count < values.Count) parts.Add("-");
+            return parts.ToArray();
+        }
+
         public override string Capture() { return string.Join("|", values.Select(v => Reg.Capture(v.Item1, v.Item2, v.Item3))); }
 
         public override void Restore(string raw)
         {
+            // (Values added in a later version and not saved were never touched: they stay.)
             var parts = raw.Split('|');
-            if (parts.Length != values.Count) throw new System.IO.InvalidDataException(L.T("сохранённое состояние не распознано — верните вручную", "the saved state is not recognised — put it back by hand"));
-            for (int i = 0; i < values.Count; i++) Reg.Restore(values[i].Item1, values[i].Item2, values[i].Item3, parts[i]);
+            if (parts.Length > values.Count) throw new System.IO.InvalidDataException(L.T("сохранённое состояние не распознано — верните вручную", "the saved state is not recognised — put it back by hand"));
+            for (int n = 0; n < parts.Length; n++) { int i = n; Do(i, () => Reg.Restore(values[i].Item1, values[i].Item2, values[i].Item3, parts[i])); }
+        }
+
+        /// <summary>New values go to the end of a set: a state saved before them gets them as they are now.</summary>
+        public override string Extend(string saved)
+        {
+            return AddEach(saved, one =>
+            {
+                int have = one.Split('|').Length;
+                return have >= values.Count ? null : one + "|" + string.Join("|", values.Skip(have).Select(v => Reg.Capture(v.Item1, v.Item2, v.Item3)));
+            });
         }
 
         /// <summary>"1" = all set as this setting wants, "0" = not (yet).</summary>
         public override string ValueOf(string raw)
         {
-            var parts = raw.Split('|');
+            var parts = Parts(raw);
             if (parts.Length != values.Count) return "0";
             for (int i = 0; i < values.Count; i++)
-                if (Reg.RawDword(parts[i]) != values[i].Item4) return "0";
+                if (!maybe.Contains(i) && Reg.RawDword(parts[i]) != values[i].Item4) return "0";
             return "1";
         }
 
         public override void Set(string value)
         {
-            foreach (var v in values)
-                if (value == "1") Reg.SetDword(v.Item1, v.Item2, v.Item3, v.Item4);
-                else Reg.Delete(v.Item1, v.Item2, v.Item3);
+            for (int i = 0; i < values.Count; i++)
+            {
+                var v = values[i];
+                Do(i, () =>
+                {
+                    if (value == "1") Reg.SetDword(v.Item1, v.Item2, v.Item3, v.Item4);
+                    else Reg.Delete(v.Item1, v.Item2, v.Item3);
+                });
+            }
         }
 
         public override string Describe(string value) { return value == "1" ? OffText() : OnText(); }
         public override bool Available(Machine m) { return When(m); }
+        public override bool SetByPolicy() { return values.Any(v => PolicyIsSet(v.Item1, v.Item2, v.Item3)); }
     }
 
     /// <summary>
@@ -920,7 +1065,7 @@ namespace DriveUp
         public override string Capture()
         {
             if (Reg.TestRoot != null) return Convert.ToString(Reg.Get(false, "Menu", "Delay") ?? "400");
-            if (Reg.TargetIsOther) return Reg.Get(false, Desk, "MenuShowDelay") as string ?? "400";
+            if (Reg.ByRegistry) return Reg.Get(false, Desk, "MenuShowDelay") as string ?? "400";
             int v = 400;
             SystemParametersInfo(0x006A /* SPI_GETMENUSHOWDELAY */, 0, ref v, 0);
             return v.ToString(CultureInfo.InvariantCulture);
@@ -935,8 +1080,9 @@ namespace DriveUp
             if (!int.TryParse(value, NumberStyles.Integer, CultureInfo.InvariantCulture, out v)) return;
             if (Reg.TestRoot != null) { Reg.SetString(false, "Menu", "Delay", value); return; }
             // Elevated as another account: the desktop user's own value (applied at their next sign-in).
-            if (Reg.TargetIsOther) { Reg.SetString(false, Desk, "MenuShowDelay", v.ToString(CultureInfo.InvariantCulture)); return; }
-            if (!SystemParametersInfo(0x006B /* SPI_SETMENUSHOWDELAY */, v, IntPtr.Zero, 1 | 2)) throw new System.ComponentModel.Win32Exception();
+            if (Reg.ByRegistry) { Reg.SetString(false, Desk, "MenuShowDelay", v.ToString(CultureInfo.InvariantCulture)); return; }
+            if (!SystemParametersInfo(0x006B /* SPI_SETMENUSHOWDELAY */, v, IntPtr.Zero, 1 /* SPIF_UPDATEINIFILE */)) throw new System.ComponentModel.Win32Exception();
+            TuneBatch.Announce(0x006B);
         }
 
         public override string Describe(string value) { return value + L.T(" мс", " ms"); }
@@ -1056,7 +1202,7 @@ namespace DriveUp
                 string s = Reg.Get(false, "Mouse", "Speed") as string;
                 return (s ?? "6,10,1").Split(',').Select(int.Parse).ToArray();
             }
-            if (Reg.TargetIsOther)
+            if (Reg.ByRegistry)
                 return Enumerable.Range(0, 3).Select(i =>
                 {
                     int n;
@@ -1071,13 +1217,14 @@ namespace DriveUp
         {
             if (Reg.TestRoot != null) { Reg.SetString(false, "Mouse", "Speed", string.Join(",", v)); return; }
             // Elevated as another account: the desktop user's own values (applied at their next sign-in).
-            if (Reg.TargetIsOther)
+            if (Reg.ByRegistry)
             {
                 for (int i = 0; i < 3; i++) Reg.SetString(false, Mouse, Names[i], v[i].ToString(CultureInfo.InvariantCulture));
                 return;
             }
-            // SPIF_UPDATEINIFILE | SPIF_SENDCHANGE: saved for the user and applied right away.
-            if (!SystemParametersInfo(4 /* SPI_SETMOUSE */, 0, v, 1 | 2)) throw new System.ComponentModel.Win32Exception();
+            // SPIF_UPDATEINIFILE: saved for the user and applied right away.
+            if (!SystemParametersInfo(4 /* SPI_SETMOUSE */, 0, v, 1)) throw new System.ComponentModel.Win32Exception();
+            TuneBatch.Announce(4);
         }
 
         public override string Capture() { return string.Join(",", Read()); }
@@ -1130,7 +1277,7 @@ namespace DriveUp
         }
 
         public static readonly Guid Balanced = new Guid("381b4222-f694-41f0-9685-ff5bb260df2e");
-        public static readonly Guid HighPerformance = new Guid("8c5e7fda-e8bf-4a96-9a85-a6e23a8c635b");
+        public static readonly Guid HighPerformance = new Guid("8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c");
         public static readonly Guid Ultimate = new Guid("e9a42b02-d5df-448d-aa00-03f14749eb61");
         public static readonly Guid PowerSaver = new Guid("a1841308-3541-4fab-bc81-f71556f20b4a");
         public static readonly Guid ModeBestPerformance = new Guid("ded574b5-45a0-4f42-8737-46345c09c238");
@@ -1142,7 +1289,24 @@ namespace DriveUp
         public static readonly Guid MinState = new Guid("893dee8e-2bef-41e0-89c6-b55d0929964c");
         public static readonly Guid MinCores = new Guid("0cc5b647-c1df-4637-891a-dec35c318583");
         public static readonly Guid EnergyPreference = new Guid("36687f9e-e3a5-4dbf-b1dc-15eb381c6863");
-        public static readonly Guid SubPciExpress = new Guid("501a4d13-42af-4429-9fd1-a8139f2c9c2b");
+        /// <summary>
+        /// The same setting for the more powerful kinds of cores (Intel hybrids): Windows gives them GUIDs that follow the
+        /// plain one (PERFEPP …6863, PERFEPP1 …6864, PERFEPP2 …6865), which is only for the least powerful kind.
+        /// </summary>
+        public static Guid ForKind(Guid setting, int kind)
+        {
+            var b = setting.ToByteArray();
+            b[15] = (byte)(b[15] + kind);
+            return new Guid(b);
+        }
+
+        /// <summary>The active plan put to work again with its changed values: once per run of changes.</summary>
+        public static void Reapply()
+        {
+            TuneBatch.AtEnd("power", () => Activate(Active));
+        }
+
+        public static readonly Guid SubPciExpress = new Guid("501a4d13-42af-4429-9fd1-a8218c268e20");
         public static readonly Guid LinkPower = new Guid("ee12f906-d277-404b-b6da-e5fa1a576df5");
         public static readonly Guid SubUsb = new Guid("2a737441-1930-4402-8d77-b2bebba308a3");
         public static readonly Guid UsbSuspend = new Guid("48e6b7a6-50f5-4782-a5d4-53bb8f07e226");
@@ -1246,6 +1410,36 @@ namespace DriveUp
             return v;
         }
 
+        [DllImport("powrprof.dll")] static extern uint PowerReadACDefaultIndex(IntPtr root, ref Guid personality, ref Guid sub, ref Guid setting, out uint value);
+
+        /// <summary>What the Balanced plan of this computer has by default (its maker may have its own), or what Windows usually has.</summary>
+        public static uint BalancedDefault(Guid sub, Guid setting, uint usual)
+        {
+            if (Fake) return (uint)(Reg.Dword(false, @"Power\Default", setting.ToString()) ?? (int)usual);
+            uint v;
+            Guid plan = Balanced;
+            try { return PowerReadACDefaultIndex(IntPtr.Zero, ref plan, ref sub, ref setting, out v) == 0 && v <= 100 ? v : usual; }
+            catch (EntryPointNotFoundException) { return usual; }
+        }
+
+        /// <summary>
+        /// The power mode has a value of its own for this setting: it then goes by that one, and what the plan says changes nothing.
+        /// </summary>
+        public static bool ModeOwns(Guid mode, Guid sub, Guid setting)
+        {
+            if (Fake) return false;
+            const string power = @"SYSTEM\CurrentControlSet\Control\Power\";
+            foreach (string path in new[]
+            {
+                power + @"PowerSettings\" + sub + "\\" + setting + @"\DefaultPowerSchemeValues\" + mode,
+                power + @"User\PowerSchemes\" + mode + "\\" + sub + "\\" + setting,
+                power + @"User\Default\PowerSchemes\" + mode + "\\" + sub + "\\" + setting,
+            })
+                try { using (var k = Registry.LocalMachine.OpenSubKey(path)) if (k != null && k.ValueCount > 0) return true; }
+                catch (System.Security.SecurityException) { }
+            return false;
+        }
+
         public static void Write(Guid scheme, Guid sub, Guid setting, uint ac, uint dc)
         {
             if (Fake)
@@ -1315,10 +1509,8 @@ namespace DriveUp
             // On a laptop only the mains side is ever changed: on battery nothing happens.
             if (mobile && PowerApi.OnBattery)
                 throw new InvalidOperationException(L.T("Подключите зарядку: режим питания меняется только для работы от сети", "Plug in the charger: only the mains power mode is changed"));
-            // Ryzen 9 with 3D V-Cache on one die: AMD's driver parks the other die's cores during games only under
-            // Balanced (High performance unparks every core), so "best performance" is the power mode there too.
-            bool x3d = value == "perf" && Tuner.Pc != null && Tuner.Pc.DualCcdX3D && PowerApi.HasOverlay;
-            if (plan != PowerApi.Balanced && !mobile && !x3d && PowerApi.Exists(plan))
+            bool byMode = value == "perf" && Tuner.Pc != null && Tuner.Pc.PerformanceByMode && PowerApi.HasOverlay;
+            if (plan != PowerApi.Balanced && !mobile && !byMode && PowerApi.Exists(plan))
             {
                 PowerApi.Activate(plan);
                 return;
@@ -1357,10 +1549,29 @@ namespace DriveUp
         /// </summary>
         public bool BatteryOnly;
         /// <summary>
+        /// The battery side is this setting's own on laptops too ("energy saver turns on at"). For every other one it is never
+        /// set there, so putting the setting back must not overwrite what the person has chosen for the battery since.
+        /// </summary>
+        public bool OwnsBattery;
+        /// <summary>
         /// The mains row's battery-only partner: while that one is changed, or on a laptop (where the mains row
         /// never sets the battery side), putting the mains row back leaves the battery side as it is.
         /// </summary>
         public PowerSetting Battery;
+
+        /// <summary>
+        /// Windows keeps this setting for every kind of core: on processors with several (Intel hybrids) all of them are set.
+        /// Until 2.0 only the plain setting was, which there means the efficient cores alone.
+        /// </summary>
+        public bool PerCoreKind;
+        /// <summary>Different values that do the same (null: only equal ones do).</summary>
+        public Func<uint, uint, bool> Same;
+
+        bool Alike(string now, string target)
+        {
+            uint a, b;
+            return now == target || (Same != null && uint.TryParse(now, out a) && uint.TryParse(target, out b) && Same(a, b));
+        }
 
         public PowerSetting(Guid sub, Guid setting)
         {
@@ -1368,19 +1579,40 @@ namespace DriveUp
             this.setting = setting;
         }
 
+        /// <summary>0 for the setting itself, 1, 2 for the more powerful kinds of cores this processor has.</summary>
+        List<int> Kinds(Guid scheme)
+        {
+            var kinds = new List<int> { 0 };
+            if (PerCoreKind)
+                for (int k = 1; k < Math.Min(3, CpuKinds.Count); k++)
+                    try { PowerApi.Read(scheme, sub, PowerApi.ForKind(setting, k), true); kinds.Add(k); }
+                    catch { }
+            return kinds;
+        }
+
+        static string PlanKey(Guid scheme, int kind) { return scheme + (kind > 0 ? "@" + kind : ""); }
+
+        string Entry(Guid scheme, int kind)
+        {
+            Guid g = PowerApi.ForKind(setting, kind);
+            return PlanKey(scheme, kind) + "|" + PowerApi.Read(scheme, sub, g, true) + "|" + PowerApi.Read(scheme, sub, g, false);
+        }
+
+        /// <summary>"plan|ac|dc", then "plan@1|ac|dc" for each more powerful kind of cores, separated by ";".</summary>
         public override string Capture()
         {
             Guid s = PowerApi.Active;
-            return s + "|" + PowerApi.Read(s, sub, setting, true) + "|" + PowerApi.Read(s, sub, setting, false);
+            return string.Join(";", Kinds(s).Select(k => Entry(s, k)));
         }
 
-        /// <summary>The old state is "plan|ac|dc", one per power plan it was changed in, separated by ";".</summary>
+        /// <summary>The old state has such entries for every power plan the setting was changed in.</summary>
         public override string Extend(string saved)
         {
-            string scheme = PowerApi.Active.ToString();
-            foreach (var part in saved.Split(';'))
-                if (part.StartsWith(scheme + "|", StringComparison.OrdinalIgnoreCase)) return null;
-            return saved + ";" + Capture();
+            Guid s = PowerApi.Active;
+            var have = saved.Split(';');
+            // Saves from before 2.0 have no entries for the other kinds of cores: those were never touched, so what they are now is the old state.
+            var missing = Kinds(s).Where(k => !have.Any(p => p.StartsWith(PlanKey(s, k) + "|", StringComparison.OrdinalIgnoreCase))).ToList();
+            return missing.Count == 0 ? null : saved + ";" + string.Join(";", missing.Select(k => Entry(s, k)));
         }
 
         public override void Restore(string raw)
@@ -1394,49 +1626,81 @@ namespace DriveUp
                     var parts = entry.Split('|');
                     Guid scheme;
                     uint ac, dc;
-                    if (parts.Length != 3 || !Guid.TryParse(parts[0], out scheme) || !uint.TryParse(parts[1], out ac) || !uint.TryParse(parts[2], out dc)) continue;
+                    int kind = 0, at = parts[0].IndexOf('@');
+                    if (at > 0 && !int.TryParse(parts[0].Substring(at + 1), out kind)) continue;
+                    if (kind < 0 || kind > 2) continue;
+                    Guid g = PowerApi.ForKind(setting, kind);
+                    if (parts.Length != 3 || !Guid.TryParse(at > 0 ? parts[0].Substring(0, at) : parts[0], out scheme) || !uint.TryParse(parts[1], out ac) || !uint.TryParse(parts[2], out dc)) continue;
                     // A plan deleted since (by the user or the maker's software): nothing left to put back there.
                     if (!PowerApi.Exists(scheme)) continue;
-                    if (BatteryOnly) ac = PowerApi.Read(scheme, sub, setting, true);
-                    else if (Battery != null && (Tuner.IsSaved(Battery.Id) || (Tuner.Pc != null && Tuner.Pc.Mobile))) dc = PowerApi.Read(scheme, sub, setting, false);
-                    PowerApi.Write(scheme, sub, setting, ac, dc);
+                    if (BatteryOnly) ac = PowerApi.Read(scheme, sub, g, true);
+                    else if (!OwnsBattery && ((Battery != null && Tuner.IsSaved(Battery.Id)) || (Tuner.Pc != null && Tuner.Pc.Mobile))) dc = PowerApi.Read(scheme, sub, g, false);
+                    PowerApi.Write(scheme, sub, g, ac, dc);
                     if (scheme == active) touched = true;
                 }
             }
             finally
             {
                 // A changed plan takes effect once it is set active again (also after a part failed).
-                if (touched) PowerApi.Activate(active);
+                if (touched) PowerApi.Reapply();
             }
         }
 
-        /// <summary>The value in the plan that was active first (before DriveUP).</summary>
+        /// <summary>
+        /// The value in the plan that was active first (before DriveUP): "ac,dc", and where the kinds of cores differ
+        /// "ac,dc;ac,dc" from the least to the most powerful one.
+        /// </summary>
         public override string ValueOf(string raw)
         {
-            var parts = raw.Split(';')[0].Split('|');
-            return parts.Length == 3 ? parts[1] + "," + parts[2] : "";
+            var values = new List<string>();
+            string plan = null;
+            foreach (var entry in raw.Split(';'))
+            {
+                var parts = entry.Split('|');
+                if (parts.Length != 3) continue;
+                string scheme = parts[0].Split('@')[0];
+                if (plan == null) plan = scheme;
+                if (scheme.Equals(plan, StringComparison.OrdinalIgnoreCase)) values.Add(parts[1] + "," + parts[2]);
+            }
+            return values.Count == 0 ? "" : values.Distinct().Count() == 1 ? values[0] : string.Join(";", values);
         }
 
         public override void Set(string value)
         {
             Guid s = PowerApi.Active;
-            var t = value.Split(',');
-            uint ac = t[0] == "*" ? PowerApi.Read(s, sub, setting, true) : uint.Parse(t[0], CultureInfo.InvariantCulture);
-            uint dc = t.Length < 2 || t[1] == "*" ? PowerApi.Read(s, sub, setting, false) : uint.Parse(t[1], CultureInfo.InvariantCulture);
-            PowerApi.Write(s, sub, setting, ac, dc);
-            PowerApi.Activate(s);
+            var each = value.Split(';');
+            foreach (int kind in Kinds(s))
+            {
+                // "ac,dc" for all cores, or one such pair for each kind of cores.
+                var t = each[Math.Min(kind, each.Length - 1)].Split(',');
+                Guid g = PowerApi.ForKind(setting, kind);
+                uint ac = t[0] == "*" ? PowerApi.Read(s, sub, g, true) : uint.Parse(t[0], CultureInfo.InvariantCulture);
+                uint dc = t.Length < 2 || t[1] == "*" ? PowerApi.Read(s, sub, g, false) : uint.Parse(t[1], CultureInfo.InvariantCulture);
+                PowerApi.Write(s, sub, g, ac, dc);
+            }
+            PowerApi.Reapply();
         }
 
         public override bool Matches(string now, string target)
         {
-            var n = now.Split(',');
-            var t = target.Split(',');
-            if (n.Length != 2 || t.Length != 2) return false;
-            return (t[0] == "*" || t[0] == n[0]) && (t[1] == "*" || t[1] == n[1]);
+            string[] have = now.Split(';'), want = target.Split(';');
+            for (int i = 0; i < Math.Max(have.Length, want.Length); i++)
+            {
+                var n = have[Math.Min(i, have.Length - 1)].Split(',');
+                var t = want[Math.Min(i, want.Length - 1)].Split(',');
+                if (t.Length != 2 || n.Length != 2) return false;
+                // Without a battery the second value never applies.
+                if (Tuner.Pc != null && !Tuner.Pc.Mobile) t[1] = "*";
+                if (!((t[0] == "*" || Alike(n[0], t[0])) && (t[1] == "*" || Alike(n[1], t[1])))) return false;
+            }
+            return true;
         }
 
         public override string Describe(string value)
         {
+            // Different kinds of cores set differently: the most powerful one is what is felt.
+            string[] kinds = value.Split(';');
+            if (kinds.Length > 1) return L.T("разное; мощные ядра: ", "mixed; performance cores: ") + Describe(kinds[kinds.Length - 1]);
             var v = value.Split(',');
             if (v.Length != 2) return "?";
             uint ac, dc;

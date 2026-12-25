@@ -14,7 +14,7 @@ namespace DriveUp
     /// <summary>What Windows knows about the PC itself (for vendors that publish drivers per PC model).</summary>
     class PcInfo
     {
-        public string Manufacturer = "", Model = "", Product = "", ProductVersion = "", Sku = "", BoardMaker = "", BoardProduct = "";
+        public string Manufacturer = "", Model = "", Product = "", Sku = "", BoardMaker = "", BoardProduct = "";
         public int WindowsBuild;
 
         public bool IsLenovo { get { return Manufacturer.IndexOf("LENOVO", StringComparison.OrdinalIgnoreCase) >= 0; } }
@@ -78,10 +78,9 @@ namespace DriveUp
             catch { }
             try
             {
-                Query("SELECT Name, Version FROM Win32_ComputerSystemProduct", o =>
+                Query("SELECT Name FROM Win32_ComputerSystemProduct", o =>
                 {
                     pc.Product = Str(o["Name"]);
-                    pc.ProductVersion = Str(o["Version"]);
                 });
             }
             catch { }
@@ -138,13 +137,42 @@ namespace DriveUp
         public int[] OkCodes = new int[0];
         /// <summary>Lenovo: the package names only the driver's date, not its version (VersionText is the package's number then).</summary>
         public bool ByDate;
+        /// <summary>
+        /// Lenovo's Reboot type: 0 = none (or the feed has none), 3 and 5 = a restart is needed afterwards, 1 and 4 =
+        /// the package itself restarts or shuts down the PC (then only its page is offered: FileUrl is empty).
+        /// </summary>
+        public int RebootType;
+        /// <summary>The feed says a restart is needed after a successful install, whatever the exit code.</summary>
+        public bool NeedsRestart { get { return RebootType == 3 || RebootType == 5; } }
+    }
+
+    /// <summary>A source that could not be asked: without it "nothing newer" is not the whole truth.</summary>
+    class VendorFailure
+    {
+        public string Vendor = "", Error = "";
+
+        /// <summary>One line for the person: "Не удалось проверить Intel, Lenovo: сервер не ответил вовремя"; empty when all answered.</summary>
+        public static string Text(IEnumerable<VendorFailure> failed)
+        {
+            // Behind a proxy or without DNS all of them fail for one reason: it is said once.
+            var groups = (failed ?? new VendorFailure[0]).GroupBy(f => f.Error)
+                .Select(g => string.Join(", ", g.Select(f => f.Vendor)) + (g.Key.Length > 0 ? ": " + g.Key : "")).ToList();
+            return groups.Count == 0 ? "" : L.T("Не удалось проверить ", "Could not check ") + string.Join("; ", groups);
+        }
+    }
+
+    /// <summary>A source answered in part: what it found counts, and "nothing newer" is not said for the rest.</summary>
+    class PartialCheck : Exception
+    {
+        public readonly List<VendorUpdate> Found;
+        public PartialCheck(List<VendorUpdate> found) { Found = found; }
     }
 
     /// <summary>One vendor's way of telling the newest driver for the hardware of this PC.</summary>
     interface IVendorSource
     {
         string Name { get; }
-        /// <summary>Only the updates newer than what is installed. May throw: the caller ignores that vendor then.</summary>
+        /// <summary>Only the updates newer than what is installed. Throws when the vendor could not be asked: it is reported as failed then.</summary>
         List<VendorUpdate> Check(IList<Device> devices, PcInfo pc);
     }
 
@@ -157,18 +185,28 @@ namespace DriveUp
             new CatalogSource(),
         };
 
-        public static List<VendorUpdate> CheckAll(IList<Device> devices, PcInfo pc, int timeLimitMs = 40000)
+        /// <summary>failed: the sources that gave no answer, with the reason (a source with nothing to ask about on this PC is not one).</summary>
+        public static List<VendorUpdate> CheckAll(IList<Device> devices, PcInfo pc, out List<VendorFailure> failed, int timeLimitMs = 40000)
         {
             var found = new List<VendorUpdate>();
             var threads = new List<Thread>();
+            // null: answered; a source is taken out of the unanswered ones only when it is done.
+            var errors = Sources.ToDictionary(s => s, s => L.T("сайт не ответил вовремя", "the site did not answer in time"));
             foreach (var src in Sources)
             {
                 var s = src;
                 var th = new Thread(() =>
                 {
                     List<VendorUpdate> r = null;
-                    try { r = s.Check(devices, pc); } catch { }
-                    if (r != null) lock (found) found.AddRange(r);
+                    string error = null;
+                    try { r = s.Check(devices, pc); }
+                    catch (PartialCheck ex) { r = ex.Found; error = L.T("ответ неполный", "the answer is incomplete"); }
+                    catch (Exception ex) { error = Reason(ex); }
+                    lock (found)
+                    {
+                        if (r != null) found.AddRange(r);
+                        errors[s] = error;
+                    }
                 }) { IsBackground = true, Name = "vendor " + s.Name };
                 th.Start();
                 threads.Add(th);
@@ -181,6 +219,10 @@ namespace DriveUp
             }
             lock (found)
             {
+                failed = Sources.Where(s => errors[s] != null).Select(s => new VendorFailure
+                {
+                    Vendor = s is CatalogSource ? L.T("каталог Microsoft", "Microsoft Update Catalog") : s.Name, Error = errors[s],
+                }).ToList();
                 // One line per device: a PC maker's package and the chip maker's driver may both be newer;
                 // the PC maker's one is meant for this very model, so it wins.
                 var result = new List<VendorUpdate>();
@@ -189,6 +231,21 @@ namespace DriveUp
                     if (v.Device == null || !result.Any(x => x.Device == v.Device)) result.Add(v);
                 return result;
             }
+        }
+
+        /// <summary>Why a source failed, for a person: the network's trouble, or an answer that is not what it was (a page instead of a list).</summary>
+        static string Reason(Exception ex)
+        {
+            return ex is WebException || ex is IOException || ex is System.Net.Sockets.SocketException ? NetError.Describe(ex)
+                : L.T("непонятный ответ сайта", "the site's answer was not understood");
+        }
+
+        /// <summary>The HTTP status of a failed request (404…); 0 when there was no answer.</summary>
+        public static int HttpCode(Exception ex)
+        {
+            var we = ex as WebException;
+            var resp = we != null ? we.Response as HttpWebResponse : null;
+            return resp != null ? (int)resp.StatusCode : 0;
         }
 
         // ---------- "vendor's site" for any device ----------
@@ -220,8 +277,8 @@ namespace DriveUp
             { "1022", "https://www.amd.com/en/support/download/drivers.html" },
             { "8086", "https://www.intel.com/content/www/us/en/support/detect.html" },
             { "8087", "https://www.intel.com/content/www/us/en/support/detect.html" },
-            { "10EC", "https://www.realtek.com/Downloads" },
-            { "0BDA", "https://www.realtek.com/Downloads" },
+            { "10EC", "https://www.realtek.com/Download/Index" },
+            { "0BDA", "https://www.realtek.com/Download/Index" },
             { "168C", "https://www.qualcomm.com/support" },
             { "17CB", "https://www.qualcomm.com/support" },
             { "14E4", "https://www.broadcom.com/support/download-search" },
@@ -234,7 +291,7 @@ namespace DriveUp
         };
 
         /// <summary>The PC maker's driver page for this model, when the PC maker is known.</summary>
-        static string PcPage(PcInfo pc)
+        public static string PcPage(PcInfo pc)
         {
             if (pc == null) return null;
             if (pc.IsLenovo && pc.LenovoType != null) return "https://pcsupport.lenovo.com/us/en/products/" + pc.LenovoType + "/downloads/driver-list";
@@ -288,75 +345,120 @@ namespace DriveUp
                     if (ex.Response != null) ex.Response.Close();
                     if (!retry) throw;
                 }
+                // The line broke off in the middle of the answer.
+                catch (IOException ex) { if (attempt > 0 || ex is Refused || ex.Message == TooLarge) throw; }
             }
         }
 
         static byte[] GetOnce(string url, string referer, int timeoutMs)
         {
-            var rq = (HttpWebRequest)WebRequest.Create(url);
-            rq.UserAgent = Agent;
-            rq.Accept = "application/json, text/xml, application/xml, text/html;q=0.9, */*;q=0.8";
-            rq.Headers[HttpRequestHeader.AcceptLanguage] = "en-US,en;q=0.9";
-            if (referer != null) rq.Referer = referer;
-            rq.Timeout = timeoutMs;
-            rq.ReadWriteTimeout = timeoutMs;
-            rq.AutomaticDecompression = DecompressionMethods.GZip | DecompressionMethods.Deflate;
-            using (var resp = (HttpWebResponse)rq.GetResponse())
-            using (var s = resp.GetResponseStream())
-            using (var ms = new MemoryStream())
+            var uri = new Uri(url);
+            for (int hop = 0; ; hop++)
             {
-                NoDowngrade(rq, resp);
-                var buf = new byte[65536];
-                int n;
-                while ((n = s.Read(buf, 0, buf.Length)) > 0)
+                var rq = Request(uri, timeoutMs);
+                rq.Accept = "application/json, text/xml, application/xml, text/html;q=0.9, */*;q=0.8";
+                rq.Headers[HttpRequestHeader.AcceptLanguage] = "en-US,en;q=0.9";
+                if (referer != null) rq.Referer = referer;
+                rq.AutomaticDecompression = DecompressionMethods.GZip | DecompressionMethods.Deflate;
+                using (var resp = (HttpWebResponse)rq.GetResponse())
                 {
-                    ms.Write(buf, 0, n);
-                    if (ms.Length > 16 << 20) throw new IOException("answer too large");
+                    if (IsRedirect(resp)) { uri = NextHop(uri, resp, hop); continue; }
+                    using (var s = resp.GetResponseStream())
+                    using (var ms = new MemoryStream())
+                    {
+                        var buf = new byte[65536];
+                        int n;
+                        while ((n = s.Read(buf, 0, buf.Length)) > 0)
+                        {
+                            ms.Write(buf, 0, n);
+                            if (ms.Length > 16 << 20) throw new IOException(TooLarge);
+                        }
+                        return ms.ToArray();
+                    }
                 }
-                return ms.ToArray();
             }
         }
 
-        /// <summary>An HTTPS request that a redirect took to plain HTTP: its answer (a feed, hashes, links) is not used.</summary>
-        static void NoDowngrade(HttpWebRequest rq, HttpWebResponse resp)
+        static string TooLarge { get { return L.T("ответ сайта слишком большой", "the site's answer is too large"); } }
+
+        /// <summary>
+        /// A request to one address. Redirects are followed here, one by one: on its own .NET goes https → http → https,
+        /// and anyone on the way of the http hop chooses where the answer (a feed, hashes, links) comes from.
+        /// </summary>
+        static HttpWebRequest Request(Uri uri, int timeoutMs)
         {
-            if (rq.RequestUri.Scheme == Uri.UriSchemeHttps && resp.ResponseUri != null && resp.ResponseUri.Scheme != Uri.UriSchemeHttps)
-                throw new IOException(L.T("сервер перенаправил на незащищённый адрес", "the server redirected to an unencrypted address"));
+            if (uri.Scheme != Uri.UriSchemeHttps) throw new Refused("https only");
+            var rq = (HttpWebRequest)WebRequest.Create(uri);
+            rq.UserAgent = Agent;
+            rq.Timeout = timeoutMs;
+            rq.ReadWriteTimeout = timeoutMs;
+            rq.AllowAutoRedirect = false;
+            return rq;
+        }
+
+        static bool IsRedirect(HttpWebResponse resp)
+        {
+            return (int)resp.StatusCode >= 300 && (int)resp.StatusCode < 400;
+        }
+
+        /// <summary>Where a redirect leads; five in a row at most, and each address must be HTTPS.</summary>
+        static Uri NextHop(Uri from, HttpWebResponse resp, int hop)
+        {
+            string next = resp.Headers[HttpResponseHeader.Location];
+            Uri to;
+            if (string.IsNullOrEmpty(next) || hop >= 5 || !Uri.TryCreate(from, next, out to)) throw new Refused(L.T("слишком много перенаправлений", "too many redirects"));
+            if (to.Scheme != Uri.UriSchemeHttps) throw new Refused(L.T("сервер перенаправил на незащищённый адрес", "the server redirected to an unencrypted address"));
+            return to;
         }
 
         /// <summary>POST of a form (application/x-www-form-urlencoded); the answer as text (a few MB at most).</summary>
         public static string Post(string url, string form, int timeoutMs = 20000)
         {
-            var rq = (HttpWebRequest)WebRequest.Create(url);
-            rq.Method = "POST";
-            rq.UserAgent = Agent;
-            rq.ContentType = "application/x-www-form-urlencoded";
-            rq.Timeout = timeoutMs;
-            rq.ReadWriteTimeout = timeoutMs;
+            var uri = new Uri(url);
             var body = Encoding.ASCII.GetBytes(form);
-            rq.ContentLength = body.Length;
-            using (var s = rq.GetRequestStream()) s.Write(body, 0, body.Length);
-            HttpWebResponse answer;
-            try { answer = (HttpWebResponse)rq.GetResponse(); }
-            catch (WebException ex)
+            for (int hop = 0; ; hop++)
             {
-                // An error answer left open holds one of the host's connections for good.
-                if (ex.Response != null) ex.Response.Close();
-                throw;
-            }
-            using (var resp = answer)
-            using (var r = new StreamReader(resp.GetResponseStream(), Encoding.UTF8))
-            {
-                NoDowngrade(rq, resp);
-                var buf = new char[65536];
-                var sb = new StringBuilder();
-                int n;
-                while ((n = r.Read(buf, 0, buf.Length)) > 0)
+                var rq = Request(uri, timeoutMs);
+                HttpWebResponse answer;
+                try
                 {
-                    sb.Append(buf, 0, n);
-                    if (sb.Length > 4 << 20) throw new IOException("answer too large");
+                    if (body != null)
+                    {
+                        rq.Method = "POST";
+                        rq.ContentType = "application/x-www-form-urlencoded";
+                        rq.ContentLength = body.Length;
+                        using (var s = rq.GetRequestStream()) s.Write(body, 0, body.Length);
+                    }
+                    answer = (HttpWebResponse)rq.GetResponse();
                 }
-                return sb.ToString();
+                catch (WebException ex)
+                {
+                    // An error answer left open holds one of the host's connections for good.
+                    if (ex.Response != null) ex.Response.Close();
+                    throw;
+                }
+                using (var resp = answer)
+                {
+                    if (IsRedirect(resp))
+                    {
+                        uri = NextHop(uri, resp, hop);
+                        // As browsers do: only 307 and 308 send the form on, after the others the answer is fetched.
+                        if ((int)resp.StatusCode < 307) body = null;
+                        continue;
+                    }
+                    using (var r = new StreamReader(resp.GetResponseStream(), Encoding.UTF8))
+                    {
+                        var buf = new char[65536];
+                        var sb = new StringBuilder();
+                        int n;
+                        while ((n = r.Read(buf, 0, buf.Length)) > 0)
+                        {
+                            sb.Append(buf, 0, n);
+                            if (sb.Length > 4 << 20) throw new IOException(TooLarge);
+                        }
+                        return sb.ToString();
+                    }
+                }
             }
         }
 
@@ -397,6 +499,8 @@ namespace DriveUp
                     var p = new Part();
                     int dead = 0;
                     Exception last = null;
+                    // The network itself went (Wi-Fi dropped, a cable pulled): what is there is kept and waited with.
+                    DateTime? lost = null;
                     while (true)
                     {
                         cancel.ThrowIfCancellationRequested();
@@ -419,13 +523,24 @@ namespace DriveUp
                             if (code == 416 && p.Done > 0) p.NoRange = true;
                             else if (code >= 400 && code < 500 && code != 408 && code != 429) throw;
                             last = ex;
+                            bool gone = ex.Status == WebExceptionStatus.NameResolutionFailure || ex.Status == WebExceptionStatus.ConnectFailure || ex.Status == WebExceptionStatus.ProxyNameResolutionFailure;
+                            if (gone && p.Done > 0)
+                            {
+                                if (lost == null) lost = DateTime.UtcNow;
+                                if (DateTime.UtcNow - lost.Value < TimeSpan.FromMinutes(2))
+                                {
+                                    if (progress != null) progress(p.Done, -1);
+                                    if (cancel.WaitHandle.WaitOne(3000)) cancel.ThrowIfCancellationRequested();
+                                    continue;
+                                }
+                            }
                         }
                         catch (IOException ex)
                         {
                             cancel.ThrowIfCancellationRequested();
                             last = ex;
                         }
-                        if (p.Best > before) dead = 0;
+                        if (p.Best > before) { dead = 0; lost = null; }
                         else if (++dead >= MaxDeadTries)
                         {
                             if (last != null) throw last;
@@ -503,13 +618,7 @@ namespace DriveUp
                 using (var resp = (HttpWebResponse)rq.GetResponse())
                 {
                     int code = (int)resp.StatusCode;
-                    if (code >= 300 && code < 400)
-                    {
-                        string next = resp.Headers[HttpResponseHeader.Location];
-                        if (string.IsNullOrEmpty(next) || hop >= 5) throw new Refused(L.T("слишком много перенаправлений", "too many redirects"));
-                        uri = new Uri(uri, next);
-                        continue;
-                    }
+                    if (IsRedirect(resp)) { uri = NextHop(uri, resp, hop); continue; }
                     long start = 0, length = resp.ContentLength > 0 ? resp.ContentLength : 0;
                     if (code == 206)
                     {
@@ -594,7 +703,7 @@ namespace DriveUp
                 { UseShellExecute = false, CreateNoWindow = true };
                 using (var p = System.Diagnostics.Process.Start(psi))
                 {
-                    if (!p.WaitForExit(60000)) { try { p.Kill(); } catch { } throw new IOException("expand"); }
+                    if (!p.WaitForExit(60000)) { try { p.Kill(); } catch { } throw new IOException(L.T("каталог не распаковался", "the catalog did not unpack")); }
                 }
                 var xml = new DirectoryInfo(outDir).GetFiles().OrderByDescending(f => f.Length).FirstOrDefault();
                 if (xml == null) throw new IOException(L.T("в архиве каталога пусто", "the catalog archive is empty"));
@@ -605,7 +714,7 @@ namespace DriveUp
             }
             finally
             {
-                try { Directory.Delete(dir, true); } catch { }
+                SafePath.DeleteTree(dir);
             }
         }
 
@@ -640,7 +749,6 @@ namespace DriveUp
 
         // ---------- versions and hardware IDs ----------
 
-        /// <summary>Compares dotted versions ("566.36" &gt; "560.94"); missing parts count as 0.</summary>
         /// <summary>Two versions numbered the same way (same first part): a package number next to a driver number is not.</summary>
         public static bool SameScheme(string a, string b)
         {
@@ -649,6 +757,7 @@ namespace DriveUp
             return pa.Length > 0 && pb.Length > 0 && pa[0] == pb[0];
         }
 
+        /// <summary>Compares dotted versions ("566.36" &gt; "560.94"); missing parts count as 0.</summary>
         public static int Compare(string a, string b)
         {
             var pa = Parts(a);
