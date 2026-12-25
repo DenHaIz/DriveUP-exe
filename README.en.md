@@ -2,53 +2,59 @@
 
 <h1 align="center">DriveUP</h1>
 
-<p align="center">
-<b>Updates your drivers, tunes Windows and shows whether your PC is healthy</b><br>
-Free. A single file, nothing to install.
-</p>
+<p align="center">Drivers, tuning, sensors and a stress test for Windows 10 and 11</p>
 
 <p align="center">
-<a href="https://github.com/DenHaIz/DriveUP-exe/releases/latest/download/DriveUP.exe"><b>⬇ Download DriveUP.exe</b></a><br>
-Windows 10 and 11 &nbsp;·&nbsp; <a href="README.md">Русский</a>
+<a href="https://github.com/DenHaIz/DriveUP-exe/releases/latest/download/DriveUP.exe"><b>Download</b></a>
+&nbsp;·&nbsp; <a href="https://github.com/DenHaIz/DriveUP-exe/releases/latest">Release and SHA-256</a>
+&nbsp;·&nbsp; <a href="README.md">Русский</a>
 </p>
 
 ---
 
-## Fresh drivers
+## Drivers
 
-Drivers are the programs that make your graphics card, sound and Wi-Fi work. DriveUP finds newer versions at Microsoft and on the makers' sites. All you do is press Install.
+- Searches Windows Update, the Microsoft catalog and the NVIDIA, AMD, Intel, Lenovo, ASUS, HP and Dell sites. Radeon drivers are downloaded from the AMD site by hand.
+- Installs from a folder, `.inf`, `.zip` and `.cab`.
+- Backup, restore and removal of old versions from the driver store.
+- Missing Visual C++, .NET and DirectX.
 
-![Driver updates](docs/en/updates.png)
+![Drivers](docs/en/updates.png)
 
-## Tuning in one click
+## Tuning
 
-Pick what matters now: **games**, **work** or **quiet**. DriveUP shows what it will change and why. Don't like it? Any setting can be put back.
+- Games, Work and Quiet profiles; every setting can be switched on or off separately.
+- Power plan, EPP, boost and core parking, services, tasks, startup, ads, built-in apps.
+- Hybrid processors: power settings are applied to each type of core.
+- The current and the new value are shown for every setting. The original is saved and can be restored one by one or all at once.
 
-![Windows tuning](docs/en/tuning.png)
+![Tuning](docs/en/tuning.png)
 
-## A check-up for your PC
+## PC health
 
-Temperatures, fan speeds and disk condition on one screen. The stress test puts the PC under load and shows whether it overheats or makes errors.
+- Temperatures, clocks, voltages, power, fan speeds, SMART and SSD wear, charts.
+- Stress test of the processor, graphics card, memory and disks with verified results. Stops on overheating.
+- The exact processor temperature and motherboard fan speeds are read through the [PawnIO](https://pawnio.eu) driver. It is installed separately and only on request.
 
 ![Stress test](docs/en/stress.png)
 
-## And also
+## Network
 
-- **Internet check** — shows where the problem is: the router, the Wi-Fi or the provider.
-- **Driver backup** — handy after reinstalling Windows.
+- Latency, jitter and packet loss to the router and to the internet.
+- Speed and latency under load (bufferbloat).
+- Wi-Fi signal and channel, DNS, NAT, proxy, VPN.
 
-## Is it safe?
+## Running
 
-- The signature of downloaded drivers is checked before installing.
-- Anything risky needs your consent. Any job can be stopped.
-- No ads, no tracking, nothing running in the background.
+- Windows 10 and 11, administrator rights. A single `.exe`, no installation.
+- No telemetry, ads, autostart or background services.
+- Risky settings and BIOS firmware only after confirmation.
+- The file is not signed, so SmartScreen may warn. The SHA-256 is attached to the release.
 
-## How to run it
+## Building
 
-Download the file, open it and allow it to run as administrator: without that Windows won't let it change drivers and settings.
-
-Windows may say "Unknown publisher", because the program has no paid signature. Download it only from this page.
+`build.cmd` → `bin\DriveUP.exe`. Needs only the .NET Framework 4.8 that comes with Windows. Internals: [HANDOFF.md](HANDOFF.md) (Russian).
 
 ---
 
-<sub>The pictures show an invented computer. For developers: build with <code>build.cmd</code>, details in <a href="HANDOFF.md">HANDOFF.md</a> (Russian). <a href="LICENSE">MIT</a> license © DenHaIz. Sensor modules: <a href="https://pawnio.eu">PawnIO</a> © namazso, <a href="src/Pc/PawnIO/COPYING">LGPL-2.1</a>, unchanged.</sub>
+<sub><a href="LICENSE">MIT</a> license © DenHaIz. PawnIO modules © namazso, <a href="src/Pc/PawnIO/COPYING">LGPL-2.1</a>, unchanged. The data in the screenshots is invented.</sub>
